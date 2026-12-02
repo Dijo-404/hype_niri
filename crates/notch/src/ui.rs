@@ -125,6 +125,7 @@ pub struct View {
     flow_cancel: gtk::Button,
     flow_copy: gtk::Button,
     flow_show: gtk::Button,
+    pub flow_switch: gtk::Switch,
     pub volume: Level,
     pub brightness: Level,
     message: gtk::Label,
@@ -416,6 +417,12 @@ impl View {
         row.append(&flow_cancel);
         row.append(&flow_copy);
         row.append(&flow_show);
+        let flow_switch = gtk::Switch::new();
+        flow_switch.set_valign(gtk::Align::Center);
+        flow_switch.set_focus_on_click(false);
+        flow_switch.set_tooltip_text(Some("Run Hype Flow"));
+        flow_switch.update_property(&[gtk::accessible::Property::Label("Run Hype Flow")]);
+        row.append(&flow_switch);
         flow_card.append(&row);
         body.append(&flow_card);
         let weather = card("notch-weather");
@@ -570,6 +577,7 @@ impl View {
             flow_cancel,
             flow_copy,
             flow_show,
+            flow_switch,
             volume,
             brightness,
             message,
@@ -745,6 +753,13 @@ impl View {
                 }
             });
         }
+        let shared = self.shared.clone();
+        self.flow_switch.connect_state_set(move |_, active| {
+            if let Some(shared) = shared.upgrade() {
+                shared.set_flow_enabled(active);
+            }
+            glib::Propagation::Proceed
+        });
         let shared = self.shared.clone();
         self.flow_button.connect_clicked(move |_| {
             if let Some(shared) = shared.upgrade() {
@@ -1541,7 +1556,18 @@ impl View {
             _ => "Transcribing",
         };
         self.flow_label.set_text(caption);
-        self.flow_status.set_text(&state.message);
+        let enabled = shared.flow_enabled.get();
+        self.flow_switch.set_active(enabled);
+        for button in [
+            &self.flow_toggle,
+            &self.flow_cancel,
+            &self.flow_copy,
+            &self.flow_show,
+        ] {
+            button.set_visible(enabled);
+        }
+        self.flow_status
+            .set_text(if enabled { &state.message } else { "Off" });
         set_button(
             &self.flow_toggle,
             if state.recording() {

@@ -8,7 +8,8 @@ use gtk::{gio, glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap},
-    path::Path,
+    fs, io,
+    path::{Path, PathBuf},
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -65,6 +66,7 @@ pub struct Controller {
     pub flow: RefCell<FlowState>,
     pub flow_levels: RefCell<[f64; 64]>,
     pub flow_actions: RefCell<Option<gio::DBusActionGroup>>,
+    pub flow_enabled: Cell<bool>,
     pub media: RefCell<BTreeMap<String, gio::DBusProxy>>,
     pub selected: RefCell<Option<gio::DBusProxy>>,
     clock: RefCell<Option<(glib::SourceId, Duration)>>,
@@ -93,6 +95,7 @@ impl Controller {
             flow: RefCell::new(FlowState::default()),
             flow_levels: RefCell::new([0.0; 64]),
             flow_actions: RefCell::new(None),
+            flow_enabled: Cell::new(!flow_off().exists()),
             media: RefCell::new(BTreeMap::new()),
             selected: RefCell::new(None),
             clock: RefCell::new(None),
@@ -278,6 +281,10 @@ impl Controller {
                     return;
                 };
                 let actions = gio::DBusActionGroup::get(&bus, Some(name), "/dev/hype/Flow");
+                if !this.flow_enabled.get() {
+                    actions.activate_action("quit", None);
+                    return;
+                }
                 let weak = Rc::downgrade(&this);
                 actions.connect_action_state_changed(None, move |_, name, value| {
                     if name == "status"
@@ -566,6 +573,40 @@ impl Controller {
             }
         }
     }
+    pub fn set_flow_enabled(self: &Rc<Self>, enabled: bool) {
+        if self.flow_enabled.replace(enabled) == enabled {
+            return;
+        }
+        let path = flow_off();
+        let saved = if enabled {
+            match fs::remove_file(&path) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+                _ => Ok(()),
+            }
+        } else {
+            path.parent()
+                .map_or(Ok(()), fs::create_dir_all)
+                .and_then(|_| fs::write(&path, ""))
+        };
+        if let Err(error) = saved {
+            self.show_error(&format!("Could not save the Hype Flow setting: {error}"));
+        }
+        if enabled {
+            let binary = glib::home_dir().join(".local/bin/hype-flow");
+            if let Err(error) = gio::Subprocess::newv(
+                &[binary.as_os_str(), "--background".as_ref()],
+                gio::SubprocessFlags::NONE,
+            ) {
+                self.show_error(&error.to_string());
+            }
+        } else if let Some(actions) = self.flow_actions.take() {
+            actions.activate_action("quit", None);
+            *self.flow.borrow_mut() = FlowState::default();
+        }
+        for view in self.views.borrow().iter() {
+            view.refresh_flow();
+        }
+    }
     fn show_error(&self, text: &str) {
         for view in self.views.borrow().iter() {
             view.show_message(text);
@@ -728,6 +769,10 @@ impl Drop for Controller {
         }
         self.hold.take();
     }
+}
+
+fn flow_off() -> PathBuf {
+    glib::user_config_dir().join("hype-niri/flow-off")
 }
 
 #[cfg(test)]

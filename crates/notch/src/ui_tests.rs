@@ -423,12 +423,32 @@ fn gtk4_parity_and_native_dbus() {
     assert!(view.flow_toggle.is_sensitive());
     assert!(!view.flow_cancel.is_sensitive());
     assert_eq!(view.flow_label.text(), "Copied to clipboard");
+    let quits = Rc::new(Cell::new(0));
+    let quit = gio::SimpleAction::new("quit", None);
+    let count = quits.clone();
+    quit.connect_activate(move |_, _| count.set(count.get() + 1));
+    group.add_action(&quit);
+    view.flow_switch.set_active(false);
+    until(|| quits.get() == 1);
+    assert_eq!(view.flow_status.text(), "Off");
+    assert!(!view.flow_toggle.is_visible());
+    assert!(glib::user_config_dir().join("hype-niri/flow-off").exists());
 
     gio::bus_unown_name(owner);
     until(|| !view.flow.reveals_child());
     settle();
     assert_eq!(view.morph.width(), 76);
     assert_eq!(view.window.keyboard_mode(), KeyboardMode::OnDemand);
+    let owner = gio::bus_own_name_on_connection(
+        &bus,
+        "dev.hype.Flow",
+        gio::BusNameOwnerFlags::NONE,
+        |_, _| {},
+        |_, _| {},
+    );
+    until(|| quits.get() == 2);
+    assert!(shared.flow_actions.borrow().is_none());
+    gio::bus_unown_name(owner);
     bus.unexport_action_group(export);
     // Pending callbacks must not retain a removed monitor view.
     let monitor = view.monitor.clone();

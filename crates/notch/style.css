@@ -146,6 +146,38 @@
   background: transparent;
 }
 
+#niri-notch switch {
+  background-color: @notch_fill;
+  background-image: none;
+  border: none;
+  border-radius: 999px;
+  box-shadow: none;
+  outline: none;
+}
+
+#niri-notch switch:checked {
+  background-color: @notch_active;
+}
+
+#niri-notch switch slider {
+  background-color: @notch_text;
+  background-image: none;
+  border: none;
+  border-radius: 50%;
+  box-shadow: none;
+  min-width: 18px;
+  min-height: 18px;
+  margin: 3px;
+}
+
+#niri-notch switch:checked slider {
+  background-color: @notch_active_text;
+}
+
+#niri-notch switch image {
+  opacity: 0;
+}
+
 #niri-notch #notch-dictation {
   backdrop-filter: blur(20px);
   background-color: @notch_bg;
