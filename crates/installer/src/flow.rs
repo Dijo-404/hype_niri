@@ -2,7 +2,7 @@ use crate::{Installer, Result, config::path_arg, error};
 use std::{os::unix::fs::symlink, path::Path};
 
 const REPOSITORY: &str = "https://github.com/Dijo-404/hype_flow.git";
-const REVISION: &str = "43003ef205c448433bb57f801f6678121c28d606";
+const REVISION: &str = "7aeec79895f2782160c1452d627a5ec8c933d845";
 
 impl Installer {
     pub(crate) fn setup_hype_flow(&self) -> Result<()> {
