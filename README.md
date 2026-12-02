@@ -81,7 +81,7 @@ The [installation guide](docs/install.md#manual-install) also covers applying in
 
 ### Updating
 
-Run the updater from any directory.
+Run the updater from any directory. Before it opens, `hype` pulls `~/hype-niri/source` and rebuilds itself.
 
 ```bash
 hype update

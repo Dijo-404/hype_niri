@@ -212,6 +212,27 @@ impl Installer {
         Ok(())
     }
 
+    pub fn relaunch_from_source(&mut self, args: &[String]) -> Result<()> {
+        use std::os::unix::process::CommandExt;
+        let _lock = self.prepare_managed_source(true)?;
+        self.note(format_args!(
+            "Building the installer from ~/hype-niri/source"
+        ));
+        let build = self.build_rust(
+            &["--package", "hype-install", "--bin", "hype-install"],
+            &["hype-install"],
+            "--help",
+        )?;
+        let launcher = self.publish_cli(&build.path().join("hype-install"))?;
+        Err(std::process::Command::new(launcher)
+            .arg("--source")
+            .arg(&self.source)
+            .args(args)
+            .env("HYPE_NIRI_BOOTSTRAP_SOURCE", "main")
+            .exec()
+            .into())
+    }
+
     pub fn backup_configs(&mut self) -> Result<()> {
         let targets = [
             ".zshrc",

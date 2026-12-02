@@ -355,7 +355,7 @@ To update from any directory, run:
 hype update
 ```
 
-If your installed `hype` predates updater self-refresh, run `./install.sh --setup-cli` from an up-to-date checkout once before using it for a desktop update.
+Before it opens, `hype` pulls `~/hype-niri/source` and rebuilds itself, so every run uses the latest installer. If your installed `hype` predates this, run `./install.sh --setup-cli` from an up-to-date checkout once.
 
 Installations made before the repository layout change must refresh the `hype` command once before a desktop update. Run `curl -fsSL https://raw.githubusercontent.com/Dijo-404/hype_niri/main/install.sh | bash -s -- --setup-cli`, then `hype update`. Package-only updates are not affected.
 

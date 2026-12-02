@@ -74,6 +74,21 @@ destination=${@: -1}
 """,
         )
         self.tool(
+            "cargo",
+            """printf 'cargo %s\\n' "$*" >> "$HYPE_TEST_CALLS"
+[[ $1 != -vV ]] || { printf 'host: test-host\\n'; exit 0; }
+while (($#)); do
+    case $1 in
+        --target) host=$2; shift ;;
+        --target-dir) target=$2; shift ;;
+    esac
+    shift
+done
+/usr/bin/mkdir -p -- "$target/$host/release"
+/usr/bin/cp -- "$HYPE_TEST_BINARY" "$target/$host/release/hype-install"
+""",
+        )
+        self.tool(
             "sudo",
             """printf 'Native package confirmation: '
 IFS= read -r answer
@@ -122,6 +137,7 @@ exit 78
             "HYPE_NIRI_BOOTSTRAP_SOURCE": "checkout",
             "HYPE_TEST_CALLS": str(self.calls),
             "HYPE_TEST_SOURCE": str(REPO),
+            "HYPE_TEST_BINARY": str(BINARY),
         }
         process = subprocess.Popen(
             [executable, *(["--source", source] if source else []), *arguments],
@@ -189,6 +205,7 @@ exit 78
         self.assertEqual(termios.tcgetattr(slave), original)
         self.assertIn("git clone --depth 1 --branch main", self.calls.read_text())
         self.assertNotIn("preflight", self.calls.read_text())
+        self.assertIn("cargo build --release --locked", self.calls.read_text())
         self.assertTrue((self.home / "hype-niri/source/.git").is_dir())
         self.assertFalse(list(self.home.glob("hype-niri/.source.*")))
 
@@ -212,6 +229,7 @@ exit 78
         self.send(b"q")
         self.assertEqual(process.wait(timeout=5), 0)
         self.assertIn(f"git -C {checkout} pull --ff-only", self.calls.read_text())
+        self.assertIn("cargo build --release --locked", self.calls.read_text())
         self.assertEqual(launcher.resolve(), self.home / "hype-niri/hype-install")
 
     def test_registration_preserves_an_existing_hype_command(self):

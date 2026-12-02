@@ -117,12 +117,18 @@ fn parse(args: &[String]) -> Result<Options> {
         plain,
     })
 }
+fn relaunches(launched_as_hype: bool, options: &Options) -> bool {
+    launched_as_hype
+        && !options.source_seen
+        && matches!(options.mode, Mode::Menu | Mode::Install | Mode::Update)
+}
 fn entry() -> Result<()> {
     let mut args = std::env::args();
     let launched_as_hype = args
         .next()
         .is_some_and(|name| std::path::Path::new(&name).file_name() == Some("hype".as_ref()));
-    let options = parse(&args.collect::<Vec<_>>())?;
+    let args = args.collect::<Vec<_>>();
+    let options = parse(&args)?;
     if options.mode == Mode::Help {
         println!(
             "Usage: hype install [--source REPOSITORY] [--plain]\n       hype update [--plain]\n       hype-install [--source REPOSITORY] [--phase NAME] [--plain]\n       hype-install --setup-cli\n       hype-install --setup-oomd REPOSITORY\n       sudo hype-install --install-stealth PAYLOAD\n\ninstall    Open the installer checklist\nupdate     Upgrade Arch and AUR packages with an optional desktop refresh\n--plain    Use line prompts\n\nPhases: packages user-dirs desktop-integrations lazyvim tray-icons docker-socket backup configs gtk shell system logind firewall warp stealth validate\nRun interactively as a regular Arch Linux user with sudo. The installer sets up yay when it is missing."
@@ -170,6 +176,9 @@ fn entry() -> Result<()> {
         optional_groups: None,
         runner: Box::new(ProcessRunner),
     };
+    if relaunches(launched_as_hype, &options) {
+        return installer.relaunch_from_source(&args);
+    }
     let bootstrap_source = std::env::var_os("HYPE_NIRI_BOOTSTRAP_SOURCE");
     if options.mode == Mode::Install
         && options.source_seen
@@ -304,5 +313,21 @@ mod tests {
         assert_eq!(parse(&arguments(&["install"])).unwrap().mode, Mode::Install);
         assert_eq!(parse(&arguments(&["update"])).unwrap().mode, Mode::Update);
         assert!(parse(&arguments(&["install", "update"])).is_err());
+    }
+
+    #[test]
+    fn hype_rebuilds_from_source_once_before_installing() {
+        for args in [vec![], vec!["install"], vec!["update", "--plain"]] {
+            let options = parse(&arguments(&args)).unwrap();
+            assert!(relaunches(true, &options));
+            assert!(!relaunches(false, &options));
+        }
+        for args in [
+            vec!["--source", "/tmp", "install"],
+            vec!["--phase", "configs"],
+            vec!["--setup-cli"],
+        ] {
+            assert!(!relaunches(true, &parse(&arguments(&args)).unwrap()));
+        }
     }
 }
