@@ -14,8 +14,17 @@
 #   hangup-during-build      the terminal disappears mid-build (an SSH drop)
 # Needs Docker and a debug build: cargo build -p hype-install
 set -uo pipefail
+usage() { sed -n '5,15s/^# \{0,1\}//p' "$0" >&2; exit 2; }
 repo=$(cd "$(dirname "$0")/.." && pwd)
-scenario=$1
+scenario=${1:-}
+case $scenario in
+    real-gpu | fake-turing | fake-pascal | fake-kepler | rerun-skip | missing-kernel-rollback | \
+        ctrl-c-rollback | tostop-rollback | hangup-during-build) ;;
+    *) usage ;;
+esac
+# A missing bind-mount source would make Docker create it as a root-owned directory.
+bin=${CARGO_TARGET_DIR:-$repo/target}/debug/hype-install
+[[ -f $bin && -x $bin ]] || { echo "build first: cargo build -p hype-install" >&2; exit 1; }
 fake=$(mktemp -d)
 trap 'rm -rf "$fake"' EXIT
 docker build -q -t hype-nvidia-sim - >/dev/null <<'DOCKERFILE' || exit 1
@@ -25,7 +34,7 @@ RUN useradd -m tester && echo 'tester ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/
 USER tester
 WORKDIR /home/tester
 DOCKERFILE
-args=(--rm -t -v "$repo:/src:ro" -v "$repo/target/debug/hype-install:/usr/local/bin/hype-install:ro")
+args=(--rm -t -v "$repo:/src:ro" -v "$(realpath "$bin"):/usr/local/bin/hype-install:ro")
 
 gpu() { # fake PCI device: slot vendor class device
     mkdir -p "$fake/$1"
@@ -39,7 +48,7 @@ case $scenario in
 esac
 [[ $scenario == real-gpu ]] || args+=(-v "$fake:/sys/bus/pci/devices:ro")
 
-phase='hype-install --source /src --phase nvidia; echo "phase exit=$?"'
+phase='hype-install --source /src --phase nvidia; code=$?; echo "phase exit=$code"'
 report='echo "--- packages:"; pacman -Qq | grep -E "^(nvidia|libva-nvidia|linux|dkms)" ; echo "--- dkms:"; dkms status 2>&1; echo "--- initramfs:"; ls -l /boot 2>&1 | tail -n +2'
 case $scenario in
     fake-pascal) setup='git clone -q --depth 1 https://aur.archlinux.org/yay-bin.git /tmp/yay && (cd /tmp/yay && makepkg -si --noconfirm >/dev/null 2>&1) && echo yay ready;' ;;
@@ -53,12 +62,12 @@ if [[ $scenario == ctrl-c-rollback ]]; then
     # Press Ctrl+C (SIGINT to the foreground process group) once the DKMS build starts.
     # Job control gives the installer its own process group while keeping the terminal,
     # like a foreground job; pkill -g then does what Ctrl+C does to that group.
-    cmd="set -m; { $phase; } & job=\$!; until pgrep -x cc1 >/dev/null || ! kill -0 \$job 2>/dev/null; do sleep 1; done; sleep 3; echo '>>> Ctrl+C sent'; sudo pkill -INT -g \$job; sleep 2; echo '>>> Ctrl+C sent again'; sudo pkill -INT -g \$job; wait \$job; $report"
+    cmd="set -m; { $phase; exit \$code; } & job=\$!; until pgrep -x cc1 >/dev/null || ! kill -0 \$job 2>/dev/null; do sleep 1; done; sleep 3; echo '>>> Ctrl+C sent'; sudo pkill -INT -g \$job; sleep 2; echo '>>> Ctrl+C sent again'; sudo pkill -INT -g \$job; wait \$job; code=\$?; $report; exit \$code"
 elif [[ $scenario == hangup-during-build ]]; then
     # script(1) owns the installer's terminal; killing it closes that terminal.
     cmd="script -qfc 'hype-install --source /src --phase nvidia' /tmp/term.log & term=\$!; until pgrep -x cc1 >/dev/null || ! kill -0 \$term 2>/dev/null; do sleep 1; done; sleep 3; echo '>>> terminal closed'; kill -9 \$term; sleep 1; while pgrep -x hype-install >/dev/null; do sleep 2; done; echo '>>> installer exited'; $report"
 else
-    cmd="$setup $phase; $report"
+    cmd="$setup $phase; $report; exit \$code"
 fi
 # The packages phase syncs before NVIDIA runs; a cached image may be days old.
 docker run "${args[@]}" hype-nvidia-sim bash -c "sudo pacman -Syu --noconfirm >/dev/null 2>&1; $cmd"

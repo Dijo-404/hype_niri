@@ -706,6 +706,15 @@ fn wipe(text: &mut String) {
     std::hint::black_box(bytes);
 }
 
+// A lost terminal must not stop recovery.
+fn draw_outcome(shown: Result<()>, shielded: bool) -> Result<()> {
+    if shielded { Ok(()) } else { shown }
+}
+
+fn stop_on_key_error(shielded: bool) -> bool {
+    !shielded
+}
+
 fn command(program: &str, args: &[&str]) -> Command {
     let mut command = hype_install::spawn_command(program, args);
     command
@@ -833,10 +842,7 @@ impl TuiRunner {
                     let shown = read(&mut ui, status.is_some())
                         .map_err(Into::into)
                         .and_then(|()| ui.draw(view::Page::Progress(view::Prompt::Working)));
-                    // A lost terminal must not stop recovery.
-                    if !hype_install::shielded() {
-                        shown?;
-                    }
+                    draw_outcome(shown, hype_install::shielded())?;
                 }
                 if let Some(status) = status {
                     return if stopping {
@@ -853,14 +859,14 @@ impl TuiRunner {
                 match key {
                     Ok(Some(key)) => self.0.borrow_mut().navigate_log(key),
                     Ok(None) => {}
-                    Err(_) if hype_install::shielded() => std::thread::sleep(POLL),
-                    Err(_) => {
+                    Err(_) if stop_on_key_error(hype_install::shielded()) => {
                         unsafe { libc::kill(0, libc::SIGINT) };
                         self.0
                             .borrow_mut()
                             .log("Stopping after the current command exits", true);
                         stopping = true;
                     }
+                    Err(_) => std::thread::sleep(POLL),
                 }
             }
         })();
@@ -1068,6 +1074,37 @@ impl Runner for TuiRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shielded_command_survives_a_lost_terminal() {
+        let lost = || Err(error("Installer terminal disconnected"));
+        assert!(draw_outcome(lost(), true).is_ok());
+        assert!(draw_outcome(lost(), false).is_err());
+        assert!(!stop_on_key_error(true));
+        assert!(stop_on_key_error(false));
+    }
+
+    #[test]
+    fn shielded_install_ignores_interrupts() {
+        let screen = Screen {
+            terminal: Terminal::with_options(
+                CrosstermBackend::new(TerminalOutput(None)),
+                ratatui::TerminalOptions {
+                    viewport: ratatui::Viewport::Fixed(Rect::default()),
+                },
+            )
+            .unwrap(),
+            active: false,
+            interrupted: Arc::new(AtomicBool::new(true)),
+            signals: Vec::new(),
+        };
+        {
+            let _shield = hype_install::ShieldTest::lock();
+            hype_install::set_shielded(true);
+            assert!(screen.check_interrupt().is_ok());
+        }
+        assert!(screen.check_interrupt().is_err());
+    }
 
     #[test]
     fn update_preselects_saved_groups_still_in_the_manifest() {
