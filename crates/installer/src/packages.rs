@@ -35,8 +35,11 @@ impl Installer {
         }
         // Saved once so the user's own yay runs also drop build sources; a saved choice wins.
         // output() skips the TUI's --sudoflags rewrite, which --save would persist.
-        if !fs::read_to_string(self.user(".config/yay/config.json"))
-            .is_ok_and(|config| config.contains("\"cleanAfter\""))
+        let yay_config = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|dir| !dir.is_empty())
+            .map_or_else(|| self.user(".config"), std::path::PathBuf::from)
+            .join("yay/config.json");
+        if !fs::read_to_string(yay_config).is_ok_and(|config| config.contains("\"cleanAfter\""))
             && !self
                 .output("yay", &["-Y", "--cleanafter", "--save"])
                 .is_ok_and(|saved| saved.success())
@@ -736,6 +739,10 @@ mod tests {
     }
     #[test]
     fn aur_upgrade_saves_cleanafter_once_and_keeps_a_saved_choice() {
+        // yay then reads a config outside this fixture's home.
+        if std::env::var_os("XDG_CONFIG_HOME").is_some_and(|dir| !dir.is_empty()) {
+            return;
+        }
         let (_root, mut installer, calls) = fixture(false, false, false);
         installer.update_aur_packages().unwrap();
         assert_eq!(

@@ -227,18 +227,18 @@ impl Installer {
         const MIRROR_BACKUP: &str = "/etc/pacman.d/mirrorlist.hype-niri.bak";
         const MIRROR_REFRESH_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
         let destination = self.system("/etc/pacman.d/mirrorlist");
-        // The backup exists only after Hype ranked mirrors once, so a first install always ranks them.
-        if self.system(MIRROR_BACKUP).exists()
+        // The backup exists only after Hype ranked mirrors once, so a first install always offers ranking.
+        let fresh = self.system(MIRROR_BACKUP).exists()
             && fs::metadata(&destination)
                 .and_then(|mirrors| mirrors.modified())
-                .is_ok_and(|ranked| ranked.elapsed().is_ok_and(|age| age < MIRROR_REFRESH_AGE))
-        {
-            self.note(format_args!(
-                "Arch mirrors were ranked in the last 7 days; keeping them"
-            ));
-            return Ok(());
-        }
-        if !self.confirm("Refresh Arch mirrors before installing packages?")? {
+                .is_ok_and(|ranked| ranked.elapsed().is_ok_and(|age| age < MIRROR_REFRESH_AGE));
+        // Both prompts time out to Yes, so an unattended run keeps a fresh ranking.
+        let keep = if fresh {
+            self.confirm("Keep the Arch mirrors Hype ranked in the last 7 days?")?
+        } else {
+            !self.confirm("Refresh Arch mirrors before installing packages?")?
+        };
+        if keep {
             return Ok(());
         }
         if destination.exists() {
@@ -514,7 +514,14 @@ mod tests {
         );
     }
     #[test]
-    fn recently_ranked_mirrors_skip_the_refresh_only_after_hype_ranked_them() {
+    fn recently_ranked_mirrors_are_kept_unless_declined() {
+        let (_root, mut i, calls) = fixture(false);
+        i.write_system("/etc/pacman.d/mirrorlist", b"ranked\n", 0o644)
+            .unwrap();
+        i.write_system("/etc/pacman.d/mirrorlist.hype-niri.bak", b"old\n", 0o644)
+            .unwrap();
+        assert!(i.refresh_mirrors().is_err());
+        assert!(!calls.borrow().is_empty());
         let (_root, mut i, calls) = fixture(true);
         i.write_system("/etc/pacman.d/mirrorlist", b"ranked\n", 0o644)
             .unwrap();

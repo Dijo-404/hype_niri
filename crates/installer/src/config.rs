@@ -348,15 +348,19 @@ impl Installer {
         let (target, _lease) = self.cargo_cache(".cache/hype-niri/cargo-target")?;
         let host = self.cargo_host()?;
         let manifest = self.source.join("Cargo.toml");
-        let jobs = format!(
-            "--jobs={}",
-            cargo_jobs(
-                &fs::read_to_string("/proc/meminfo").unwrap_or_default(),
-                std::thread::available_parallelism().map_or(2, usize::from),
-            )
-        );
+        // shortcut: a lower build.jobs in a Cargo config file loses only while memory caps the build;
+        // read Cargo's config if users need that setting to win.
+        let jobs = cargo_jobs(
+            &fs::read_to_string("/proc/meminfo").unwrap_or_default(),
+            std::thread::available_parallelism().map_or(2, usize::from),
+            std::env::var("CARGO_BUILD_JOBS")
+                .ok()
+                .and_then(|jobs| jobs.parse().ok()),
+        )
+        .map(|jobs| format!("--jobs={jobs}"));
         // An inherited build.target must not redirect the build away from the binaries we publish.
-        let mut args = vec!["build", "--release", "--locked", "--target", &host, &jobs];
+        let mut args = vec!["build", "--release", "--locked", "--target", &host];
+        args.extend(jobs.as_deref());
         args.extend_from_slice(targets);
         args.extend([
             "--manifest-path",
@@ -942,10 +946,17 @@ impl Installer {
             Path::new("../hype-auto-power-profile.service"),
             &wants.join("hype-auto-power-profile.service"),
         )?;
-        // Nautilus would D-Bus-activate the resident indexer. Any existing entry is the user's choice.
+        // Nautilus would D-Bus-activate the resident indexer. Any existing entry is the user's choice,
+        // and masking only once keeps a later `systemctl --user unmask` in place.
         let indexer = self.user(".config/systemd/user/localsearch-3.service");
-        if metadata(&indexer)?.is_none() {
-            symlink("/dev/null", &indexer)?;
+        let masked = self
+            .prepare_user_directory(".config/hype-niri")?
+            .join("localsearch-masked");
+        if metadata(&masked)?.is_none() {
+            if metadata(&indexer)?.is_none() {
+                symlink("/dev/null", &indexer)?;
+            }
+            write_file(&masked, b"", 0o600)?;
         }
         let user_manager_running = self.user_manager_running();
         if user_manager_running {
@@ -1257,15 +1268,16 @@ impl Installer {
     }
 }
 
-/// Allows one Cargo job per GiB of available memory, between 2 and the CPU count.
-fn cargo_jobs(meminfo: &str, cpus: usize) -> usize {
+/// Allows one Cargo job per GiB of available memory, at least 2. None leaves Cargo's own
+/// job settings in charge when they already fit, such as a lower CARGO_BUILD_JOBS.
+fn cargo_jobs(meminfo: &str, cpus: usize, configured: Option<usize>) -> Option<usize> {
     meminfo
         .lines()
         .find_map(|line| line.strip_prefix("MemAvailable:"))
         .and_then(|value| value.trim().strip_suffix("kB"))
         .and_then(|kib| kib.trim().parse::<usize>().ok())
-        .map_or(cpus, |kib| kib >> 20)
-        .clamp(2, cpus.max(2))
+        .map(|kib| (kib >> 20).max(2))
+        .filter(|&cap| cap < cpus.min(configured.unwrap_or(usize::MAX)))
 }
 
 /// Empties a Cargo target directory when the Rust toolchain changes, keeping the build lease.

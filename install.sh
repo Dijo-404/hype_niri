@@ -82,35 +82,45 @@ hype_bootstrap() (
             bootstrap_stage=""
         fi
         source_origin=main
+        # Bootstrap builds moved to the shared cache below; drop the old output in the managed checkout.
+        rm -rf -- "$source_dir/target"
     fi
     printf 'Hype Niri  /  Building installer\n' >&2
     if ! cargo_host=$(cargo -vV | sed -n 's/^host: //p') || [[ ! $cargo_host =~ ^[A-Za-z0-9_-]+$ ]]; then
         printf 'Could not determine Cargo host target.\n' >&2
         exit 1
     fi
-    # Shared with the installer's own builds, so it repeats the installer's cache checks and toolchain stamp.
+    # Shared with the installer's own builds, so it repeats the installer's cache checks, build lease and toolchain stamp.
     cargo_target="$HOME/.cache/hype-niri/cargo-target"
     mkdir -p -m 0700 -- "$cargo_target"
     if [[ -L $cargo_target || ! -O $cargo_target ]] || (($(stat -c 0%a -- "$cargo_target") & 022)); then
         printf 'Unsafe Cargo build cache directory: %s\n' "$cargo_target" >&2
         exit 1
     fi
+    exec 5>>"$cargo_target/hype-install.lock"
+    flock 5
     if toolchain="$(rustc -vV 2>/dev/null)" && [[ $toolchain == "rustc "* && $(cat -- "$cargo_target/toolchain" 2>/dev/null) != "$toolchain" ]]; then
         find "$cargo_target" -mindepth 1 -maxdepth 1 ! -name hype-install.lock -exec rm -rf -- {} +
         printf '%s\n' "$toolchain" >"$cargo_target/toolchain"
     fi
     build_log="$(mktemp "${TMPDIR:-/tmp}/hype-niri-build.XXXXXXXX.log")"
-    if ! cargo build --release --locked --package hype-install --target "$cargo_host" --manifest-path "$source_dir/Cargo.toml" --target-dir "$cargo_target" <&3 >"$build_log" 2>&1; then
+    # Cargo's children, such as a compiler wrapper's server, must not keep the lease.
+    if ! cargo build --release --locked --package hype-install --target "$cargo_host" --manifest-path "$source_dir/Cargo.toml" --target-dir "$cargo_target" <&3 >"$build_log" 2>&1 5>&-; then
         tail -n 40 -- "$build_log" >&2
         printf 'Installer build failed. Full log: %s\n' "$build_log" >&2
         exit 1
     fi
     rm -f -- "$build_log"
+    # The installer's own builds prune this cache when its package upgrade changes rustc, so run a private copy.
+    bootstrap_stage="$(mktemp -d "$HOME/.cache/hype-niri/.installer.XXXXXXXX")"
+    install -m 0755 -- "$cargo_target/$cargo_host/release/hype-install" "$bootstrap_stage/hype-install"
+    # The installer takes the same lease and would wait on this descriptor.
+    exec 5>&-
     if [[ $source_origin == main ]]; then
         exec 4<&-
     fi
     local status=0
-    HYPE_NIRI_BOOTSTRAP_SOURCE="$source_origin" "$cargo_target/$cargo_host/release/hype-install" --source "$source_dir" "$@" <&3 || status=$?
+    HYPE_NIRI_BOOTSTRAP_SOURCE="$source_origin" "$bootstrap_stage/hype-install" --source "$source_dir" "$@" <&3 || status=$?
     exit "$status"
 )
 
