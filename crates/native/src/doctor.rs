@@ -1,5 +1,9 @@
 use crate::{Result, runtime};
-use std::{collections::HashSet, fs, path::Path};
+use std::{
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+};
 
 const COMPONENTS: &[&str] = &[
     "niri",
@@ -94,6 +98,17 @@ pub fn run() -> Result<()> {
         );
     }
 
+    let caches = unreadable_icon_caches(&[
+        PathBuf::from("/usr/share/icons"),
+        runtime::home()?.join(".local/share/icons"),
+    ]);
+    if !caches.is_empty() {
+        println!(
+            "\nWarning: GTK apps cannot read {0}, so each one scans every icon and keeps about 40 MiB more. Fix: sudo chmod 0644 {0}",
+            caches.join(" ")
+        );
+    }
+
     let Some(cgroup) = niri_service else {
         println!("\nniri does not run as niri.service; skipped the stray process check");
         return Ok(());
@@ -115,6 +130,16 @@ pub fn run() -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn unreadable_icon_caches(roots: &[PathBuf]) -> Vec<String> {
+    roots
+        .iter()
+        .flat_map(|root| fs::read_dir(root).into_iter().flatten().flatten())
+        .map(|theme| theme.path().join("icon-theme.cache"))
+        .filter(|cache| cache.is_file() && fs::File::open(cache).is_err())
+        .map(|cache| cache.display().to_string())
+        .collect()
 }
 
 fn strays(members: &[(u32, String)]) -> Vec<String> {
@@ -191,8 +216,10 @@ fn drm_clients(
 
 #[cfg(test)]
 mod tests {
-    use super::{COMPONENTS, NIRI_SERVICE, bytes, drm_clients, named, strays, value};
-    use std::collections::HashSet;
+    use super::{
+        COMPONENTS, NIRI_SERVICE, bytes, drm_clients, named, strays, unreadable_icon_caches, value,
+    };
+    use std::{collections::HashSet, fs, os::unix::fs::PermissionsExt};
 
     #[test]
     fn values_match_whole_keys_only() {
@@ -213,6 +240,23 @@ mod tests {
         assert!(!named("waybar", NIRI_SERVICE));
         assert!(named("blueman-applet", COMPONENTS));
         assert!(!named("hype", COMPONENTS));
+    }
+
+    #[test]
+    fn only_unreadable_icon_caches_are_reported() {
+        let icons = tempfile::tempdir().unwrap();
+        for (theme, mode) in [("Readable", 0o644), ("Hidden", 0o000)] {
+            let cache = icons.path().join(theme).join("icon-theme.cache");
+            fs::create_dir(icons.path().join(theme)).unwrap();
+            fs::write(&cache, "cache").unwrap();
+            fs::set_permissions(&cache, fs::Permissions::from_mode(mode)).unwrap();
+        }
+        fs::create_dir(icons.path().join("Uncached")).unwrap();
+        let hidden = icons.path().join("Hidden/icon-theme.cache");
+        assert_eq!(
+            unreadable_icon_caches(&[icons.path().into(), icons.path().join("missing")]),
+            [hidden.display().to_string()]
+        );
     }
 
     #[test]

@@ -159,7 +159,7 @@ impl Runner for Rc<Fake> {
     fn available(&self, program: &str) -> bool {
         matches!(
             program,
-            "gsettings" | "xdg-user-dir" | "xdg-user-dirs-update"
+            "gsettings" | "xdg-user-dir" | "xdg-user-dirs-update" | "papirus-folders"
         )
     }
 }
@@ -779,6 +779,57 @@ fn generated_gtk_theme_detaches_directory_and_safely_replaces_settings_link() {
     assert_eq!(
         fs::read_link(installer.user(".local/share/icons/Papirus-Dark/16x16@2x")).unwrap(),
         Path::new("16x16")
+    );
+}
+
+#[test]
+fn papirus_folders_keeps_icon_caches_readable() {
+    let (_temp, mut installer, fake) = fixture(Fake::default());
+    let icons = installer.system("/usr/share/icons");
+    let cache = |theme: &str| icons.join(theme).join("icon-theme.cache");
+    for (theme, mode) in [
+        ("Papirus", 0o644),
+        ("Papirus-Dark", 0o600),
+        ("Papirus-Light", 0o640),
+    ] {
+        write(cache(theme), "cache");
+        fs::set_permissions(cache(theme), fs::Permissions::from_mode(mode)).unwrap();
+    }
+    installer.setup_gtk().unwrap();
+    let theme = icons.join("Papirus-Dark");
+    assert!(fake.called(
+        "sh",
+        &[
+            "-c",
+            PAPIRUS_FOLDERS,
+            "sh",
+            "-C",
+            "grey",
+            "--theme",
+            theme.to_str().unwrap()
+        ]
+    ));
+    let (dark, light) = (cache("Papirus-Dark"), cache("Papirus-Light"));
+    assert!(fake.called(
+        "sudo",
+        &[
+            "chmod",
+            "0644",
+            dark.to_str().unwrap(),
+            light.to_str().unwrap()
+        ]
+    ));
+    for theme in ["Papirus-Dark", "Papirus-Light"] {
+        fs::set_permissions(cache(theme), fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    fake.calls.borrow_mut().clear();
+    installer.setup_gtk().unwrap();
+    assert!(
+        !fake
+            .calls
+            .borrow()
+            .iter()
+            .any(|call| call.join(" ").starts_with("sudo chmod"))
     );
 }
 

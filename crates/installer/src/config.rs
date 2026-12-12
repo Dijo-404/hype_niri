@@ -18,6 +18,8 @@ pub(crate) const WATCHER_UNITS: &[&str] = &[
     "systemd/user/hype-sleep-watch.service",
     "systemd/user/hype-clipboard-watch.service",
 ];
+// The installer's umask 077 would leave the icon caches papirus-folders rebuilds unreadable to GTK apps.
+const PAPIRUS_FOLDERS: &str = "umask 022 && exec papirus-folders \"$@\"";
 const REPOSITORY: &str = "https://github.com/Dijo-404/hype_niri.git";
 const CACHE_LOCK: &str = "hype-install.lock";
 
@@ -813,8 +815,16 @@ impl Installer {
                 ));
             } else if self
                 .command(
-                    "papirus-folders",
-                    &["-C", "grey", "--theme", &papirus.to_string_lossy()],
+                    "sh",
+                    &[
+                        "-c",
+                        PAPIRUS_FOLDERS,
+                        "sh",
+                        "-C",
+                        "grey",
+                        "--theme",
+                        &papirus.to_string_lossy(),
+                    ],
                 )
                 .is_err()
             {
@@ -822,6 +832,28 @@ impl Installer {
                     "papirus-folders failed. Folder color was unchanged."
                 ));
             }
+        }
+        let caches: Vec<String> = ["Papirus", "Papirus-Dark", "Papirus-Light"]
+            .into_iter()
+            .map(|theme| self.system(&format!("/usr/share/icons/{theme}/icon-theme.cache")))
+            .filter(|cache| fs::metadata(cache).is_ok_and(|m| m.mode() & 0o004 == 0))
+            .map(|cache| cache.to_string_lossy().into_owned())
+            .collect();
+        if !caches.is_empty()
+            && self
+                .command(
+                    "sudo",
+                    &[
+                        &["chmod", "0644"][..],
+                        &caches.iter().map(String::as_str).collect::<Vec<_>>(),
+                    ]
+                    .concat(),
+                )
+                .is_err()
+        {
+            self.warn(format_args!(
+                "Could not make the Papirus icon caches readable. GTK apps will scan every icon until they are."
+            ));
         }
         self.setup_tray_icons()?;
 
