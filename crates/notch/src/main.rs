@@ -60,18 +60,26 @@ fn main() -> glib::ExitCode {
             }
         };
     }
-    if gtk::init().is_err() || !gtk4_layer_shell::is_supported() {
-        eprintln!("Niri Notch requires a Wayland session with layer-shell support.");
-        return glib::ExitCode::FAILURE;
-    }
-    if let Err(error) = load_style() {
-        eprintln!("Notch style: {error}");
-        return glib::ExitCode::FAILURE;
-    }
     let app = gtk::Application::new(
         Some("dev.hype_niri.Notch"),
         gio::ApplicationFlags::HANDLES_COMMAND_LINE,
     );
+    // Only the primary instance starts up, so `--toggle` forwards its command without
+    // loading GTK or the style. Exit here: GApplication would still emit command-line.
+    app.connect_startup(|_| {
+        if !gtk4_layer_shell::is_supported() {
+            eprintln!("Niri Notch requires a Wayland session with layer-shell support.");
+            std::process::exit(1);
+        }
+        if let Err(error) = load_style() {
+            eprintln!("Notch style: {error}");
+            std::process::exit(1);
+        }
+        glib::spawn_future_local(hype_desktop::scope::adopt_self(
+            "hype-notch",
+            hype_desktop::scope::Slice::Session,
+        ));
+    });
     let state: Rc<RefCell<Option<Rc<controller::Controller>>>> = Rc::new(RefCell::new(None));
     let active = state.clone();
     app.connect_activate(move |app| {

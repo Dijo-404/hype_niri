@@ -35,6 +35,10 @@ impl FlowState {
     pub fn recording(&self) -> bool {
         matches!(self.state.as_str(), "recording" | "starting")
     }
+    /// True when `next` differs only in its level, which only the meter shows.
+    pub fn same_but_level(&self, next: &Self) -> bool {
+        self.state == next.state && self.message == next.message && self.visible == next.visible
+    }
     pub fn parse(value: &glib::Variant) -> Option<Self> {
         let (state, message, level, _elapsed, visible) =
             value.get::<(String, String, f64, f64, bool)>()?;
@@ -69,6 +73,7 @@ pub struct Controller {
     pub flow_enabled: Cell<bool>,
     pub media: RefCell<BTreeMap<String, gio::DBusProxy>>,
     pub selected: RefCell<Option<gio::DBusProxy>>,
+    last_media: RefCell<Media>,
     clock: RefCell<Option<(glib::SourceId, Duration)>>,
     shelf: RefCell<Shelf>,
     shelf_source: RefCell<Option<glib::SourceId>>,
@@ -98,6 +103,7 @@ impl Controller {
             flow_enabled: Cell::new(!flow_off().exists()),
             media: RefCell::new(BTreeMap::new()),
             selected: RefCell::new(None),
+            last_media: RefCell::new(Media::default()),
             clock: RefCell::new(None),
             shelf: RefCell::new(Shelf::default()),
             shelf_source: RefCell::new(None),
@@ -519,7 +525,13 @@ impl Controller {
             .unwrap_or_default()
     }
     fn refresh_media(&self) {
+        // Still read the state: it updates the player that media_action controls.
         let state = self.media_state();
+        // Volume, Rate and other unrelated property changes leave the shown state alone.
+        if *self.last_media.borrow() == state {
+            return;
+        }
+        *self.last_media.borrow_mut() = state.clone();
         for view in self.views.borrow().iter() {
             view.refresh_media(&state);
         }
@@ -548,9 +560,15 @@ impl Controller {
         levels.rotate_left(1);
         levels[63] = state.level;
         drop(levels);
+        let level_only = self.flow.borrow().same_but_level(&state);
+        let visible = state.visible;
         *self.flow.borrow_mut() = state;
         for view in self.views.borrow().iter() {
-            view.refresh_flow();
+            if level_only {
+                view.refresh_flow_level(visible);
+            } else {
+                view.refresh_flow();
+            }
         }
     }
     pub fn flow_action(self: &Rc<Self>, action: &str) {
@@ -596,11 +614,17 @@ impl Controller {
         }
         if enabled {
             let binary = glib::home_dir().join(".local/bin/hype-flow");
-            if let Err(error) = gio::Subprocess::newv(
+            match gio::Subprocess::newv(
                 &[binary.as_os_str(), "--background".as_ref()],
                 gio::SubprocessFlags::NONE,
             ) {
-                self.show_error(&error.to_string());
+                // Keep Hype Flow out of the notch's session scope.
+                Ok(child) => {
+                    if let Some(pid) = child.identifier().and_then(|pid| pid.parse().ok()) {
+                        glib::spawn_future_local(hype_desktop::scope::adopt_command(pid, binary));
+                    }
+                }
+                Err(error) => self.show_error(&error.to_string()),
             }
         } else if let Some(actions) = self.flow_actions.take() {
             actions.activate_action("quit", None);
@@ -781,6 +805,32 @@ fn flow_off() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_new_level_skips_the_full_flow_refresh() {
+        let idle = FlowState::default();
+        let louder = FlowState {
+            level: 0.8,
+            ..idle.clone()
+        };
+        assert!(idle.same_but_level(&louder));
+        for changed in [
+            FlowState {
+                state: "recording".into(),
+                ..louder.clone()
+            },
+            FlowState {
+                message: "Listening".into(),
+                ..louder.clone()
+            },
+            FlowState {
+                visible: true,
+                ..louder.clone()
+            },
+        ] {
+            assert!(!idle.same_but_level(&changed));
+        }
+    }
 
     #[test]
     fn clocks_slow_down_while_every_view_is_hidden() {

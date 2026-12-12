@@ -1535,6 +1535,14 @@ impl View {
             }
         }));
     }
+    /// Redraws the meter for a status that changed only its level.
+    pub fn refresh_flow_level(&self, visible: bool) {
+        self.flow_meter.queue_draw();
+        // Every Hype Flow frame drops the focus that hover or pin took, as refresh_flow does.
+        if visible {
+            self.window.set_keyboard_mode(KeyboardMode::None);
+        }
+    }
     pub fn refresh_flow(self: &Rc<Self>) {
         let Some(shared) = self.shared.upgrade() else {
             return;

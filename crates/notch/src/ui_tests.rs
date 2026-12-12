@@ -413,6 +413,15 @@ fn gtk4_parity_and_native_dbus() {
     assert!(view.flow_meter.is_visible());
     assert_eq!(view.flow_status.text(), "Listening");
     assert_eq!(view.window.keyboard_mode(), KeyboardMode::None);
+    // A level-only frame skips the full refresh but still drops hover or pin focus.
+    view.flow_status.set_text("");
+    status.set_state(&("recording", "Listening", 0.3_f64, 3.5_f64, true).to_variant());
+    until(|| shared.flow_levels.borrow()[63] == 0.3);
+    assert_eq!(view.flow_status.text(), "");
+    // Synchronous, as the test compositor's focus events collapse an exclusive view.
+    view.window.set_keyboard_mode(KeyboardMode::Exclusive);
+    shared.update_flow(&("recording", "Listening", 0.4_f64, 3.6_f64, true).to_variant());
+    assert_eq!(view.window.keyboard_mode(), KeyboardMode::None);
     view.collapse();
     settle();
     assert_eq!(view.morph.height(), 0);
