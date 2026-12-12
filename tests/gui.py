@@ -19,10 +19,11 @@ def main():
     prefix = Path.home() / ".cache/hype-niri/notch-build-deps/usr"
     sway = shutil.which("sway") or str(prefix / "bin/sway")
     wtype = shutil.which("wtype")
+    grim = shutil.which("grim") or str(prefix / "bin/grim")
     cargo = shutil.which("cargo") or str(Path.home() / ".cargo/bin/cargo")
-    if not Path(sway).is_file() or not wtype or not Path(cargo).is_file():
+    if not all(Path(tool).is_file() for tool in (sway, grim, cargo)) or not wtype:
         raise SystemExit(
-            "Install test-only Sway, wtype and Cargo to run isolated GUI checks"
+            "Install test-only Sway, grim, wtype and Cargo to run isolated GUI checks"
         )
     with tempfile.TemporaryDirectory(prefix="hype-native-protocol-") as temporary:
         root = Path(temporary)
@@ -34,6 +35,7 @@ def main():
         config.write_text(
             "output HEADLESS-1 resolution 2880x1800 scale 2 position 0 0\n"
             "output HEADLESS-2 resolution 1920x1080 scale 1 position 1440 0\n"
+            "output * bg #3a5f8f solid_color\n"
             "input * xkb_layout us\n"
         )
         bus_config = root / "bus.conf"
@@ -64,12 +66,17 @@ def main():
             GTK_A11Y="none",
             GDK_BACKEND="wayland",
             GSK_RENDERER="cairo",
+            PATH=f"{Path(grim).parent}:{env['PATH']}",
             PULSE_SERVER=f"unix:{root / 'absent-pulse'}",
             LD_LIBRARY_PATH=f"{Path.home() / '.local/lib'}:{prefix / 'lib'}",
             PKG_CONFIG_PATH=f"{Path.home() / '.local/lib/pkgconfig'}:{prefix / 'lib/pkgconfig'}",
             HYPE_NATIVE_PROTOCOL_TESTS="1",
             HYPE_CONTROL_TEST_BINARY=os.environ.get(
-                "HYPE_CONTROL_BINARY", str(REPO / "target/debug/hype-control")
+                "HYPE_CONTROL_BINARY",
+                str(
+                    Path(os.environ.get("CARGO_TARGET_DIR", REPO / "target"))
+                    / "debug/hype-control"
+                ),
             ),
         )
         # Keep HOME only for Cargo's existing toolchain; all desktop XDG roots are private.
@@ -124,6 +131,10 @@ def main():
                         "dialog::tests::gtk4_wallpaper_preview_loads_inside_the_control_event_loop",
                     ),
                     ("hype-notch", "ui::tests::gtk4_parity_and_native_dbus"),
+                    (
+                        "hype-desktop",
+                        "splash::tests::gtk4_reload_splash_covers_every_output_and_exits_after_input_closes",
+                    ),
                     (
                         "hype-desktop",
                         "keyboard::protocol_tests::gtk_entry_receives_complete_unicode_sequence",

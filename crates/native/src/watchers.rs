@@ -61,7 +61,7 @@ const SLEEP: &str = "hype-sleep-watch.service";
 const CLIPBOARD: &str = "hype-clipboard-watch.service";
 const SWAYIDLE_HOOK: &[u8] = br#""$HOME/.config/scripts/prepare-sleep.sh""#;
 
-fn systemctl(args: &[&str]) -> std::io::Result<std::process::Output> {
+pub(crate) fn systemctl(args: &[&str]) -> std::io::Result<std::process::Output> {
     Command::new("systemctl").arg("--user").args(args).output()
 }
 
@@ -196,6 +196,18 @@ pub fn start() -> Result<()> {
     let sleep = start_unit(SLEEP);
     let clipboard = start_unit(CLIPBOARD);
     sleep.and(clipboard)
+}
+
+pub(crate) fn restart() -> Result<()> {
+    let mut inactive = false;
+    for unit in [SLEEP, CLIPBOARD] {
+        if !systemctl(&["is-active", "--quiet", unit])?.status.success() {
+            inactive = true;
+        } else if !systemctl(&["restart", unit])?.status.success() {
+            return Err(err(format!("Could not restart {unit}")));
+        }
+    }
+    if inactive { start() } else { Ok(()) }
 }
 
 #[cfg(test)]

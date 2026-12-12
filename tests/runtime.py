@@ -341,6 +341,102 @@ class RuntimeTests(RuntimeFixture):
         )
         self.assertEqual(self.log.read_text(), "started")
 
+    def test_reload_desktop_restarts_only_its_own_components(self):
+        self.waybar_fixture()
+        self.optional_groups(["bluetooth"])
+        layers = self.root / "layers"
+        layers.mkdir()
+        loop = "while :; do sleep 0.05; done"
+
+        def component(name, layer=None):
+            body = f'printf "{name} %s\\n" "$$" >> "$FIXTURE_LOG"\n'
+            if layer:
+                body += (
+                    f'touch "$FIXTURE_ROOT/layers/{layer}"\n'
+                    f"trap 'rm -f \"$FIXTURE_ROOT/layers/{layer}\"; exit 0' TERM\n"
+                )
+            return body + f'printf "%s" "$$" > "$FIXTURE_ROOT/{name}.pid"\n{loop}'
+
+        self.mock("waybar", component("waybar", "waybar"))
+        for applet in ("nm-applet", "blueman-applet", "warp-taskbar"):
+            self.mock(applet, component(applet))
+        self.mock("hypridle", "exit 1")
+        self.mock(
+            "systemctl",
+            'printf "systemctl %s\\n" "$*" >> "$FIXTURE_LOG"\n'
+            'case "$2" in\n'
+            '  is-active) [[ -e "$FIXTURE_ROOT/active-$4" ]] ;;\n'
+            '  restart) [[ ! -e "$FIXTURE_ROOT/fail-$3" ]] ;;\n'
+            "esac",
+        )
+        self.mock(
+            "mako",
+            'printf "mako\\n" >> "$FIXTURE_LOG"\n'
+            "exec /usr/bin/python3 -c 'from gi.repository import Gio, GLib\n"
+            'Gio.bus_own_name(Gio.BusType.SESSION, "org.freedesktop.Notifications", 0)\n'
+            "GLib.MainLoop().run()'",
+        )
+        for unit in ("hypridle.service", "hype-sleep-watch.service"):
+            (self.root / f"active-{unit}").touch()
+        scripts = self.home / ".config/scripts"
+        scripts.mkdir(parents=True)
+        shutil.copy(shutil.which("bash"), scripts / "hype-notch")
+        notch = self.root / "notch-env"
+        notch.write_text(
+            "[[ $0 == */hype-notch ]] || return 0\n"
+            '[[ -z $WAYLAND_DISPLAY ]] || { printf "%s" "$$" > "$FIXTURE_ROOT/other.pid"; '
+            f"{loop}; }}\n" + component("notch", "hype-notch")
+        )
+        self.isolated(
+            "control start-waybar &\n"
+            '"$HOME/.config/scripts/hype-notch" < /dev/null &\n'
+            'WAYLAND_DISPLAY=other "$HOME/.config/scripts/hype-notch" < /dev/null &\n'
+            "control start-tray-applets\n"
+            "warp-taskbar &\n"
+            "for name in waybar notch other nm-applet blueman-applet warp-taskbar; do\n"
+            '    wait_for "$FIXTURE_ROOT/$name.pid"\n'
+            "done\n"
+            'other=$(cat "$FIXTURE_ROOT/other.pid")\n'
+            'warp=$(cat "$FIXTURE_ROOT/warp-taskbar.pid")\n'
+            "control reload-desktop\n"
+            'kill -0 "$other" "$warp"',
+            extra_env={"BASH_ENV": str(notch)},
+        )
+        started = [line.split()[0] for line in self.log.read_text().splitlines()]
+        for name, count in [
+            ("waybar", 2),
+            ("notch", 2),
+            ("nm-applet", 2),
+            ("blueman-applet", 2),
+            ("warp-taskbar", 1),
+            ("mako", 1),
+        ]:
+            self.assertEqual(started.count(name), count, name)
+        log = self.log.read_text()
+        for call in (
+            "systemctl --user restart hypridle.service",
+            "systemctl --user restart hype-sleep-watch.service",
+            "systemctl --user start hype-clipboard-watch.service",
+        ):
+            self.assertIn(call, log)
+        self.assertNotIn("restart hype-clipboard-watch.service", log)
+        requests = map(json.loads, self.take_lines(self.root / "niri-log"))
+        self.assertIn({"Action": {"LoadConfigFile": {}}}, list(requests))
+
+        for path in layers.iterdir():
+            path.unlink()
+        (self.root / "fail-hypridle.service").touch()
+        failed = self.control(
+            "reload-desktop", extra_env={"BASH_ENV": str(notch)}, status=1
+        )
+        self.assertIn("Could not restart: Idle", failed.stderr)
+
+        self.log.unlink()
+        with (self.runtime / "hype-reload.lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.control("reload-desktop")
+        self.assertFalse(self.log.exists())
+
     def test_menu_toggle_closes_existing_menu_and_reopens_after_cancel(self):
         self.mock("wofi", "while :; do sleep 0.05; done")
         self.mock(

@@ -264,7 +264,7 @@ impl Controller {
     fn start_services(self: &Rc<Self>) {
         self.fetch_weather();
         self.watch_bluetooth();
-        prune_shelf();
+        prune_shelf(self);
         let weak = Rc::downgrade(self);
         *self.weather_source.borrow_mut() =
             Some(glib::timeout_add_seconds_local(1800, move || {
@@ -749,14 +749,26 @@ async fn notify_bluetooth(
     app.send_notification(Some(&format!("bluetooth:{path}")), &notification);
 }
 
-fn prune_shelf() {
-    glib::spawn_future_local(async {
+fn prune_shelf(controller: &Rc<Controller>) {
+    let weak = Rc::downgrade(controller);
+    glib::spawn_future_local(async move {
         let result = gio::spawn_blocking(|| {
             crate::shelf::prune(&crate::shelf::cache_dir(), std::time::SystemTime::now())
         })
         .await;
-        if let Ok(Err(error)) = result {
-            eprintln!("Could not clean up the notch shelf: {error}");
+        match result {
+            Ok(Ok(mut files)) if !files.is_empty() => {
+                if let Some(this) = weak.upgrade() {
+                    let now = Instant::now();
+                    files.sort_by_key(|(_, left)| *left);
+                    for (file, left) in files {
+                        this.shelf.borrow_mut().restore(file, now + left);
+                    }
+                    this.sync_shelf();
+                }
+            }
+            Ok(Err(error)) => eprintln!("Could not clean up the notch shelf: {error}"),
+            _ => (),
         }
     });
 }
@@ -777,6 +789,8 @@ impl Drop for Controller {
         if let Some(source) = self.shelf_source.take() {
             source.remove();
         }
+        // Unexpired shelf copies outlive a restart; the next notch restores them.
+        std::mem::forget(self.shelf.take());
         if let Some(source) = self.weather_source.take() {
             source.remove();
         }

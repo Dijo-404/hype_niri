@@ -40,7 +40,20 @@ class NiriFixture(socketserver.StreamRequestHandler):
         with self.server.log.open("ab") as log:
             log.write(request)
         self.server.requests.put(json.loads(request))
-        self.wfile.write(b'{"Ok":"Handled"}\n')
+        layers = self.server.log.with_name("layers")
+        reply = "Handled"
+        if layers.is_dir() and request in (b'"Outputs"\n', b'"Layers"\n'):
+            output = "TEST-1"
+            reply = {
+                "Outputs": {"Outputs": {output: {"name": output, "logical": {}}}},
+                "Layers": {
+                    "Layers": [
+                        {"namespace": path.name, "output": output}
+                        for path in layers.iterdir()
+                    ]
+                },
+            }[json.loads(request)]
+        self.wfile.write(json.dumps({"Ok": reply}).encode() + b"\n")
 
 
 class PrivateBus:

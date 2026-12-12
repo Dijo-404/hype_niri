@@ -221,23 +221,34 @@ async fn blueman_manager(args: &[OsString]) -> Result<()> {
     Err(command.exec().into())
 }
 
-async fn start_tray_applets() -> Result<()> {
-    let Some(_launching) = runtime::lock("hype-tray-applets.lock", Duration::ZERO)? else {
-        return Ok(());
-    };
+pub(crate) fn tray_applets() -> Result<Vec<(&'static str, &'static [&'static str])>> {
     let config = env::var_os("XDG_CONFIG_HOME")
         .filter(|path| !path.is_empty())
         .map(std::path::PathBuf::from)
         .unwrap_or(runtime::home()?.join(".config"));
     let groups = fs::read_to_string(config.join("hype-niri/optional-groups")).unwrap_or_default();
-    for (name, args, group) in [
+    Ok(enabled_applets(&groups))
+}
+
+pub(crate) fn enabled_applets(groups: &str) -> Vec<(&'static str, &'static [&'static str])> {
+    [
         ("nm-applet", &["--indicator"][..], None),
         ("blueman-applet", &[][..], Some("bluetooth")),
         ("warp-taskbar", &[][..], Some("warp")),
-    ] {
-        if group.is_some_and(|group| !groups.lines().any(|line| line.trim() == group)) {
-            continue;
-        }
+    ]
+    .into_iter()
+    .filter(|(_, _, group)| {
+        group.is_none_or(|group| groups.lines().any(|line| line.trim() == group))
+    })
+    .map(|(name, args, _)| (name, args))
+    .collect()
+}
+
+pub(crate) async fn start_tray_applets() -> Result<()> {
+    let Some(_launching) = runtime::lock("hype-tray-applets.lock", Duration::ZERO)? else {
+        return Ok(());
+    };
+    for (name, args) in tray_applets()? {
         if runtime::named_processes(name).next().is_some() {
             continue;
         }
