@@ -159,10 +159,6 @@ impl Installer {
             "system/systemd/user/hype-auto-power-profile.service",
             "system/systemd/user/hype-sleep-watch.service",
             "system/systemd/user/hype-clipboard-watch.service",
-            "system/systemd/user@.service.d/60-hype-niri-oomd.conf",
-            "system/systemd/user/niri.service.d/60-hype-niri-oomd.conf",
-            "system/sysctl.d/60-hype-niri-memory.conf",
-            "system/tmpfiles.d/60-hype-niri-memory.conf",
             "config/wireplumber/wireplumber.conf.d/60-hype-niri-audio.conf",
             "system/polkit/49-udisks2.rules",
             "system/polkit/50-network-manager.rules",
@@ -170,7 +166,14 @@ impl Installer {
             "crates/notch/Cargo.toml",
             "crates/notch/style.css",
             "crates/installer/Cargo.toml",
-        ] {
+        ]
+        .into_iter()
+        .chain(
+            crate::system::OOM_FILES
+                .iter()
+                .chain(crate::system::MEMORY_FILES)
+                .map(|(source, _)| *source),
+        ) {
             fs::File::open(self.source.join(file))
                 .map_err(|e| error(format!("Required source file {file}: {e}")))?;
         }
