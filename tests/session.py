@@ -93,5 +93,21 @@ class MonitorTests(RuntimeFixture):
         )
 
 
+class DoctorTests(RuntimeFixture):
+    def test_doctor_reports_desktop_processes_without_niri_service(self):
+        self.mock("waybar", 'touch "$FIXTURE_LOG"\nwhile :; do sleep 0.05; done')
+        result = self.isolated(
+            "waybar & bar=$!\n"
+            'wait_for "$FIXTURE_LOG"\n'
+            "control doctor\n"
+            'kill "$bar"\n'
+            'wait "$bar" || :'
+        )
+        rows = [line.split() for line in result.stdout.splitlines()]
+        self.assertIn("waybar", [row[1] for row in rows if len(row) > 1])
+        self.assertNotIn("hype-control", [row[1] for row in rows if len(row) > 1])
+        self.assertIn("skipped the stray process check", result.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
