@@ -6,7 +6,9 @@ StartLimitIntervalSec=0
 [Service]
 Type=notify
 ExecStart=%h/.config/scripts/hype-control prepare-sleep --watch
+Slice=session.slice
 TimeoutStartSec=20
+TimeoutStopSec=5
 KillMode=process
 Restart=always
 RestartSec=2

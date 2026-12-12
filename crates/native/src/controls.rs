@@ -200,18 +200,20 @@ async fn set_profile(connection: &gio::DBusConnection, profile: &str) -> Result<
     .await
 }
 
+async fn power_profile_menu() -> Result<()> {
+    let connection = bus::system().await?;
+    let order = ["performance", "balanced", "power-saver"];
+    let choices = order.map(|profile| {
+        let (icon, name) = profile_label(profile);
+        format!("{icon} {name}")
+    });
+    let selected = dialog::choose("Power Profile", &choices).await?;
+    apply_profile(&connection, selected.map(|index| order[index]), None).await
+}
+
 async fn power_profile(action: &str) -> Result<()> {
     let connection = bus::system().await?;
     let (profile, cycle_lock) = match action {
-        "menu" => {
-            let order = ["performance", "balanced", "power-saver"];
-            let choices = order.map(|profile| {
-                let (icon, name) = profile_label(profile);
-                format!("{icon} {name}")
-            });
-            let selected = dialog::choose("Power Profile", &choices).await?;
-            (selected.map(|index| order[index]), None)
-        }
         "cycle" => {
             let order = PROFILE_NAMES;
             let lock = runtime::lock("hype-power-profile-cycle.lock", Duration::from_secs(5))?
@@ -244,8 +246,18 @@ async fn power_profile(action: &str) -> Result<()> {
             return Ok(());
         }
     };
+    apply_profile(&connection, profile, cycle_lock).await
+}
+
+/// A cycle keeps its lock until the change lands and reports failure; the menu only notifies.
+async fn apply_profile(
+    connection: &gio::DBusConnection,
+    profile: Option<&str>,
+    cycle_lock: Option<runtime::Lock>,
+) -> Result<()> {
     if let Some(profile) = profile {
-        let result = set_profile(&connection, profile).await;
+        let result = set_profile(connection, profile).await;
+        let cycle = cycle_lock.is_some();
         drop(cycle_lock);
         match result {
             Ok(()) => {
@@ -262,7 +274,7 @@ async fn power_profile(action: &str) -> Result<()> {
                     "",
                 )
                 .await;
-                if action == "cycle" {
+                if cycle {
                     return Err(error);
                 }
             }
@@ -541,12 +553,21 @@ async fn auto_power_profile(action: &str) -> Result<()> {
 }
 
 pub async fn run(command: &str, args: &[String]) -> Result<()> {
+    if command == "power-profile" && args.first().is_some_and(|action| action == "menu") {
+        return power_profile_menu().await;
+    }
+    run_headless(command, args).await
+}
+
+/// The controls that open no GTK window, shared with hype-status.
+pub async fn run_headless(command: &str, args: &[String]) -> Result<()> {
     let action = args.first().map(String::as_str).unwrap_or("");
     match command {
         "temperature" => crate::temperature::run(command, args).await,
         "brightness" => brightness(action).await,
         "volume" => audio(false, action).await,
         "mic" => audio(true, action).await,
+        "power-profile" if action == "menu" => Err(err("Run hype-control power-profile menu")),
         "power-profile" => power_profile(action).await,
         "auto-power-profile" => auto_power_profile(action).await,
         _ => Err(err(format!("Unknown control: {command}"))),

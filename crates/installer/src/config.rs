@@ -103,6 +103,7 @@ const WAYBAR_COMPATIBILITY: &[&str] = &[
     "temperature-control",
     "volume-control",
 ];
+const WAYBAR_CONNECTIVITY: &str = "\"modules\": [\"custom/hotspot\", \"tray\", \"bluetooth\"]";
 
 impl Installer {
     fn managed_directory(&self) -> Result<PathBuf> {
@@ -508,21 +509,20 @@ impl Installer {
                 "waybar" => {
                     let path = staged.join("config.jsonc");
                     let contents = fs::read_to_string(&path)?;
-                    let mut modules = vec!["\"custom/hotspot\"", "\"tray\""];
-                    if self.selected("bluetooth") {
-                        modules.push("\"bluetooth\"");
-                    }
+                    let mut modules = vec!["\"custom/hotspot\"", "\"tray\"", "\"bluetooth\""];
                     if self.selected("stealth") {
                         modules.push("\"image#stealth\"");
                     }
-                    let default = "\"modules\": [\"custom/hotspot\", \"tray\"]";
-                    if !contents.contains(default) {
+                    if !contents.contains(WAYBAR_CONNECTIVITY) {
                         return Err(error("Waybar connectivity group template is missing"));
                     }
                     write_file(
                         &path,
                         contents
-                            .replace(default, &format!("\"modules\": [{}]", modules.join(", ")))
+                            .replace(
+                                WAYBAR_CONNECTIVITY,
+                                &format!("\"modules\": [{}]", modules.join(", ")),
+                            )
                             .as_bytes(),
                         0o644,
                     )?;

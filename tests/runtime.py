@@ -128,6 +128,27 @@ class RuntimeTests(RuntimeFixture):
             ["activated", "activated", "deactivated"],
         )
 
+    def test_status_binary_reports_and_stops_holder_started_by_hype_control(self):
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            running = worker.submit(
+                self.isolated,
+                'status() { "${HYPE_CONTROL_FIXTURE%/*}/hype-status" "$@"; }\n'
+                "control caffeine hold old-holder &\n"
+                "holder=$!\n"
+                'wait_for "$XDG_RUNTIME_DIR/caffeine-ready.old-holder"\n'
+                'printf old-holder > "$XDG_RUNTIME_DIR/caffeine_state"\n'
+                "status caffeine\n"
+                "status caffeine stop\n"
+                'wait "$holder"',
+            )
+            kind, reader = self.bus.inhibitors.get(timeout=3)
+            with reader:
+                self.assertEqual(kind, "idle")
+                reader.settimeout(3)
+                self.assertEqual(reader.recv(1), b"")
+            result = running.result(timeout=4)
+        self.assertEqual(json.loads(result.stdout)["class"], "activated")
+
     def test_volume_waits_for_inflight_update(self):
         with ThreadPoolExecutor(max_workers=1) as worker:
             with (self.runtime / "hype-volume-control.lock").open("w") as lock:
@@ -454,13 +475,19 @@ class RuntimeTests(RuntimeFixture):
         self.set_unit("tor.service", "inactive")
         self.assertEqual(self.control("stealth-indicator").stdout, "\n\n")
         self.set_unit("tor.service", "active")
+        active = self.control("stealth-indicator").stdout
         self.assertEqual(
-            self.control("stealth-indicator").stdout.splitlines(),
+            active.splitlines(),
             [
                 str(self.home / ".config/waybar/icons/stealth.svg"),
                 "Stealth mode active · Tor routing",
             ],
         )
+        # Waybar polls the indicator through the GTK-free status binary.
+        status = self.isolated(
+            '"${HYPE_CONTROL_FIXTURE%/*}/hype-status" stealth-indicator'
+        )
+        self.assertEqual(status.stdout, active)
 
     def test_stealth_indicator_detects_legacy_active_installation(self):
         (self.root / "stealth").mkdir()

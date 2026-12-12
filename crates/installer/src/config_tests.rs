@@ -209,7 +209,7 @@ fn fixture(fake: Fake) -> (TempDir, Installer, Rc<Fake>) {
         ("config/niri/config.kdl", "new Niri configuration"),
         (
             "config/waybar/config.jsonc",
-            "{\"modules\": [\"custom/hotspot\", \"tray\"]}",
+            "{\"modules\": [\"custom/hotspot\", \"tray\", \"bluetooth\"]}",
         ),
         (
             "system/systemd/user/hype-auto-power-profile.service",
@@ -1305,6 +1305,11 @@ fn selected_indicators_are_added_to_the_staged_waybar_group() {
                 "\"modules\": [\"custom/hotspot\", \"tray\", \"bluetooth\", \"image#stealth\"]"
             )
     );
+}
+
+#[test]
+fn repository_waybar_template_has_the_connectivity_group_the_installer_rewrites() {
+    assert!(include_str!("../../../config/waybar/config.jsonc").contains(WAYBAR_CONNECTIVITY));
 }
 
 #[test]

@@ -287,21 +287,21 @@ binds {
     Mod+BracketRight { consume-or-expel-window-right; }
     Mod+Comma { consume-window-into-column; }
 
-    F10 allow-when-locked=true { spawn "~/.config/scripts/hype-control" "volume" "mute"; }
-    XF86AudioMute allow-when-locked=true { spawn "~/.config/scripts/hype-control" "volume" "mute"; }
-    F11 allow-when-locked=true { spawn "~/.config/scripts/hype-control" "volume" "down"; }
-    F12 allow-when-locked=true { spawn "~/.config/scripts/hype-control" "volume" "up"; }
-    XF86AudioMicMute allow-when-locked=true { spawn "~/.config/scripts/hype-control" "mic" "mute"; }
-    XF86AudioLowerVolume allow-when-locked=true { spawn "~/.config/scripts/hype-control" "volume" "down"; }
-    XF86AudioRaiseVolume allow-when-locked=true { spawn "~/.config/scripts/hype-control" "volume" "up"; }
+    F10 allow-when-locked=true { spawn "~/.config/scripts/hype-status" "volume" "mute"; }
+    XF86AudioMute allow-when-locked=true { spawn "~/.config/scripts/hype-status" "volume" "mute"; }
+    F11 allow-when-locked=true { spawn "~/.config/scripts/hype-status" "volume" "down"; }
+    F12 allow-when-locked=true { spawn "~/.config/scripts/hype-status" "volume" "up"; }
+    XF86AudioMicMute allow-when-locked=true { spawn "~/.config/scripts/hype-status" "mic" "mute"; }
+    XF86AudioLowerVolume allow-when-locked=true { spawn "~/.config/scripts/hype-status" "volume" "down"; }
+    XF86AudioRaiseVolume allow-when-locked=true { spawn "~/.config/scripts/hype-status" "volume" "up"; }
 
-    XF86AudioPlay allow-when-locked=true { spawn "~/.config/scripts/hype-control" "media" "play-pause"; }
-    XF86AudioPause allow-when-locked=true { spawn "~/.config/scripts/hype-control" "media" "play-pause"; }
-    XF86AudioNext allow-when-locked=true { spawn "~/.config/scripts/hype-control" "media" "next"; }
-    XF86AudioPrev allow-when-locked=true { spawn "~/.config/scripts/hype-control" "media" "previous"; }
+    XF86AudioPlay allow-when-locked=true { spawn "~/.config/scripts/hype-status" "media" "play-pause"; }
+    XF86AudioPause allow-when-locked=true { spawn "~/.config/scripts/hype-status" "media" "play-pause"; }
+    XF86AudioNext allow-when-locked=true { spawn "~/.config/scripts/hype-status" "media" "next"; }
+    XF86AudioPrev allow-when-locked=true { spawn "~/.config/scripts/hype-status" "media" "previous"; }
 
-    XF86MonBrightnessUp allow-when-locked=true { spawn "~/.config/scripts/hype-control" "brightness" "up"; }
-    XF86MonBrightnessDown allow-when-locked=true { spawn "~/.config/scripts/hype-control" "brightness" "down"; }
+    XF86MonBrightnessUp allow-when-locked=true { spawn "~/.config/scripts/hype-status" "brightness" "up"; }
+    XF86MonBrightnessDown allow-when-locked=true { spawn "~/.config/scripts/hype-status" "brightness" "down"; }
 
     Print { screenshot; }
     Ctrl+Print { screenshot-screen; }

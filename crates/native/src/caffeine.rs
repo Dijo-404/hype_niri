@@ -152,6 +152,10 @@ fn executable_matches(running: &Path, expected: &Path) -> bool {
             .strip_suffix(b" (deleted)")
             == Some(expected.as_os_str().as_encoded_bytes())
 }
+// hype-status holds the inhibitor; older hype-control builds held it themselves.
+fn holder_binary(exe: &Path) -> PathBuf {
+    exe.with_file_name("hype-status")
+}
 fn holder_matches(holder: &Holder, exe: &Path) -> bool {
     if !valid_token(&holder.token) || process_start(holder.pid) != Some(holder.start) {
         return false;
@@ -160,7 +164,10 @@ fn holder_matches(holder: &Holder, exe: &Path) -> bool {
     if !fs::metadata(&proc).is_ok_and(|m| m.uid() == unsafe { libc::geteuid() }) {
         return false;
     }
-    if !fs::read_link(proc.join("exe")).is_ok_and(|p| executable_matches(&p, exe)) {
+    if !fs::read_link(proc.join("exe")).is_ok_and(|p| {
+        executable_matches(&p, &holder_binary(exe))
+            || executable_matches(&p, &exe.with_file_name("hype-control"))
+    }) {
         return false;
     }
     let Ok(cmd) = fs::read(proc.join("cmdline")) else {
@@ -236,7 +243,7 @@ async fn start(dir: &Path) -> Result<()> {
     stop(dir).await?;
     let token = format!("{}-{:016x}", std::process::id(), rand::random::<u64>());
     let ready = ready_path(dir, &token);
-    let mut child = Command::new(std::env::current_exe()?)
+    let mut child = Command::new(holder_binary(&std::env::current_exe()?))
         .args(["caffeine", "hold", &token])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -535,5 +542,9 @@ mod tests {
             Path::new("/other/hype-control (deleted)"),
             Path::new("/opt/hype-control")
         ));
+        assert_eq!(
+            holder_binary(Path::new("/opt/hype-control (deleted)")),
+            Path::new("/opt/hype-status")
+        );
     }
 }
