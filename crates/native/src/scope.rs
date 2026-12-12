@@ -96,17 +96,18 @@ impl Drop for Launches {
 }
 
 /// Moves this process into its own scope before it execs `app`. A process that a systemd
-/// service runs, or one already in its own hype scope, stays where it is so the service
+/// service runs, or one already in its own hype app scope, stays where it is so the service
 /// keeps tracking its main process.
 pub async fn adopt_self(app: &str, slice: Slice) {
-    let cgroup = cgroup_of(std::process::id()).unwrap_or_default();
-    if cgroup.ends_with(".scope") && !cgroup.contains("/app-hype-") && !is_session_scope(&cgroup) {
+    if leaves(&cgroup_of(std::process::id()).unwrap_or_default()) {
         adopt_to(std::process::id(), app, slice, SELF_TIMEOUT_MS).await;
     }
 }
 
-fn is_session_scope(cgroup: &str) -> bool {
-    cgroup.contains("/session.slice/hype-")
+/// A shell component's session scope is always left, so an app that Waybar starts does not
+/// stay in Waybar's scope.
+fn leaves(cgroup: &str) -> bool {
+    cgroup.ends_with(".scope") && !cgroup.contains("/app.slice/app-hype-")
 }
 
 /// Moves a spawned process into its own app scope, named after the program it runs.
@@ -274,7 +275,7 @@ fn unit_name(app: &str, pid: u32, slice: Slice) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_TIMEOUT_MS, Slice, descendants, launch, start_scope, unit_name};
+    use super::{DEFAULT_TIMEOUT_MS, Slice, descendants, launch, leaves, start_scope, unit_name};
     use gtk::{gio, glib};
     use std::{
         fs,
@@ -392,6 +393,21 @@ mod tests {
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(moved.is_some(), "{found}");
+    }
+
+    #[test]
+    fn self_adoption_leaves_launcher_and_session_scopes_only() {
+        let leaves_unit = |unit: &str| {
+            leaves(&format!(
+                "/user.slice/user-1000.slice/user@1000.service/{unit}"
+            ))
+        };
+        assert!(leaves_unit(r"app.slice/app-niri-hype\x2dcontrol-9.scope"));
+        // An app started from a Waybar click must not stay in Waybar's scope.
+        assert!(leaves_unit("session.slice/hype-waybar-9.scope"));
+        assert!(!leaves_unit("app.slice/app-hype-alacritty-9.scope"));
+        assert!(!leaves_unit("session.slice/niri.service"));
+        assert!(!leaves(""));
     }
 
     #[test]

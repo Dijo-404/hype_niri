@@ -263,7 +263,7 @@ async fn start_tray_applets() -> Result<()> {
     Ok(())
 }
 
-fn start_waybar(restart: bool) -> Result<()> {
+async fn start_waybar(restart: bool) -> Result<()> {
     let began = Instant::now();
     if restart && terminate_named("waybar") {
         while runtime::named_processes("waybar").next().is_some() && began.elapsed() < WAYBAR_WAIT {
@@ -287,6 +287,8 @@ fn start_waybar(restart: bool) -> Result<()> {
     let mut command = app_with_theme("waybar");
     command.arg("--config").arg(config);
     lock.inherit(&mut command);
+    // Keep the bar apart from its launcher and from the apps its clicks start.
+    scope::adopt_self("waybar", scope::Slice::Session).await;
     Err(command.exec().into())
 }
 
@@ -402,8 +404,8 @@ pub async fn run(command: &str, args: &[OsString]) -> Result<i32> {
         "stop-waybar" if args.is_empty() => {
             terminate_named("waybar");
         }
-        "start-waybar" if args.is_empty() => start_waybar(false)?,
-        "start-waybar" if args == ["--restart"] => start_waybar(true)?,
+        "start-waybar" if args.is_empty() => start_waybar(false).await?,
+        "start-waybar" if args == ["--restart"] => start_waybar(true).await?,
         "stealth-indicator" if args.is_empty() => stealth_indicator().await?,
         _ => return Err(err(format!("Invalid arguments for {command}"))),
     }
