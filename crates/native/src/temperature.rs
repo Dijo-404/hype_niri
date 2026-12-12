@@ -4,7 +4,10 @@ use serde_json::{Value, json};
 use std::{
     fs,
     path::{Path, PathBuf},
+    time::Duration,
 };
+
+const TICK_US: u64 = 5_000_000;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 struct Sensor {
@@ -180,6 +183,28 @@ fn select(hwmon: &Path, thermal: &Path, cache: &Path) -> Option<(Sensor, i64)> {
     Some((sensor, value))
 }
 
+/// Reads the sensor kept from the last tick and selects again only once it stops giving a
+/// valid reading. The resolved device path disappears when hwmon devices are renumbered.
+fn reading(
+    kept: Option<Sensor>,
+    hwmon: &Path,
+    thermal: &Path,
+    cache: &Path,
+) -> Option<(Sensor, i64)> {
+    kept.and_then(|sensor| {
+        let value = celsius(&first_line(&sensor.resolved)?)?;
+        Some((sensor, value))
+    })
+    .or_else(|| select(hwmon, thermal, cache))
+}
+
+/// Time until the next 5 s step of the shared monotonic clock, so each bar's watcher wakes
+/// at the same moment.
+fn until_next_tick(now_us: i64) -> Duration {
+    // GLib truncates timeouts to whole milliseconds; rounding up avoids an early second tick.
+    Duration::from_millis((TICK_US - now_us.unsigned_abs() % TICK_US).div_ceil(1000))
+}
+
 fn output(reading: Option<(Sensor, i64)>, warning: i64, critical: i64) -> Value {
     let Some((sensor, value)) = reading else {
         return json!({"text":"--°", "tooltip":"Temperature unavailable", "class":"missing"});
@@ -225,8 +250,11 @@ pub async fn run(_command: &str, args: &[String]) -> Result<()> {
     let warning = threshold("HYPE_NIRI_TEMP_WARNING", 70);
     let critical = threshold("HYPE_NIRI_TEMP_CRITICAL", 80);
     let mut previous = None;
+    let mut sensor = None;
     loop {
-        let reading = output(select(&hwmon, &thermal, &cache), warning, critical);
+        let current = reading(sensor.take(), &hwmon, &thermal, &cache);
+        sensor = current.as_ref().map(|(sensor, _)| sensor.clone());
+        let reading = output(current, warning, critical);
         if previous.as_ref() != Some(&reading) {
             let mut out = std::io::stdout().lock();
             writeln!(out, "{reading}")?;
@@ -236,7 +264,7 @@ pub async fn run(_command: &str, args: &[String]) -> Result<()> {
         if !watch {
             return Ok(());
         }
-        gtk::glib::timeout_future(std::time::Duration::from_secs(5)).await;
+        gtk::glib::timeout_future(until_next_tick(gtk::glib::monotonic_time())).await;
     }
 }
 
@@ -338,6 +366,32 @@ mod tests {
         fs::write(&first, "invalid").unwrap();
         sensor(&hwmon, "hwmon1", "coretemp", "Core", "85000");
         assert_eq!(select(&hwmon, &thermal, &cache).unwrap().1, 85);
+    }
+    #[test]
+    fn kept_sensor_is_read_until_its_device_disappears() {
+        let root = tempfile::tempdir().unwrap();
+        let hwmon = root.path().join("hwmon");
+        let thermal = root.path().join("thermal");
+        let cache = root.path().join("cache");
+        let first = sensor(&hwmon, "hwmon0", "coretemp", "Package id 0", "45000");
+        let (kept, value) = reading(None, &hwmon, &thermal, &cache).unwrap();
+        assert_eq!((kept.path.as_path(), value), (first.as_path(), 45));
+        // A hotter peer appearing later does not trigger a new scan.
+        sensor(&hwmon, "hwmon1", "coretemp", "Package id 1", "85000");
+        fs::remove_file(&cache).unwrap();
+        fs::write(&first, "50000").unwrap();
+        let (kept, value) = reading(Some(kept), &hwmon, &thermal, &cache).unwrap();
+        assert_eq!(value, 50);
+        assert!(!cache.exists());
+        fs::remove_dir_all(first.parent().unwrap()).unwrap();
+        assert_eq!(reading(Some(kept), &hwmon, &thermal, &cache).unwrap().1, 85);
+    }
+    #[test]
+    fn ticks_align_to_whole_steps_of_the_monotonic_clock() {
+        assert_eq!(until_next_tick(0), Duration::from_secs(5));
+        assert_eq!(until_next_tick(4_999_500), Duration::from_millis(1));
+        assert_eq!(until_next_tick(5_000_001), Duration::from_secs(5));
+        assert_eq!(until_next_tick(12_345_678), Duration::from_millis(2655));
     }
     #[test]
     fn gpu_only_is_missing_and_tooltip_is_json_safe() {
