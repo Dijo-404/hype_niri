@@ -264,7 +264,7 @@ impl View {
         window.set_anchor(Edge::Top, true);
         // Ignore Waybar's exclusive zone; 48 logical pixels clears this repo's bar.
         window.set_exclusive_zone(-1);
-        window.set_margin(Edge::Top, 48);
+        window.set_margin(Edge::Top, top_margin(State::Hidden));
         window.set_keyboard_mode(KeyboardMode::OnDemand);
         let stage = gtk::Box::new(gtk::Orientation::Vertical, 0);
         stage.set_valign(gtk::Align::Start);
@@ -1170,6 +1170,7 @@ impl View {
             source.remove();
         }
         let was_hidden = self.state.replace(state) == State::Hidden;
+        self.window.set_margin(Edge::Top, top_margin(state));
         self.shelf.set_visible(state == State::Shelf);
         self.header.set_visible(state != State::Shelf);
         self.body.set_visible(state == State::Open);
@@ -1755,6 +1756,9 @@ impl View {
             });
         }
     }
+}
+pub(crate) fn top_margin(state: State) -> i32 {
+    if state == State::Hidden { 47 } else { 48 }
 }
 pub fn flow_desktop() -> Option<gio_unix::DesktopAppInfo> {
     gio_unix::DesktopAppInfo::new("dev.hype.Flow.desktop")
