@@ -622,6 +622,13 @@ impl Installer {
                 ));
             }
         }
+        // hyprlock reads this link; the wallpaper controller later swaps in a lock-sized copy.
+        let lock = pointer.with_file_name("lock_wallpaper");
+        if metadata(&lock)?.is_none()
+            && let Ok(target) = fs::read_link(&pointer)
+        {
+            write_symlink(&target, &lock)?;
+        }
         self.save_optional_groups()?;
         let autostart = self.prepare_user_directory(".config/autostart")?;
         // start-tray-applets launches these; the XDG copies would race it without its flags.

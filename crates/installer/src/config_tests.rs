@@ -680,12 +680,16 @@ fn wallpaper_seed_handles_large_directories_and_keeps_existing_files_and_pointer
     let pointer = installer.user(".local/state/niri/current_wallpaper");
     assert_eq!(fs::read_to_string(first.clone()).unwrap(), "user wallpaper");
     assert_eq!(fs::read_link(&pointer).unwrap(), first);
+    let lock = installer.user(".local/state/niri/lock_wallpaper");
+    assert_eq!(fs::read_link(&lock).unwrap(), first);
     assert!(installer.user(".config/niri/outputs.kdl").exists());
     fs::remove_file(&pointer).unwrap();
     let chosen = wallpapers.join("00001 wallpaper.jpg");
     symlink(&chosen, &pointer).unwrap();
     installer.copy_configs().unwrap();
     assert_eq!(fs::read_link(pointer).unwrap(), chosen);
+    // An existing lock link belongs to the wallpaper controller and stays as it is.
+    assert_eq!(fs::read_link(lock).unwrap(), first);
 }
 
 #[test]
