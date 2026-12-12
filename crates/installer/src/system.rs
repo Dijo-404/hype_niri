@@ -41,6 +41,7 @@ const SYSCTL_SOURCE: &str = "system/sysctl.d/60-hype-niri-memory.conf";
 const SYSCTL_DEST: &str = "/etc/sysctl.d/60-hype-niri-memory.conf";
 const TMPFILES_SOURCE: &str = "system/tmpfiles.d/60-hype-niri-memory.conf";
 const TMPFILES_DEST: &str = "/etc/tmpfiles.d/60-hype-niri-memory.conf";
+const ZRAM_GENERATOR: &str = "/usr/lib/systemd/system-generators/zram-generator";
 pub(crate) const MEMORY_FILES: &[(&str, &str)] = &[
     (SYSCTL_SOURCE, SYSCTL_DEST),
     (TMPFILES_SOURCE, TMPFILES_DEST),
@@ -462,13 +463,14 @@ impl Installer {
             let contents = fs::read(self.source.join(source))?;
             self.write_system(destination, &contents, 0o644)?;
         }
-        self.remove_system(OLD_OOM_DEST)?;
-        self.privileged("systemctl", &["daemon-reload"])?;
         self.privileged("systemctl", &["enable", "--now", OOMD])?;
         self.reload_user_manager("The app OOM policy");
         self.checked_output("systemctl", &["is-enabled", "--quiet", OOMD])?;
         self.checked_output("systemctl", &["is-active", "--quiet", OOMD])?;
         self.check_oom_policy()?;
+        // The old policy stays until the new one is confirmed, so a failure never leaves none.
+        self.remove_system(OLD_OOM_DEST)?;
+        self.privileged("systemctl", &["daemon-reload"])?;
         self.note(format_args!(
             "systemd-oomd enabled and running. Monitored groups:"
         ));
@@ -496,16 +498,11 @@ impl Installer {
 
     /// Runs systemctl against the desktop user's manager, also under sudo.
     fn user_systemctl(&self, args: &[&str]) -> Result<CommandOutput> {
-        let machine = std::env::var("SUDO_USER")
-            .ok()
-            .filter(|_| effective_uid() == 0)
-            .map(|user| format!("{user}@"));
-        let mut full = vec!["--user"];
-        if let Some(machine) = &machine {
-            full.extend(["-M", machine]);
-        }
-        full.extend(args);
-        self.checked_output("systemctl", &full)
+        let full = user_systemctl_args(effective_uid(), std::env::var("SUDO_USER").ok(), args);
+        self.checked_output(
+            "systemctl",
+            &full.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
     }
 
     fn reload_user_manager(&self, change: &str) {
@@ -541,6 +538,13 @@ impl Installer {
     }
 
     pub fn setup_memory(&mut self) -> Result<()> {
+        // swappiness 180 assumes zram; with only disk swap the kernel would swap hard.
+        if !self.system(ZRAM_GENERATOR).is_file() {
+            self.warn(format_args!(
+                "Warning: desktop tuning skipped because zram-generator is not installed. Install the zram-generator package and run the system phase again."
+            ));
+            return Ok(());
+        }
         // Kernel-wide settings need an explicit answer, not the timed default.
         if !self.confirm_explicit(
             "Apply desktop tuning (zram swap at half of RAM, session memory protection, thrashing protection, smaller disk write bursts, huge pages on request, CPU boost after I/O waits, smaller crash dumps and journal, faster boot)?",
@@ -808,15 +812,31 @@ impl Installer {
             return Ok(());
         }
         self.write_system(WARP_LOG_FILTER, WARP_LOG_CONTENTS, 0o644)?;
-        self.command("sudo", &["systemctl", "daemon-reload"])?;
         // The filter needs a restart, which briefly drops a running WARP connection once.
-        self.command("sudo", &["systemctl", "try-restart", "warp-svc"])
+        let applied = self
+            .command("sudo", &["systemctl", "daemon-reload"])
+            .and_then(|()| self.command("sudo", &["systemctl", "try-restart", "warp-svc"]));
+        if applied.is_err() {
+            // Without the file, the next run writes it again and retries the restart.
+            let _ = self.remove_system(WARP_LOG_FILTER);
+        }
+        applied
     }
 }
 
 fn effective_uid() -> u32 {
     // SAFETY: geteuid has no preconditions.
     unsafe { libc::geteuid() }
+}
+
+fn user_systemctl_args(euid: u32, sudo_user: Option<String>, args: &[&str]) -> Vec<String> {
+    let mut full = vec!["--user".to_owned()];
+    // Under sudo, the desktop user's manager is the one SUDO_USER names, not root's.
+    if let Some(user) = sudo_user.filter(|_| euid == 0) {
+        full.extend(["-M".to_owned(), format!("{user}@")]);
+    }
+    full.extend(args.iter().map(|arg| (*arg).to_owned()));
+    full
 }
 
 fn warp_result(output: Result<CommandOutput>) -> std::result::Result<(), String> {
@@ -1700,5 +1720,22 @@ mod lock_tests {
         drop(lock);
         assert!(lock_stealth(&path, true, "busy").is_ok());
         drop(inherited);
+    }
+}
+
+#[cfg(test)]
+mod user_manager_tests {
+    use super::*;
+    #[test]
+    fn user_manager_is_reached_through_sudo_user_only_as_root() {
+        let args = |euid, user: Option<&str>| {
+            user_systemctl_args(euid, user.map(str::to_owned), &["show", "app.slice"])
+        };
+        assert_eq!(
+            args(0, Some("dj")),
+            ["--user", "-M", "dj@", "show", "app.slice"]
+        );
+        assert_eq!(args(1000, Some("dj")), ["--user", "show", "app.slice"]);
+        assert_eq!(args(0, None), ["--user", "show", "app.slice"]);
     }
 }
