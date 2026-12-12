@@ -298,6 +298,31 @@ systemctl --user show session.slice -p MemoryLow
 
 To undo the tuning, delete the files and reboot.
 
+#### SSD TRIM
+
+The system phase enables `fstrim.timer`, which trims mounted filesystems once a week. It enables the timer but does not start a trim.
+
+dm-crypt blocks TRIM unless the boot configuration allows it. When an encrypted disk blocks TRIM on an SSD that supports it, the installer asks before allowing TRIM. The answer defaults to Yes. TRIM keeps the SSD fast. Someone holding the disk can see which blocks are free, but not their contents.
+
+The installer edits the files that carry `cryptdevice=` or `rd.luks.*` options for that disk:
+
+1. `/etc/kernel/cmdline` and `/etc/cmdline.d/*.conf`, which mkinitcpio embeds in unified kernel images. It adds `allow-discards` to the `cryptdevice=` options, or `rd.luks.options=discard` for `rd.luks.*`. Then it runs `sudo mkinitcpio -P`.
+2. `GRUB_CMDLINE_LINUX` or `GRUB_CMDLINE_LINUX_DEFAULT` in `/etc/default/grub`, with the same change, only when no file from item 1 carries the options. Then it runs `sudo grub-mkconfig -o /boot/grub/grub.cfg`.
+3. The `options` lines of systemd-boot entries in `/boot/loader/entries/`.
+4. The options column of `/etc/crypttab.initramfs`, where it adds `discard`. Then it runs `sudo mkinitcpio -P`.
+
+The installer reads files that only root can read, such as those under a `0700` `/boot`, with `sudo`. When a file cannot be read, it changes nothing. When `mkinitcpio`, `grub-mkconfig` or `/boot/grub/grub.cfg` is missing, it reports what is missing and changes nothing. Each changed file keeps a copy next to it, named `<file>.hype-niri-<seconds>.bak`. When the rebuild fails, the installer restores the previous files, so the next run tries again. TRIM starts after the next reboot.
+
+When no file names the disk, the installer prints this command for LUKS2 disks. Replace `<name>` with the mapping name of the disk, for example `root`. The command asks for the disk passphrase:
+
+```bash
+sudo cryptsetup --allow-discards --persistent refresh <name>
+```
+
+After the reboot, `lsblk --discard` shows a non-zero `DISC-MAX` for the encrypted disk.
+
+To undo, restore the `.bak` copy, run the same rebuild command and reboot. For the `cryptsetup` method, run the command again without `--allow-discards`. Run `sudo systemctl disable fstrim.timer` to stop the weekly trim.
+
 ### 6. Shell Setup
 
 `fzf-tab` is installed from `packages/core.txt`; no manual plugin clone is needed.
@@ -377,11 +402,11 @@ This version requires a NetworkManager-managed Wi-Fi or Ethernet default IPv4 ro
 
 The installer detects NVIDIA GPUs after installing packages and picks a driver by PCI device ID:
 
-| Device ID | Generation | Result |
-| --- | --- | --- |
-| `0x1E00` and above | Turing and newer (GTX 16, RTX 20 onwards) | `nvidia-open-dkms`, `nvidia-utils`, `libva-nvidia-driver` |
-| `0x1340` to `0x1DFF` | Maxwell, Pascal, Volta | `nvidia-580xx-dkms`, `nvidia-580xx-utils` (AUR) |
-| Below `0x1340` | Kepler and older | Keeps the open-source `nouveau` driver |
+| Device ID            | Generation                                | Result                                                    |
+| -------------------- | ----------------------------------------- | --------------------------------------------------------- |
+| `0x1E00` and above   | Turing and newer (GTX 16, RTX 20 onwards) | `nvidia-open-dkms`, `nvidia-utils`, `libva-nvidia-driver` |
+| `0x1340` to `0x1DFF` | Maxwell, Pascal, Volta                    | `nvidia-580xx-dkms`, `nvidia-580xx-utils` (AUR)           |
+| Below `0x1340`       | Kepler and older                          | Keeps the open-source `nouveau` driver                    |
 
 The 580xx path has not been tested on real hardware.
 

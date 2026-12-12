@@ -8,7 +8,7 @@ use std::{
     },
     path::{Path, PathBuf},
     thread,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 const SYSTEM_REQUIRED: &[&str] = &["NetworkManager.service", "power-profiles-daemon.service"];
@@ -77,6 +77,14 @@ pub(crate) const MEMORY_FILES: &[(&str, &str)] = &[
         "/etc/systemd/system/ldconfig.service.d/60-hype-niri.conf",
     ),
 ];
+const FSTRIM: &str = "fstrim.timer";
+const KERNEL_CMDLINE: &str = "/etc/kernel/cmdline";
+const CMDLINE_DIR: &str = "/etc/cmdline.d";
+const GRUB_DEFAULTS: &str = "/etc/default/grub";
+const GRUB_CONFIG: &str = "/boot/grub/grub.cfg";
+const LOADER_ENTRIES: &str = "/boot/loader/entries";
+const CRYPTTAB_INITRAMFS: &str = "/etc/crypttab.initramfs";
+type TrimEdit = (String, String, String, u32);
 const WARP_LOG_FILTER: &str = "/etc/systemd/system/warp-svc.service.d/60-hype-niri.conf";
 const WARP_LOG_CONTENTS: &[u8] = b"# warp-svc logs DEBUG lines every few seconds; /var/log/cloudflare-warp keeps them.\n[Service]\nLogFilterPatterns=~DEBUG\nLogFilterPatterns=~^NewNeighbour\n";
 const OOM_PROPERTIES: &[(&str, &str)] = &[
@@ -223,6 +231,7 @@ impl Installer {
         {
             self.warn(format_args!("Warning: {cause}"));
         }
+        self.setup_trim()?;
         if self.selected("docker") {
             if let Err(cause) = self.configure_docker_socket() {
                 self.warn(format_args!(
@@ -586,6 +595,237 @@ impl Installer {
         Ok(())
     }
 
+    pub fn setup_trim(&self) -> Result<()> {
+        if self.unit_present(FSTRIM, false)
+            && let Err(cause) = self.enable_unit(FSTRIM, false, false)
+        {
+            self.warn(format_args!("Warning: {cause}"));
+        }
+        let blocked = self.discard_blocked();
+        if blocked.is_empty() {
+            return Ok(());
+        }
+        let (edits, named) = match self.trim_edits() {
+            Ok(found) => found,
+            Err(cause) => {
+                self.warn(format_args!("Warning: TRIM setup skipped: {cause}"));
+                return Ok(());
+            }
+        };
+        let (covered, manual): (Vec<_>, Vec<_>) =
+            blocked.into_iter().partition(|name| named.contains(name));
+        if !manual.is_empty() {
+            let commands: Vec<_> = manual
+                .iter()
+                .map(|name| format!("sudo cryptsetup --allow-discards --persistent refresh {name}"))
+                .collect();
+            self.warn(format_args!(
+                "Warning: encrypted disk {} blocks TRIM, and no boot configuration names it. On LUKS2, run: {}. It asks for the disk passphrase.",
+                manual.join(", "),
+                commands.join("; ")
+            ));
+        }
+        if covered.is_empty() {
+            return Ok(());
+        }
+        let names = covered.join(", ");
+        if edits.iter().all(|(_, old, new, _)| old == new) {
+            self.note(format_args!(
+                "TRIM is already allowed for {names}; it applies after the next reboot"
+            ));
+            return Ok(());
+        }
+        if !self.confirm(&format!(
+            "Allow TRIM on encrypted disk {names}? TRIM keeps the SSD fast; someone holding the disk can see which blocks are free, not their contents."
+        ))? {
+            self.note(format_args!("TRIM setup skipped"));
+            return Ok(());
+        }
+        match self.apply_trim(&edits) {
+            Ok(()) => self.note(format_args!(
+                "TRIM is allowed for {names}; it applies after the next reboot"
+            )),
+            Err(cause) => self.warn(format_args!("Warning: TRIM setup is incomplete: {cause}")),
+        }
+        Ok(())
+    }
+
+    fn discard_blocked(&self) -> Vec<String> {
+        let read = |path: PathBuf| {
+            fs::read_to_string(path)
+                .unwrap_or_default()
+                .trim()
+                .to_owned()
+        };
+        let supports = |queue: PathBuf| {
+            read(queue.join("discard_max_bytes"))
+                .parse::<u64>()
+                .is_ok_and(|bytes| bytes > 0)
+        };
+        let Ok(devices) = fs::read_dir(self.system("/sys/block")) else {
+            return Vec::new();
+        };
+        let mut names: Vec<_> = devices
+            .flatten()
+            .filter(|device| device.file_name().to_string_lossy().starts_with("dm-"))
+            .map(|device| device.path())
+            .filter(|dm| {
+                let uuid = read(dm.join("dm/uuid"));
+                uuid.starts_with("CRYPT-")
+                    && !["CRYPT-VERITY-", "CRYPT-INTEGRITY-", "CRYPT-SUBDEV-"]
+                        .iter()
+                        .any(|prefix| uuid.starts_with(prefix))
+                    && read(dm.join("queue/discard_max_bytes")) == "0"
+                    && fs::read_dir(dm.join("slaves")).is_ok_and(|slaves| {
+                        slaves.flatten().any(|slave| {
+                            let slave = slave.path();
+                            supports(slave.join("queue")) || supports(slave.join("../queue"))
+                        })
+                    })
+            })
+            .map(|dm| read(dm.join("dm/name")))
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn read_system(&self, absolute: &str) -> Result<Option<(String, u32)>> {
+        let path = self.system(absolute);
+        let cause = match fs::read_to_string(&path)
+            .and_then(|text| Ok((text, path.metadata()?.permissions().mode() & 0o7777)))
+        {
+            Ok(file) => return Ok(Some(file)),
+            Err(cause) if cause.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(cause) => cause,
+        };
+        let script = r#"test ! -e "$1" || { stat -c %a -- "$1" && cat -- "$1"; }"#;
+        let output = self.sudo_read(absolute, cause, script)?;
+        let Some((mode, text)) = output.split_once('\n') else {
+            return Ok(None);
+        };
+        Ok(Some((text.to_owned(), u32::from_str_radix(mode, 8)?)))
+    }
+
+    fn list_system(&self, dir: &str) -> Result<Vec<String>> {
+        let names = match fs::read_dir(self.system(dir)) {
+            Ok(entries) => entries
+                .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+                .collect::<io::Result<Vec<_>>>()?,
+            Err(cause) if cause.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(cause) => self
+                .sudo_read(dir, cause, r#"test ! -d "$1" || ls -A -- "$1""#)?
+                .lines()
+                .map(str::to_owned)
+                .collect(),
+        };
+        let mut paths: Vec<_> = names
+            .into_iter()
+            .filter(|name| name.ends_with(".conf"))
+            .map(|name| format!("{dir}/{name}"))
+            .collect();
+        paths.sort();
+        Ok(paths)
+    }
+
+    fn sudo_read(&self, absolute: &str, cause: io::Error, script: &str) -> Result<String> {
+        if cause.kind() != io::ErrorKind::PermissionDenied
+            || self.root != Path::new("/")
+            || effective_uid() == 0
+        {
+            return Err(error(format!("cannot read {absolute}: {cause}")));
+        }
+        Ok(self
+            .checked_output("sudo", &["sh", "-c", script, "sh", absolute])?
+            .stdout)
+    }
+
+    fn trim_edits(&self) -> Result<(Vec<TrimEdit>, Vec<String>)> {
+        let (mut edits, mut names) = (Vec::new(), Vec::new());
+        let mut edit =
+            |path: &str, line: fn(&str, &mut Vec<String>) -> Option<String>| -> Result<bool> {
+                let Some((old, mode)) = self.read_system(path)? else {
+                    return Ok(false);
+                };
+                let mut found = false;
+                let new = old
+                    .split('\n')
+                    .map(|text| {
+                        line(text, &mut names).map_or_else(
+                            || text.to_owned(),
+                            |edited| {
+                                found = true;
+                                edited
+                            },
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if found {
+                    edits.push((path.to_owned(), old, new, mode));
+                }
+                Ok(found)
+            };
+        let mut uki = edit(KERNEL_CMDLINE, cmdline_discards)?;
+        for path in self.list_system(CMDLINE_DIR)? {
+            uki |= edit(&path, cmdline_discards)?;
+        }
+        if !uki {
+            edit(GRUB_DEFAULTS, grub_discards)?;
+        }
+        for entry in self.list_system(LOADER_ENTRIES)? {
+            edit(&entry, entry_discards)?;
+        }
+        edit(CRYPTTAB_INITRAMFS, crypttab_discards)?;
+        Ok((edits, names))
+    }
+
+    fn apply_trim(&self, edits: &[TrimEdit]) -> Result<()> {
+        let changed: Vec<_> = edits.iter().filter(|(_, old, new, _)| old != new).collect();
+        let initramfs = changed.iter().any(|(path, ..)| {
+            path == KERNEL_CMDLINE || path == CRYPTTAB_INITRAMFS || path.starts_with(CMDLINE_DIR)
+        });
+        let grub = changed.iter().any(|(path, ..)| path == GRUB_DEFAULTS);
+        for (needed, tool) in [(initramfs, "mkinitcpio"), (grub, "grub-mkconfig")] {
+            if needed && !self.runner.available(tool) {
+                return Err(error(format!(
+                    "{tool} is not installed; the boot configuration is unchanged"
+                )));
+            }
+        }
+        if grub && self.read_system(GRUB_CONFIG)?.is_none() {
+            return Err(error(format!(
+                "{GRUB_CONFIG} does not exist; the boot configuration is unchanged"
+            )));
+        }
+        let seconds = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        let applied = (|| -> Result<()> {
+            for (path, old, new, mode) in &changed {
+                let backup = format!("{path}.hype-niri-{seconds}.bak");
+                self.write_system(&backup, old.as_bytes(), *mode)?;
+                self.write_system(path, new.as_bytes(), *mode)?;
+                self.note(format_args!(
+                    "Allowed TRIM in {path}; the previous file is {backup}"
+                ));
+            }
+            if initramfs {
+                self.privileged("mkinitcpio", &["-P"])?;
+            }
+            if grub {
+                self.privileged("grub-mkconfig", &["-o", GRUB_CONFIG])?;
+            }
+            Ok(())
+        })();
+        if let Err(cause) = applied {
+            for (path, old, _, mode) in &changed {
+                self.write_system(path, old.as_bytes(), *mode)?;
+            }
+            return Err(error(format!(
+                "{cause}; restored the previous boot configuration"
+            )));
+        }
+        Ok(())
+    }
+
     pub fn setup_logind(&mut self) -> Result<()> {
         if !self.confirm("Configure systemd-logind to suspend on lid close (but keep running when an external monitor is connected)?")? {
             self.note(format_args!("Lid switch setup skipped"));
@@ -854,6 +1094,103 @@ fn path_arg(path: &Path) -> Result<&str> {
         .ok_or_else(|| error(format!("Path is not valid UTF-8: {}", path.display())))
 }
 
+fn add_option(list: &str, option: &str) -> String {
+    if list
+        .split([',', '='])
+        .any(|item| item == option || item == "discard")
+    {
+        list.to_owned()
+    } else if list.is_empty() {
+        option.to_owned()
+    } else {
+        format!("{list},{option}")
+    }
+}
+
+fn cmdline_discards(cmdline: &str, names: &mut Vec<String>) -> Option<String> {
+    if cmdline.starts_with('#') {
+        return None;
+    }
+    let mut words: Vec<_> = cmdline
+        .split(char::is_whitespace)
+        .map(str::to_owned)
+        .collect();
+    let (mut found, mut luks, mut options) = (false, false, false);
+    for word in &mut words {
+        if let Some(value) = word.strip_prefix("cryptdevice=")
+            && let [device, name, rest @ ..] = &value.splitn(3, ':').collect::<Vec<_>>()[..]
+        {
+            found = true;
+            names.push((*name).to_owned());
+            let list = add_option(rest.first().copied().unwrap_or(""), "allow-discards");
+            *word = format!("cryptdevice={device}:{name}:{list}");
+        } else if let Some(value) = word.strip_prefix("rd.luks.options=") {
+            options |= !value.split_once('=').is_some_and(|(id, _)| {
+                !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+            });
+            *word = format!("rd.luks.options={}", add_option(value, "discard"));
+        } else {
+            luks |= word.starts_with("rd.luks.");
+            if let Some((_, name)) = word
+                .strip_prefix("rd.luks.name=")
+                .and_then(|value| value.split_once('='))
+            {
+                names.push(name.to_owned());
+            } else if let Some(uuid) = word.strip_prefix("rd.luks.uuid=") {
+                names.push(format!("luks-{}", uuid.trim_start_matches("luks-")));
+            }
+        }
+    }
+    if luks && !options {
+        words.push("rd.luks.options=discard".into());
+    }
+    (found || luks || options).then(|| words.join(" "))
+}
+
+fn grub_discards(line: &str, names: &mut Vec<String>) -> Option<String> {
+    let (key, value) = line.split_once('=')?;
+    if key != "GRUB_CMDLINE_LINUX" && key != "GRUB_CMDLINE_LINUX_DEFAULT" {
+        return None;
+    }
+    let quote = value.strip_prefix(['"', '\'']).map_or("", |_| &value[..1]);
+    let inner = value.strip_prefix(quote)?.strip_suffix(quote)?;
+    Some(format!(
+        "{key}={quote}{}{quote}",
+        cmdline_discards(inner, names)?
+    ))
+}
+
+fn entry_discards(line: &str, names: &mut Vec<String>) -> Option<String> {
+    let value = line.strip_prefix("options")?.trim_start();
+    if value.len() == line.len() - "options".len() {
+        return None;
+    }
+    Some(format!(
+        "{}{}",
+        &line[..line.len() - value.len()],
+        cmdline_discards(value, names)?
+    ))
+}
+
+fn crypttab_discards(line: &str, names: &mut Vec<String>) -> Option<String> {
+    let fields: Vec<_> = line.split_whitespace().collect();
+    match fields[..] {
+        [name, ..] if name.starts_with('#') => None,
+        [name, device, ref rest @ ..] => {
+            names.push(name.to_owned());
+            let options = rest.get(1).copied().unwrap_or("");
+            let list = add_option(options, "discard");
+            Some(if list == options {
+                line.to_owned()
+            } else {
+                let key = rest.first().copied().unwrap_or("none");
+                format!("{name} {device} {key} {list}")
+            })
+        }
+        _ => None,
+    }
+}
+
 impl Installer {
     pub fn validate(&mut self) -> Result<()> {
         self.note(format_args!("Validating installation"));
@@ -1068,6 +1405,7 @@ impl Installer {
             }
         }
         self.validate_session_oom();
+        self.validate_trim();
 
         if self.succeeded("systemctl", &["--user", "show-environment"]) {
             for unit in AUDIO_UNITS {
@@ -1138,6 +1476,22 @@ impl Installer {
             self.warn(format_args!(
                 "Warning: niri.service holds {} processes, and systemd-oomd never closes them. Find the launcher that skips app scopes.",
                 procs.lines().count()
+            ));
+        }
+    }
+
+    fn validate_trim(&self) {
+        if self.unit_present(FSTRIM, false) {
+            let state = if self.succeeded("systemctl", &["is-enabled", "--quiet", FSTRIM]) {
+                "enabled"
+            } else {
+                "disabled"
+            };
+            self.note(format_args!("{FSTRIM} {state}"));
+        }
+        for name in self.discard_blocked() {
+            self.note(format_args!(
+                "Encrypted disk {name} blocks TRIM. Reboot if the system phase allowed TRIM; otherwise run the system phase."
             ));
         }
     }
