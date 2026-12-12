@@ -466,7 +466,7 @@ fn relevant_properties(parameters: &glib::Variant, expected_interface: &str) -> 
         })
 }
 
-pub async fn auto_power_profile(action: &str) -> Result<()> {
+async fn auto_power_profile(action: &str) -> Result<()> {
     if action == "--check" {
         let state = read_power(&bus::system().await?).await;
         println!(
