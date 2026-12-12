@@ -381,7 +381,8 @@ pub async fn run(command: &str, args: &[OsString]) -> Result<i32> {
             power_action(action).await?;
         }
         "start-idle" if args.is_empty() => {
-            // Keep the restart synchronous so fallback only runs when the service fails.
+            // Keep the start synchronous so fallback only runs when the service fails.
+            // graphical-session.target usually started hypridle already; start is then a no-op.
             let _ = Command::new("dbus-update-activation-environment")
                 .args([
                     "--systemd",
@@ -393,7 +394,7 @@ pub async fn run(command: &str, args: &[OsString]) -> Result<i32> {
                 ])
                 .status();
             if !Command::new("systemctl")
-                .args(["--user", "restart", "hypridle.service"])
+                .args(["--user", "start", "hypridle.service"])
                 .status()
                 .is_ok_and(|status| status.success())
             {
