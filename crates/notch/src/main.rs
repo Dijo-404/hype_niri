@@ -64,8 +64,7 @@ fn main() -> glib::ExitCode {
         Some("dev.hype_niri.Notch"),
         gio::ApplicationFlags::HANDLES_COMMAND_LINE,
     );
-    // Only the primary instance starts up, so `--toggle` forwards its command without
-    // loading GTK or the style. Exit here: GApplication would still emit command-line.
+    // Exit here: GApplication would still emit command-line.
     app.connect_startup(|_| {
         if !gtk4_layer_shell::is_supported() {
             eprintln!("Niri Notch requires a Wayland session with layer-shell support.");

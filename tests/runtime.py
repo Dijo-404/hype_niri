@@ -483,7 +483,6 @@ class RuntimeTests(RuntimeFixture):
                 "Stealth mode active · Tor routing",
             ],
         )
-        # Waybar polls the indicator through the GTK-free status binary.
         status = self.isolated(
             '"${HYPE_CONTROL_FIXTURE%/*}/hype-status" stealth-indicator'
         )

@@ -8,20 +8,15 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-/// First PCI device ID of Turing, the oldest generation the open modules support.
 const OPEN_MIN: u16 = 0x1E00;
-/// First PCI device ID of Ampere, whose laptop GPUs power off when idle by default.
 const AMPERE_MIN: u16 = 0x2200;
-/// First PCI device ID of Maxwell, the oldest generation the 580 driver supports.
 const LEGACY_MIN: u16 = 0x1340;
 const SECURE_BOOT: &str =
     "/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c";
-/// Stops niri holding about 1 GiB of VRAM: https://niri-wm.github.io/niri/Nvidia.html
 const PROFILE: (&str, &str) = (
     "system/nvidia/50-limit-free-buffer-pool-in-wayland-compositors.json",
     "/etc/nvidia/nvidia-application-profiles-rc.d/50-limit-free-buffer-pool-in-wayland-compositors.json",
 );
-/// Lets a hybrid laptop's Turing GPU power off when idle, which NVIDIA leaves off.
 const POWER: [(&str, &str); 2] = [
     (
         "system/nvidia/nvidia-pm.conf",
@@ -32,7 +27,6 @@ const POWER: [(&str, &str); 2] = [
         "/etc/udev/rules.d/80-nvidia-pm.rules",
     ),
 ];
-/// Shipped files as (source, destination).
 pub(crate) const FILES: [(&str, &str); 3] = [PROFILE, POWER[0], POWER[1]];
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -59,16 +53,12 @@ struct Kernel {
 #[derive(Debug, PartialEq)]
 enum Decision {
     NoGpu,
-    /// A working driver is already installed.
     Present,
-    /// The reason is shown to the user.
     Skip(String),
-    /// The installed driver would boot without graphics. The reason says how to fix it.
     Unsafe(String),
     Install {
         driver: Driver,
         kernels: Vec<Kernel>,
-        /// Another GPU drives the display, so this one should power off when idle.
         hybrid: bool,
         turing: bool,
     },
@@ -87,9 +77,6 @@ fn package_name(name: &str) -> bool {
 }
 
 impl Installer {
-    /// PCI device IDs of NVIDIA display controllers, and whether another
-    /// vendor's GPU drives the boot display. Audio and USB functions use other
-    /// classes and unrelated ID ranges.
     fn nvidia_gpus(&self) -> Result<(Vec<u16>, bool)> {
         let devices = match fs::read_dir(self.system("/sys/bus/pci/devices")) {
             Ok(devices) => devices,
@@ -122,8 +109,6 @@ impl Installer {
         Ok((found, hybrid))
     }
 
-    /// Installed kernels by release, with the package that installed each.
-    /// A kernel installed without pacman has none.
     fn kernels(&self) -> Result<Vec<(String, Option<String>)>> {
         let context =
             |path: &Path, cause: std::io::Error| error(format!("{}: {cause}", path.display()));
@@ -135,7 +120,6 @@ impl Installer {
             let pkgbase = entry.path().join("pkgbase");
             match fs::read_to_string(&pkgbase) {
                 Ok(name) => found.push((release, Some(name.trim().to_owned()))),
-                // Removed kernels leave depmod and DKMS files behind, but never kernel/.
                 Err(cause) if cause.kind() == ErrorKind::NotFound => {
                     if entry.path().join("kernel").is_dir() {
                         found.push((release, None));
@@ -148,7 +132,6 @@ impl Installer {
         Ok(found)
     }
 
-    /// Decides what to do without changing the system.
     fn nvidia_decision(&self) -> Result<Decision> {
         let (gpus, hybrid) = self.nvidia_gpus()?;
         let mut drivers = gpus.iter().map(|&id| driver_for(id));
@@ -212,8 +195,6 @@ impl Installer {
         })
     }
 
-    /// Checks a driver that is already installed: it can be the open driver
-    /// on an older GPU, or a DKMS build an earlier run did not finish.
     fn installed_driver(&self, driver: Driver) -> Result<Decision> {
         let first_installed = |names: &[&str]| -> Result<String> {
             let found = self.output("pacman", &[&["-Qq"][..], names].concat())?;
@@ -252,17 +233,12 @@ const HELD: [libc::c_int; 5] = [
     libc::SIGHUP,
     libc::SIGTSTP,
 ];
-/// Held signals that arrived, one bit per signal number.
 static ARRIVED: AtomicU64 = AtomicU64::new(0);
 
 extern "C" fn defer(signal: libc::c_int) {
     ARRIVED.fetch_or(1 << signal, Ordering::Relaxed);
 }
 
-/// Defers Ctrl+C, Ctrl+Z, terminal hangup and termination until dropped, so
-/// the installer cannot stop between adding the driver and rolling it back.
-/// Dropping restores the previous handlers; `release_signals` then delivers
-/// what arrived.
 struct HoldSignals(Vec<(libc::c_int, libc::sigaction)>);
 
 impl HoldSignals {
@@ -291,8 +267,6 @@ impl Drop for HoldSignals {
     }
 }
 
-/// Sends the signals that arrived while held to the restored handlers: the
-/// TUI stops at its next step and plain mode exits or suspends.
 fn release_signals() {
     let arrived = ARRIVED.swap(0, Ordering::Relaxed);
     for signal in HELD {
@@ -309,8 +283,6 @@ fn notice(message: impl Into<String>) -> NvidiaNotice {
     }
 }
 
-/// Every kernel needs a built and installed module, or it boots without one
-/// while the driver packages keep nouveau blacklisted.
 fn built_for_all<'a>(status: &str, mut releases: impl Iterator<Item = &'a str>) -> bool {
     releases.all(|release| {
         status.lines().any(|line| {
@@ -324,13 +296,10 @@ fn built_for_all<'a>(status: &str, mut releases: impl Iterator<Item = &'a str>) 
 }
 
 impl Installer {
-    /// Installs the matching NVIDIA driver. A driver problem is recorded in
-    /// `self.nvidia` and never fails the desktop install.
     pub fn setup_nvidia(&mut self) -> Result<()> {
         if !self.selected("hardware-nvidia") {
             return Ok(());
         }
-        // Each notice comes with whether it is a warning.
         let outcome = self.nvidia_decision().and_then(|decision| match decision {
             Decision::NoGpu => Ok(None),
             Decision::Present => {
@@ -359,7 +328,6 @@ impl Installer {
                     .map(Some)
             }
         });
-        // Errors that reach here happened before any driver package was added.
         let outcome = outcome.unwrap_or_else(|cause| {
             let skipped = notice(format!("NVIDIA driver setup was skipped: {cause}"));
             Some((skipped, true))
@@ -373,7 +341,6 @@ impl Installer {
         Ok(())
     }
 
-    /// Inert without the NVIDIA driver, so it is never removed.
     fn install_profile(&self) -> Result<()> {
         let (source, destination) = PROFILE;
         self.write_system(destination, &fs::read(self.source.join(source))?, 0o644)
@@ -387,7 +354,6 @@ impl Installer {
         Ok(listed.stdout.lines().map(str::to_owned).collect())
     }
 
-    /// Returns the notice and whether it is a warning.
     fn install_nvidia(
         &self,
         driver: Driver,
@@ -397,7 +363,6 @@ impl Installer {
     ) -> Result<(NvidiaNotice, bool)> {
         let mut headers = Vec::new();
         for kernel in kernels {
-            // Headers outside the repos were already found installed.
             if self.output("pacman", &["-Si", &kernel.headers])?.success() {
                 headers.push(kernel.headers.as_str());
             }
@@ -408,7 +373,6 @@ impl Installer {
             self.command("sudo", &args)?;
         }
         let before = self.installed_packages()?;
-        // Kept after a reboot, unlike /tmp.
         let logs = self.user(".local/state/hype-niri");
         fs::DirBuilder::new()
             .recursive(true)
@@ -439,7 +403,6 @@ impl Installer {
             }
             if hybrid && turing {
                 for (source, destination) in POWER {
-                    // A file the user made stays theirs, even on rollback.
                     if !self.system(destination).exists() {
                         let contents = fs::read(self.source.join(source))?;
                         self.write_system(destination, &contents, 0o644)?;
@@ -447,7 +410,6 @@ impl Installer {
                     }
                 }
             }
-            // Pacman ignores a failed initramfs hook, and the old image keeps nouveau.
             if self.runner.available("mkinitcpio") {
                 self.runner
                     .run_logged("sudo", &["mkinitcpio", "-P"], &log)?;
@@ -481,7 +443,6 @@ impl Installer {
         if driver == Driver::Legacy580 {
             let aur: Vec<_> = packages.iter().map(|name| format!("aur/{name}")).collect();
             let mut args = vec!["-S", "--aur", "--needed"];
-            // Shielded commands cannot read the terminal, so yay must not ask.
             args.extend(crate::packages::AUR_ANSWERS);
             args.extend(aur.iter().map(String::as_str));
             self.runner.run_logged("yay", &args, log)
@@ -492,9 +453,6 @@ impl Installer {
         }
     }
 
-    /// Removes exactly the packages and files this run added. Runs to
-    /// completion even after the user interrupts, since stopping here can
-    /// break the next boot.
     fn roll_back_nvidia(
         &self,
         before: &BTreeSet<String>,
@@ -504,7 +462,6 @@ impl Installer {
         log: &Path,
     ) -> NvidiaNotice {
         let failed = format!("NVIDIA driver installation failed: {cause}");
-        // If the added set stays unknown, suggest only what is installed and new.
         let candidates: Vec<_> = packages
             .iter()
             .copied()
@@ -526,7 +483,6 @@ impl Installer {
                 .collect();
             let mut steps = Vec::new();
             if !added.is_empty() {
-                // Without -s, so orphans that were there before stay.
                 steps.push([&["pacman", "-Rn", "--noconfirm"][..], &added].concat());
             }
             if !files.is_empty() {
@@ -537,7 +493,6 @@ impl Installer {
             if steps.is_empty() {
                 return Ok(());
             }
-            // An initramfs built meanwhile may still blacklist nouveau.
             if self.runner.available("mkinitcpio") {
                 steps.push(vec!["mkinitcpio", "-P"]);
             }
@@ -551,7 +506,6 @@ impl Installer {
             }
             Ok(())
         });
-        // On its own last line, so copying it picks up nothing else.
         let log = format!("Log: {}", log.display());
         match removed {
             Ok(()) => notice(format!(
@@ -583,11 +537,9 @@ mod tests {
         replies: HashMap<String, VecDeque<(i32, String)>>,
         failures: Vec<String>,
         interrupt_on: Option<String>,
-        /// A real signal sent to this process when a call starts with the prefix.
         signal_on: Option<(String, libc::c_int)>,
         interrupted: bool,
         cleaning: bool,
-        /// Each message and whether it was a warning.
         messages: Vec<(String, bool)>,
     }
     struct Fake(Rc<RefCell<State>>);
@@ -664,7 +616,6 @@ mod tests {
         }
     }
 
-    /// Held signals that reached the handlers active before setup.
     static CAUGHT: AtomicU64 = AtomicU64::new(0);
     extern "C" fn catch(signal: libc::c_int) {
         CAUGHT.fetch_or(1 << signal, Ordering::Relaxed);
@@ -675,7 +626,6 @@ mod tests {
         current.sa_sigaction
     }
 
-    // Signal dispositions are process-wide, so fixtures run one at a time.
     static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
     struct Fixture {
         /// Dropped first, while the lock is still held.
@@ -716,7 +666,6 @@ mod tests {
                 state,
             }
         }
-        /// One NVIDIA display controller with the given device ID and one stock kernel.
         fn card(device: &str) -> Self {
             let fixture = Self::empty();
             fixture.gpu("01:00.0", "0x10de", "0x030000", device);
@@ -736,7 +685,6 @@ mod tests {
                 );
             }
         }
-        /// An Intel GPU, driving the boot display when `boot_vga` is "1".
         fn igpu(&self, boot_vga: &str) {
             self.gpu("00:02.0", "0x8086", "0x030000", "0x9a49");
             self.file(
@@ -1010,7 +958,6 @@ mod tests {
     const BOTH: &str = "nvidia/620.73.04, 7.0-arch, x86_64: installed\n\
                         nvidia/620.73.04, 7.0-hardened, x86_64: installed\n";
 
-    /// Two kernels; `pacman -Qq` answers `before` and then `after`.
     fn machine(dkms: &str, before: &str, after: &str) -> Fixture {
         let f = Fixture::card("0x28e0");
         f.kernel("7.0-hardened", "linux-hardened");
@@ -1022,7 +969,6 @@ mod tests {
     const AFTER: &str = "dkms\nlibva-nvidia-driver\nnvidia-open-dkms\nnvidia-utils\n";
     const ONE: &str = "nvidia/620.73.04, 7.0-arch, x86_64: installed\n";
 
-    /// A Turing laptop GPU next to the Intel GPU that drives the display.
     fn hybrid_turing() -> Fixture {
         let f = Fixture::card("0x1f95");
         f.igpu("1");

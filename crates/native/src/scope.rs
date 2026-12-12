@@ -1,8 +1,3 @@
-//! Give each launched app its own systemd scope. Otherwise the app stays in the scope of
-//! the short-lived launcher, so systemd-oomd and memory limits would treat unrelated apps
-//! as one unit and kill them together. Shell components (Waybar, the notch, the wallpaper
-//! daemon) go to session.slice instead, which systemd-oomd never picks from.
-
 use crate::{Result, bus};
 use gtk::{gio, glib, prelude::*};
 use std::{
@@ -14,21 +9,16 @@ use std::{
     time::Duration,
 };
 
-/// Where an adopted process goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Slice {
-    /// `app.slice/app-hype-<app>-<pid>.scope`: an app systemd-oomd may close.
     App,
-    /// `session.slice/hype-<name>-<pid>.scope`: a shell component the session needs.
     Session,
 }
 
 const DEFAULT_TIMEOUT_MS: i32 = 5000;
-// A process waiting to exec must not hang on a stalled user manager.
 const SELF_TIMEOUT_MS: i32 = 1000;
 const UNIT_EXISTS: &str = "org.freedesktop.systemd1.UnitExists";
 
-/// Launches a desktop app and moves every process it starts into its own app scope.
 pub async fn launch(
     app: &impl IsA<gio::AppInfo>,
     context: Option<&gio::AppLaunchContext>,
@@ -40,13 +30,11 @@ pub async fn launch(
     Ok(launched?)
 }
 
-/// Records the processes started through `context` until [`Launches::adopt`] runs.
 pub fn track(context: &gio::AppLaunchContext) -> Launches {
     let started = Rc::new(RefCell::new(Vec::new()));
     let handler = context.connect_launched({
         let started = started.clone();
         move |_, app, data| {
-            // D-Bus activated apps report no PID; the bus already gives them their own unit.
             if let Some(pid) = glib::VariantDict::new(Some(data))
                 .lookup::<i32>("pid")
                 .ok()
@@ -74,7 +62,6 @@ pub struct Launches {
 }
 
 impl Launches {
-    /// Stops recording and moves each recorded process into its own app scope.
     pub async fn adopt(mut self) {
         self.stop();
         for (app, pid) in self.started.take() {
@@ -95,37 +82,27 @@ impl Drop for Launches {
     }
 }
 
-/// Moves this process into its own scope before it execs `app`. A process that a systemd
-/// service runs, or an app already in its own hype app scope, stays where it is so the
-/// service keeps tracking its main process.
 pub async fn adopt_self(app: &str, slice: Slice) {
     if leaves(&cgroup_of(std::process::id()).unwrap_or_default(), slice) {
         adopt_to(std::process::id(), app, slice, SELF_TIMEOUT_MS).await;
     }
 }
 
-/// A shell component's session scope is always left, so an app that Waybar starts does not
-/// stay in Waybar's scope. A shell component always leaves an app scope, so a bar restarted
-/// from a terminal is not charged to that terminal's app.
 fn leaves(cgroup: &str, slice: Slice) -> bool {
     cgroup.ends_with(".scope")
         && (slice == Slice::Session || !cgroup.contains("/app.slice/app-hype-"))
 }
 
-/// Moves a spawned process into its own app scope, named after the program it runs.
 pub async fn adopt_command(pid: u32, program: impl AsRef<Path>) {
     let program = program.as_ref();
     let name = program.file_name().unwrap_or(program.as_os_str());
     adopt(pid, &name.to_string_lossy()).await;
 }
 
-/// Moves `pid` into a new app scope. Best effort: without a systemd user manager the
-/// process keeps running in the launcher's scope.
 pub async fn adopt(pid: u32, app: &str) {
     adopt_to(pid, app, Slice::App, DEFAULT_TIMEOUT_MS).await;
 }
 
-/// Moves `pid` into a new scope in `slice`, then moves the helpers it already forked.
 pub async fn adopt_in(pid: u32, app: &str, slice: Slice) {
     adopt_to(pid, app, slice, DEFAULT_TIMEOUT_MS).await;
 }
@@ -160,7 +137,6 @@ async fn start_scope(pid: u32, app: &str, slice: Slice, timeout_ms: i32) -> Resu
     .await;
     match started {
         Ok(_) => {}
-        // Two launch paths adopted the same PID under the same name; the first one won.
         Err(error) if remote_error(&*error).as_deref() == Some(UNIT_EXISTS) => return Ok(()),
         Err(error) => return Err(error),
     }
@@ -177,9 +153,6 @@ fn remote_error(error: &(dyn std::error::Error + 'static)) -> Option<String> {
         .map(|name| name.to_string())
 }
 
-/// Moves the helpers `pid` forked before its move (zygotes, GPU and crash handlers) out of
-/// the launcher's cgroup. systemd moves only the listed PID; children forked after the
-/// move already start in the new scope.
 async fn sweep_helpers(pid: u32, origin: &str) {
     let mut target = None;
     for _ in 0..20 {
@@ -197,14 +170,12 @@ async fn sweep_helpers(pid: u32, origin: &str) {
         .join(target.trim_start_matches('/'))
         .join("cgroup.procs");
     for helper in descendants(pid, &process_tree()) {
-        // Skip helpers that already moved, for example Chromium's own app scope.
         if cgroup_of(helper).as_deref() == Some(origin) {
             let _ = fs::write(&procs, helper.to_string());
         }
     }
 }
 
-/// Returns the cgroup v2 path of `pid`, such as `/user.slice/.../app.slice/x.scope`.
 fn cgroup_of(pid: u32) -> Option<String> {
     fs::read_to_string(format!("/proc/{pid}/cgroup"))
         .ok()?
@@ -213,7 +184,6 @@ fn cgroup_of(pid: u32) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Reads (pid, parent pid) for every visible process.
 fn process_tree() -> Vec<(u32, u32)> {
     let Ok(entries) = fs::read_dir("/proc") else {
         return Vec::new();
@@ -235,7 +205,6 @@ fn process_tree() -> Vec<(u32, u32)> {
         .collect()
 }
 
-/// Returns every descendant of `root` in `tree`, nearest first.
 fn descendants(root: u32, tree: &[(u32, u32)]) -> Vec<u32> {
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
     for &(pid, ppid) in tree {
@@ -254,9 +223,6 @@ fn descendants(root: u32, tree: &[(u32, u32)]) -> Vec<u32> {
     found
 }
 
-/// Builds `app-hype-<app>-<pid>.scope` as the XDG scope convention describes, or
-/// `hype-<app>-<pid>.scope` for a session component. Dashes and other characters systemd
-/// does not allow in a unit name are escaped as `\xNN`.
 fn unit_name(app: &str, pid: u32, slice: Slice) -> String {
     let mut name = String::from(match slice {
         Slice::App => "app-hype-",
@@ -286,7 +252,6 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    // Each test thread owns its main context, so live tests can run in parallel.
     fn block_on<F: Future>(future: F) -> F::Output {
         let context = glib::MainContext::new();
         context
@@ -328,7 +293,6 @@ mod tests {
     #[test]
     #[ignore = "needs a running systemd user manager"]
     fn launched_desktop_app_moves_into_its_own_app_scope() {
-        // A unique duration identifies this test's process among any other sleep.
         let duration = format!("30.{}", std::process::id());
         let app = gio::AppInfo::create_from_commandline(
             format!("sleep {duration}"),
@@ -337,7 +301,6 @@ mod tests {
         )
         .unwrap();
         block_on(launch(&app, None)).unwrap();
-        // GIO runs the program by its full path, so match the argument only.
         let argument = format!("\0{duration}\0");
         let pid = wait_for(|| {
             fs::read_dir("/proc")
@@ -368,14 +331,12 @@ mod tests {
         ];
         assert_eq!(descendants(10, &tree), vec![11, 12, 13]);
         assert_eq!(descendants(13, &tree), Vec::<u32>::new());
-        // A PID reported as its own parent must not loop.
         assert_eq!(descendants(5, &[(5, 5), (6, 5)]), vec![6]);
     }
 
     #[test]
     #[ignore = "needs a running systemd user manager"]
     fn helpers_forked_before_the_move_follow_the_app() {
-        // The shell forks a background helper before the scope exists, like code or brave.
         let mut child = Command::new("sh")
             .args(["-c", "sleep 30 & exec sleep 31"])
             .spawn()
@@ -410,7 +371,6 @@ mod tests {
                 r"app.slice/app-niri-hype\x2dcontrol-9.scope",
                 slice
             ));
-            // An app started from a Waybar click must not stay in Waybar's scope.
             assert!(leaves_unit("session.slice/hype-waybar-9.scope", slice));
             assert!(!leaves_unit("session.slice/niri.service", slice));
             assert!(!leaves("", slice));
@@ -419,7 +379,6 @@ mod tests {
             "app.slice/app-hype-alacritty-9.scope",
             Slice::App
         ));
-        // Waybar restarted from a launcher-started terminal must not stay in its scope.
         assert!(leaves_unit(
             "app.slice/app-hype-code-9.scope",
             Slice::Session

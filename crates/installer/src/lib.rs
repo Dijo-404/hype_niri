@@ -63,8 +63,6 @@ pub trait Runner {
     fn run_logged(&self, program: &str, args: &[&str], _log: &Path) -> Result<()> {
         self.run(program, args)
     }
-    /// While active, interrupts and a lost terminal must not stop commands,
-    /// so a half-installed driver can still be verified or undone.
     fn shield(&self, _active: bool) -> Result<()> {
         Ok(())
     }
@@ -80,7 +78,6 @@ pub fn shielded() -> bool {
     SHIELDED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Serializes tests that toggle the shield and turns it off when they end.
 #[doc(hidden)]
 pub struct ShieldTest {
     _lock: std::sync::MutexGuard<'static, ()>,
@@ -101,11 +98,9 @@ impl Drop for ShieldTest {
     }
 }
 
-/// A shielded command cannot read the terminal, so sudo and yay must not ask.
 pub fn no_prompt<'a>(program: &str, args: &[&'a str]) -> Vec<&'a str> {
     let mut args = args.to_vec();
     match program {
-        // Only sudo's own options count: `pacman -S` must still get `-n`.
         "sudo"
             if !args
                 .iter()
@@ -123,8 +118,6 @@ pub fn no_prompt<'a>(program: &str, args: &[&'a str]) -> Vec<&'a str> {
     args
 }
 
-/// Starts commands outside the terminal's foreground process group while
-/// shielded, so Ctrl+C cannot kill a DKMS build and leave pacman waiting.
 pub fn spawn_command(program: &str, args: &[&str]) -> Command {
     let mut command = Command::new(program);
     if shielded() {
@@ -138,7 +131,6 @@ pub fn spawn_command(program: &str, args: &[&str]) -> Command {
     command
 }
 
-/// Renews the sudo login every minute until dropped.
 pub struct KeepAlive {
     stop: Option<std::sync::mpsc::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -179,9 +171,6 @@ impl Drop for KeepAlive {
 }
 
 static PLAIN_KEEP_ALIVE: std::sync::Mutex<Option<KeepAlive>> = std::sync::Mutex::new(None);
-/// Copies a command's output to the terminal and the log. If the terminal
-/// goes away, it keeps draining into the log: a closed pipe would kill the
-/// command, possibly halfway through a pacman transaction.
 fn copy_output(
     mut input: impl Read,
     mut terminal: impl Write,
@@ -325,7 +314,6 @@ impl Runner for ProcessRunner {
     fn shield(&self, active: bool) -> Result<()> {
         let mut keep_alive = PLAIN_KEEP_ALIVE.lock().unwrap_or_else(|p| p.into_inner());
         if active {
-            // Ask for the password now: a shielded sudo cannot prompt.
             self.run("sudo", &["-v"])?;
             *keep_alive = Some(KeepAlive::start());
         } else {
@@ -348,7 +336,6 @@ pub fn available(program: &str) -> bool {
     std::env::var_os("PATH")
         .is_some_and(|paths| std::env::split_paths(&paths).any(|p| executable(p.join(program))))
 }
-/// What happened to the NVIDIA driver, repeated in the final summary.
 pub struct NvidiaNotice {
     pub message: String,
     pub reboot_unsafe: bool,
@@ -365,8 +352,6 @@ pub struct Installer {
     pub nvidia: Option<NvidiaNotice>,
 }
 impl Installer {
-    /// Fails when the NVIDIA rollback failed, so `hype install && reboot`
-    /// cannot reboot into a half-installed driver.
     pub fn nvidia_outcome(&self) -> Result<()> {
         match &self.nvidia {
             Some(notice) if notice.reboot_unsafe => Err(error(notice.message.clone())),

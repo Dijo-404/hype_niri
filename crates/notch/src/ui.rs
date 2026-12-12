@@ -1535,7 +1535,6 @@ impl View {
             }
         }));
     }
-    /// Redraws the meter for a status that changed only its level.
     pub fn refresh_flow_level(&self, visible: bool) {
         self.flow_meter.queue_draw();
         // Every Hype Flow frame drops the focus that hover or pin took, as refresh_flow does.

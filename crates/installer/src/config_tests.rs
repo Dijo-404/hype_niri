@@ -430,7 +430,6 @@ fn toolchain_change_empties_the_cache_but_keeps_the_lease() {
         target.join("x86_64-unknown-linux-gnu/release/hype-notch"),
         "new",
     );
-    // The bootstrap script writes the same stamp through shell substitution.
     fs::write(target.join("toolchain"), "rustc 1.99.0\nhost: x\n").unwrap();
     prune_stale_toolchain(target, "rustc 1.99.0\nhost: x").unwrap();
     assert!(target.join("x86_64-unknown-linux-gnu").exists());
@@ -689,7 +688,6 @@ fn wallpaper_seed_handles_large_directories_and_keeps_existing_files_and_pointer
     symlink(&chosen, &pointer).unwrap();
     installer.copy_configs().unwrap();
     assert_eq!(fs::read_link(pointer).unwrap(), chosen);
-    // An existing lock link belongs to the wallpaper controller and stays as it is.
     assert_eq!(fs::read_link(lock).unwrap(), first);
 }
 

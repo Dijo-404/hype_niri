@@ -82,7 +82,6 @@ hype_bootstrap() (
             bootstrap_stage=""
         fi
         source_origin=main
-        # Bootstrap builds moved to the shared cache below; drop the old output in the managed checkout.
         rm -rf -- "$source_dir/target"
     fi
     printf 'Hype Niri  /  Building installer\n' >&2
@@ -90,7 +89,6 @@ hype_bootstrap() (
         printf 'Could not determine Cargo host target.\n' >&2
         exit 1
     fi
-    # Shared with the installer's own builds, so it repeats the installer's cache checks, build lease and toolchain stamp.
     cargo_target="$HOME/.cache/hype-niri/cargo-target"
     mkdir -p -m 0700 -- "$cargo_target"
     if [[ -L $cargo_target || ! -O $cargo_target ]] || (($(stat -c 0%a -- "$cargo_target") & 022)); then
@@ -111,10 +109,8 @@ hype_bootstrap() (
         exit 1
     fi
     rm -f -- "$build_log"
-    # The installer's own builds prune this cache when its package upgrade changes rustc, so run a private copy.
     bootstrap_stage="$(mktemp -d "$HOME/.cache/hype-niri/.installer.XXXXXXXX")"
     install -m 0755 -- "$cargo_target/$cargo_host/release/hype-install" "$bootstrap_stage/hype-install"
-    # The installer takes the same lease and would wait on this descriptor.
     exec 5>&-
     if [[ $source_origin == main ]]; then
         exec 4<&-

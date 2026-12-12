@@ -253,7 +253,6 @@ pub fn run(
     let reboot = {
         let mut ui = ui.borrow_mut();
         ui.phase = Some(action.phases().len());
-        // A failed finish screen offers no reboot.
         ui.finish(
             &format!("{} complete", action.title()),
             &summary,
@@ -349,7 +348,6 @@ impl Screen {
     }
 
     fn check_interrupt(&self) -> Result<()> {
-        // While shielded, interrupts are remembered but not acted on.
         if hype_install::shielded() {
             return Ok(());
         }
@@ -706,7 +704,6 @@ fn wipe(text: &mut String) {
     std::hint::black_box(bytes);
 }
 
-// A lost terminal must not stop recovery.
 fn draw_outcome(shown: Result<()>, shielded: bool) -> Result<()> {
     if shielded { Ok(()) } else { shown }
 }

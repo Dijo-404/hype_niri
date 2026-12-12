@@ -21,7 +21,6 @@ const AUDIO_UNITS: &[&str] = &[
 ];
 const AUTO_POWER: &str = "hype-auto-power-profile.service";
 const OOMD: &str = "systemd-oomd.service";
-// Older releases monitored all of user@.service, so swap kills could end the session.
 const OLD_OOM_DEST: &str = "/etc/systemd/system/user@.service.d/60-hype-niri-oomd.conf";
 pub(crate) const OOM_FILES: &[(&str, &str)] = &[
     (
@@ -219,7 +218,6 @@ impl Installer {
         {
             self.warn(format_args!("Warning: {cause}"));
         }
-        // The weekly timer keeps the last three versions of each cached package.
         if self.runner.available("paccache")
             && let Err(cause) = self.enable_unit("paccache.timer", false, true)
         {
@@ -468,7 +466,6 @@ impl Installer {
         self.checked_output("systemctl", &["is-enabled", "--quiet", OOMD])?;
         self.checked_output("systemctl", &["is-active", "--quiet", OOMD])?;
         self.check_oom_policy()?;
-        // The old policy stays until the new one is confirmed, so a failure never leaves none.
         self.remove_system(OLD_OOM_DEST)?;
         self.privileged("systemctl", &["daemon-reload"])?;
         self.note(format_args!(
@@ -496,7 +493,6 @@ impl Installer {
         }
     }
 
-    /// Runs systemctl against the desktop user's manager, also under sudo.
     fn user_systemctl(&self, args: &[&str]) -> Result<CommandOutput> {
         let full = user_systemctl_args(effective_uid(), std::env::var("SUDO_USER").ok(), args);
         self.checked_output(
@@ -506,7 +502,6 @@ impl Installer {
     }
 
     fn reload_user_manager(&self, change: &str) {
-        // A running session loads user drop-ins now; without one they load at login.
         if self.user_systemctl(&["show-environment"]).is_ok()
             && self.user_systemctl(&["daemon-reload"]).is_err()
         {
@@ -517,7 +512,6 @@ impl Installer {
     }
 
     fn check_oom_policy(&self) -> Result<bool> {
-        // Without a reachable user manager, the policy loads at the next login.
         if self.user_systemctl(&["show-environment"]).is_err() {
             return Ok(false);
         }
@@ -538,21 +532,18 @@ impl Installer {
     }
 
     pub fn setup_memory(&mut self) -> Result<()> {
-        // swappiness 180 assumes zram; with only disk swap the kernel would swap hard.
         if !self.system(ZRAM_GENERATOR).is_file() {
             self.warn(format_args!(
                 "Warning: desktop tuning skipped because zram-generator is not installed. Install the zram-generator package and run the system phase again."
             ));
             return Ok(());
         }
-        // Kernel-wide settings need an explicit answer, not the timed default.
         if !self.confirm_explicit(
             "Apply desktop tuning (zram swap at half of RAM, session memory protection, thrashing protection, smaller disk write bursts, huge pages on request, CPU boost after I/O waits, smaller crash dumps and journal, faster boot)?",
         )? {
             self.note(format_args!("Desktop tuning skipped"));
             return Ok(());
         }
-        // An abort at the prompt stops the phase; a failure while applying does not.
         match self.apply_memory() {
             Ok(()) => self.note(format_args!("Desktop tuning applied")),
             Err(cause) => self.warn(format_args!(
@@ -567,17 +558,14 @@ impl Installer {
             let contents = fs::read(self.source.join(source))?;
             self.write_system(destination, &contents, 0o644)?;
         }
-        // The files load at every boot. Apply them now so no reboot is needed.
         // --load takes an optional value, so the path must follow `=`.
         let sysctl = format!("--load={}", path_arg(&self.system(SYSCTL_DEST))?);
         let tmpfiles = path_arg(&self.system(TMPFILES_DEST))?.to_owned();
         self.privileged("sysctl", &["--quiet", &sysctl])?;
         self.privileged("systemd-tmpfiles", &["--create", &tmpfiles])?;
-        // Loads the MemoryLow chain and the ldconfig drop-in, and regenerates the zram units.
         self.privileged("systemctl", &["daemon-reload"])?;
         self.privileged("systemctl", &["reload", "systemd-journald.service"])?;
         self.reload_user_manager("Session memory protection");
-        // Never swap off a zram device in use; its new size waits for the next boot.
         let zram_busy = ["/proc/swaps", "/proc/mounts"].iter().any(|file| {
             fs::read_to_string(self.system(file)).is_ok_and(|table| {
                 table
@@ -812,12 +800,10 @@ impl Installer {
             return Ok(());
         }
         self.write_system(WARP_LOG_FILTER, WARP_LOG_CONTENTS, 0o644)?;
-        // The filter needs a restart, which briefly drops a running WARP connection once.
         let applied = self
             .command("sudo", &["systemctl", "daemon-reload"])
             .and_then(|()| self.command("sudo", &["systemctl", "try-restart", "warp-svc"]));
         if applied.is_err() {
-            // Without the file, the next run writes it again and retries the restart.
             let _ = self.remove_system(WARP_LOG_FILTER);
         }
         applied
@@ -831,7 +817,6 @@ fn effective_uid() -> u32 {
 
 fn user_systemctl_args(euid: u32, sudo_user: Option<String>, args: &[&str]) -> Vec<String> {
     let mut full = vec!["--user".to_owned()];
-    // Under sudo, the desktop user's manager is the one SUDO_USER names, not root's.
     if let Some(user) = sudo_user.filter(|_| euid == 0) {
         full.extend(["-M".to_owned(), format!("{user}@")]);
     }
@@ -1047,7 +1032,6 @@ impl Installer {
             ));
             all_ok = false;
         }
-        // Desktop tuning is optional, so only an outdated copy needs attention.
         let tuning = MEMORY_FILES
             .iter()
             .map(|(source, destination)| {
@@ -1107,7 +1091,6 @@ impl Installer {
         }
     }
 
-    /// Warns when installed tuning is overridden by another file or was never applied.
     fn validate_live_tuning(&self) {
         let source = |file| fs::read_to_string(self.source.join(file)).unwrap_or_default();
         let sysctl = source(SYSCTL_SOURCE);
@@ -1125,12 +1108,10 @@ impl Installer {
         });
         for (path, value) in sysctl.chain(tmpfiles) {
             let value = value.trim();
-            // A kernel or CPU without the setting skips it at boot as well.
             let Ok(live) = fs::read_to_string(self.system(&path)) else {
                 continue;
             };
             let live = live.trim();
-            // Choice files such as transparent_hugepage/enabled mark the active value.
             if live != value && !live.contains(&format!("[{value}]")) {
                 self.warn(format_args!(
                     "Warning: {path} is {live}, not {value}. Another config overrides it, or it applies after a reboot."
@@ -1152,7 +1133,6 @@ impl Installer {
         let procs = self.system(&format!(
             "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/session.slice/niri.service/cgroup.procs"
         ));
-        // Niri, Xwayland and xwayland-satellite belong here; more means launched apps leaked in.
         if let Ok(procs) = fs::read_to_string(procs)
             && procs.lines().count() > 5
         {

@@ -33,7 +33,6 @@ impl Installer {
         if !self.runner.available("yay") {
             self.install_yay()?;
         }
-        // Saved once so the user's own yay runs also drop build sources; a saved choice wins.
         // output() skips the TUI's --sudoflags rewrite, which --save would persist.
         let yay_config = std::env::var_os("XDG_CONFIG_HOME")
             .filter(|dir| !dir.is_empty())
@@ -740,7 +739,6 @@ mod tests {
     }
     #[test]
     fn aur_upgrade_saves_cleanafter_once_and_keeps_a_saved_choice() {
-        // yay then reads a config outside this fixture's home.
         if std::env::var_os("XDG_CONFIG_HOME").is_some_and(|dir| !dir.is_empty()) {
             return;
         }

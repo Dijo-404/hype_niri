@@ -173,13 +173,11 @@ cp -a "$BOOTSTRAP_SOURCE/." "$destination/"
         self.assertIn("answer <terminal answer>", calls)
         self.assertNotIn("git clone", calls)
         self.assertIn(f"--target-dir {self.cache}", calls)
-        # The bootstrap leaves a local checkout's own target directory alone.
         self.assertEqual(list((self.source / "target").iterdir()), [])
         self.assertEqual(
             (self.cache / "toolchain").read_text(),
             "rustc 1.0.0-test\nhost: x86_64-test-linux-gnu\n",
         )
-        # The installer's builds may prune the cache, so it runs from a private copy.
         binary = Path(calls.split("binary <", 1)[1].split(">", 1)[0])
         self.assertFalse(binary.is_relative_to(self.cache))
         self.assertFalse(binary.parent.exists())

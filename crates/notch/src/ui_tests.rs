@@ -413,7 +413,6 @@ fn gtk4_parity_and_native_dbus() {
     assert!(view.flow_meter.is_visible());
     assert_eq!(view.flow_status.text(), "Listening");
     assert_eq!(view.window.keyboard_mode(), KeyboardMode::None);
-    // A level-only frame skips the full refresh but still drops hover or pin focus.
     view.flow_status.set_text("");
     status.set_state(&("recording", "Listening", 0.3_f64, 3.5_f64, true).to_variant());
     until(|| shared.flow_levels.borrow()[63] == 0.3);

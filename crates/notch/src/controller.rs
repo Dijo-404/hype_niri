@@ -35,7 +35,6 @@ impl FlowState {
     pub fn recording(&self) -> bool {
         matches!(self.state.as_str(), "recording" | "starting")
     }
-    /// True when `next` differs only in its level, which only the meter shows.
     pub fn same_but_level(&self, next: &Self) -> bool {
         self.state == next.state && self.message == next.message && self.visible == next.visible
     }
@@ -527,7 +526,6 @@ impl Controller {
     fn refresh_media(&self) {
         // Still read the state: it updates the player that media_action controls.
         let state = self.media_state();
-        // Volume, Rate and other unrelated property changes leave the shown state alone.
         if *self.last_media.borrow() == state {
             return;
         }
@@ -618,7 +616,6 @@ impl Controller {
                 &[binary.as_os_str(), "--background".as_ref()],
                 gio::SubprocessFlags::NONE,
             ) {
-                // Keep Hype Flow out of the notch's session scope.
                 Ok(child) => {
                     if let Some(pid) = child.identifier().and_then(|pid| pid.parse().ok()) {
                         glib::spawn_future_local(hype_desktop::scope::adopt_command(pid, binary));

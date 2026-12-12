@@ -191,7 +191,6 @@ fn daemon_ready() -> Result<bool> {
         _ => Err(err("awww returned an invalid readiness response")),
     }
 }
-/// Starts awww-daemon unless it already runs. Returns whether this call started it.
 async fn ensure_daemon() -> Result<bool> {
     let mut child = match daemon_ready() {
         Ok(true) => return Ok(false),
@@ -228,7 +227,6 @@ async fn ensure_daemon() -> Result<bool> {
     }
     Err(err("awww-daemon did not become ready"))
 }
-/// Makes sure awww-daemon runs. Returns whether this call started it, and its outputs.
 async fn daemon() -> Result<(bool, Box<[BgInfo]>)> {
     let started = ensure_daemon().await?;
     Ok((started, outputs(Duration::from_secs(5))?))
@@ -472,10 +470,7 @@ fn build_request(
     }
     Ok((builder.build(), animated))
 }
-/// The smallest size that keeps the source's aspect ratio and still covers every output at
-/// full resolution, or None when that does not drop at least a quarter of the source's pixels.
 fn lock_size((width, height): (u32, u32), outputs: &[BgInfo]) -> Option<(u32, u32)> {
-    // The output edge that needs the largest scale, as the fraction output / source.
     let (num, den) = outputs
         .iter()
         .flat_map(|output| {
@@ -487,14 +482,10 @@ fn lock_size((width, height): (u32, u32), outputs: &[BgInfo]) -> Option<(u32, u3
     if num >= den {
         return None;
     }
-    // num < den, so each scaled side fits in u32.
     let scale = |side: u32| (u64::from(side) * num).div_ceil(den) as u32;
     let (w, h) = (scale(width), scale(height));
-    // A barely smaller copy saves little decoding and would turn a lossless source lossy.
     (u64::from(w) * u64::from(h) * 4 <= u64::from(width) * u64::from(height) * 3).then_some((w, h))
 }
-/// Where the lock screen reads `source` from: a downscaled JPEG copy when `copy` allows one
-/// and the source is larger than every output needs, otherwise the source itself.
 fn lock_target(
     lock: &Path,
     source: &Path,
@@ -514,9 +505,6 @@ fn points_to(link: &Path, target: &Path) -> bool {
     link.canonicalize()
         .is_ok_and(|link| target.canonicalize().is_ok_and(|target| link == target))
 }
-/// Points the lock screen at a copy of `source` that is only as large as the outputs need,
-/// so hyprlock does not decode the full image on every lock. hyprlock still cover-crops it
-/// per output, so the framing stays the same. Without `copy` it points at `source` itself.
 fn update_lock(
     lock: &Path,
     source: &Path,
@@ -535,8 +523,6 @@ fn update_lock(
         JpegEncoder::new_with_quality(&mut jpeg, 95).encode_image(&copy.into_rgb8())?;
         runtime::atomic_write(&target, &jpeg)?;
     }
-    // A lock starting now may have resolved the old link already, so its copy stays one
-    // more generation.
     let previous = fs::read_link(lock).ok();
     update_link(lock, &target, |_| Ok(true))?;
     if let Ok(entries) = fs::read_dir(lock_cache(lock)) {
@@ -548,9 +534,6 @@ fn update_lock(
     }
     Ok(())
 }
-/// Keeps the lock screen path resolving to the current wallpaper without decoding it. A
-/// missing, dangling or stale link, or a copy smaller than one of `outputs`, points at the
-/// source itself until the next apply.
 fn ensure_lock(
     lock: &Path,
     current: &Path,
@@ -572,7 +555,6 @@ fn ensure_lock(
         else {
             return false;
         };
-        // A monitor plugged in since the last apply can need more pixels than the copy has.
         target.is_file()
             && outputs().is_none_or(|outputs| {
                 outputs.iter().all(|output| {
@@ -591,16 +573,12 @@ fn cached_image(output: &str) -> Option<String> {
     let entry = cache::get_previous_image_cache(output, "", &data).ok()??;
     Some(entry.img_path.to_owned())
 }
-/// Whether a daemon that just started restores `source` on every output from awww's cache,
-/// and the lock screen copy is already current. Applying it again would only add a second
-/// full decode at login.
 fn restored_from_cache(
     source: &Path,
     outputs: &[BgInfo],
     lock: &Path,
     cached: impl Fn(&str) -> Option<String>,
 ) -> bool {
-    // awww restores with `sh -c "awww img ... '<path>'"`, which a quote in the path breaks.
     let Some(path) = source.to_str().filter(|path| !path.contains('\'')) else {
         return false;
     };
@@ -617,7 +595,6 @@ fn restored_from_cache(
     else {
         return false;
     };
-    // awww's restore client ignores EXIF orientation.
     if !matches!(decoder.orientation(), Ok(Orientation::NoTransforms)) {
         return false;
     }
@@ -625,8 +602,6 @@ fn restored_from_cache(
     lock_target(lock, source, decoder.dimensions(), copy, outputs)
         .is_ok_and(|(target, _)| points_to(lock, &target))
 }
-/// A JPEG copy drops alpha and animation, and bakes in the EXIF rotation that hyprlock
-/// ignores, so those sources keep the original file.
 fn lock_copy_allowed(alpha: bool, orientation: Orientation, animated: bool) -> bool {
     !alpha && !animated && orientation == Orientation::NoTransforms
 }
@@ -651,7 +626,6 @@ fn apply(path: &Path, outputs: &[BgInfo], animate: bool) -> Result<bool> {
     let lock = lock_link();
     if let Err(error) = update_lock(&lock, &path, &image, outputs, copy) {
         eprintln!("Lock screen wallpaper copy failed: {error}");
-        // hyprlock can still decode the full image.
         let _ = update_link(&lock, &path, |_| Ok(true));
     }
     Ok(true)
@@ -669,7 +643,6 @@ pub async fn run(command: &str, args: &[String]) -> Result<()> {
     match action {
         "ensure" => {
             ensure(&current, &dir)?;
-            // The lock path waits on this, so a busy daemon only skips the size check.
             ensure_lock(&lock_link(), &current, || {
                 outputs(Duration::from_millis(200)).ok()
             })?;
@@ -677,7 +650,6 @@ pub async fn run(command: &str, args: &[String]) -> Result<()> {
         "init" | "current" | "restore" | "sync" => {
             if current.is_file() {
                 let (started, outputs) = daemon().await?;
-                // A daemon started here already restores each output from awww's cache.
                 let restored = action == "init"
                     && started
                     && current.canonicalize().is_ok_and(|source| {
@@ -959,7 +931,6 @@ mod tests {
         assert_eq!(lock_size((7680, 4320), &outputs), Some((3200, 1800)));
         assert_eq!(lock_size((5996, 4002), &outputs), Some((2880, 1923)));
         assert_eq!(lock_size((2560, 1440), &outputs), None);
-        // Barely larger sources keep the original file.
         assert_eq!(lock_size((2900, 1813), &outputs), None);
         assert_eq!(lock_size((6600, 3600), &[]), None);
     }
@@ -990,17 +961,14 @@ mod tests {
         assert!(!restored_from_cache(&first, &outputs, &lock, |name| {
             (name == "eDP-1").then(|| first.to_str().unwrap().into())
         }));
-        // Another output set changes the lock target, so the login apply must run.
         let wider = [output("DP-3", (576, 360))];
         assert!(!restored_from_cache(&first, &wider, &lock, |_| Some(
             first.to_str().unwrap().into()
         )));
-        // The copy the link pointed at stays for a lock that resolved it just before.
         update_lock(&lock, &second, &image, &outputs, true).unwrap();
         let second_copy = lock.canonicalize().unwrap();
         assert!(copy.exists());
         assert_eq!(fs::read_dir(lock_cache(&lock)).unwrap().count(), 2);
-        // Sources a JPEG copy cannot match keep the original file.
         update_lock(&lock, &second, &image, &outputs, false).unwrap();
         assert_eq!(fs::read_link(&lock).unwrap(), second);
         assert!(!copy.exists() && second_copy.exists());
@@ -1028,14 +996,12 @@ mod tests {
         let quoted = save("Monet's garden.png", &opaque);
         update_lock(&lock, &quoted, &opaque, &outputs, true).unwrap();
         assert!(!skip(&quoted));
-        // Alpha sources keep the original file as their lock background.
         let translucent = DynamicImage::new_rgba8(600, 360);
         let alpha = save("alpha.png", &translucent);
         update_lock(&lock, &alpha, &translucent, &outputs, false).unwrap();
         assert!(skip(&alpha));
         update_lock(&lock, &alpha, &translucent, &outputs, true).unwrap();
         assert!(!skip(&alpha));
-        // awww's restore ignores EXIF rotation, even when the lock copy is current.
         let rotated = temp.path().join("rotated.jpg");
         let mut encoder = JpegEncoder::new(fs::File::create(&rotated).unwrap());
         image::ImageEncoder::set_exif_metadata(
@@ -1082,7 +1048,6 @@ mod tests {
         })
         .unwrap();
         assert_eq!(fs::read_link(&lock).unwrap(), copy);
-        // A larger monitor plugged in after the apply would upscale the copy.
         ensure_lock(&lock, &current, || {
             Some([output("DP-2", (576, 360))].into())
         })

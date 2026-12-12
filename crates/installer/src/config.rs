@@ -103,7 +103,6 @@ const WAYBAR_COMPATIBILITY: &[&str] = &[
     "temperature-control",
     "volume-control",
 ];
-// The installer adds the Bluetooth and Stealth modules for the groups the user selected.
 const WAYBAR_CONNECTIVITY: &str = "\"modules\": [\"custom/hotspot\", \"tray\"]";
 
 impl Installer {
@@ -350,8 +349,6 @@ impl Installer {
         let (target, _lease) = self.cargo_cache(".cache/hype-niri/cargo-target")?;
         let host = self.cargo_host()?;
         let manifest = self.source.join("Cargo.toml");
-        // shortcut: a lower build.jobs in a Cargo config file loses only while memory caps the build;
-        // read Cargo's config if users need that setting to win.
         let jobs = cargo_jobs(
             &fs::read_to_string("/proc/meminfo").unwrap_or_default(),
             std::thread::available_parallelism().map_or(2, usize::from),
@@ -391,7 +388,6 @@ impl Installer {
         Ok(staged)
     }
 
-    /// Returns a private Cargo target directory and holds its build lease.
     pub(crate) fn cargo_cache(&self, relative: &str) -> Result<(PathBuf, File)> {
         let target = self.prepare_user_directory(relative)?;
         let metadata = fs::symlink_metadata(&target)?;
@@ -622,7 +618,6 @@ impl Installer {
                 ));
             }
         }
-        // hyprlock reads this link; the wallpaper controller later swaps in a lock-sized copy.
         let lock = pointer.with_file_name("lock_wallpaper");
         if metadata(&lock)?.is_none()
             && let Ok(target) = fs::read_link(&pointer)
@@ -631,7 +626,6 @@ impl Installer {
         }
         self.save_optional_groups()?;
         let autostart = self.prepare_user_directory(".config/autostart")?;
-        // start-tray-applets launches these; the XDG copies would race it without its flags.
         for entry in ["blueman.desktop", "nm-applet.desktop"] {
             write_file(
                 &autostart.join(entry),
@@ -957,8 +951,6 @@ impl Installer {
             Path::new("../hype-auto-power-profile.service"),
             &wants.join("hype-auto-power-profile.service"),
         )?;
-        // Nautilus would D-Bus-activate the resident indexer. Any existing entry is the user's choice,
-        // and masking only once keeps a later `systemctl --user unmask` in place.
         let indexer = self.user(".config/systemd/user/localsearch-3.service");
         let masked = self
             .prepare_user_directory(".config/hype-niri")?
@@ -1279,8 +1271,6 @@ impl Installer {
     }
 }
 
-/// Allows one Cargo job per GiB of available memory, at least 2. None leaves Cargo's own
-/// job settings in charge when they already fit, such as a lower CARGO_BUILD_JOBS.
 fn cargo_jobs(meminfo: &str, cpus: usize, configured: Option<usize>) -> Option<usize> {
     meminfo
         .lines()
@@ -1291,7 +1281,6 @@ fn cargo_jobs(meminfo: &str, cpus: usize, configured: Option<usize>) -> Option<u
         .filter(|&cap| cap < cpus.min(configured.unwrap_or(usize::MAX)))
 }
 
-/// Empties a Cargo target directory when the Rust toolchain changes, keeping the build lease.
 fn prune_stale_toolchain(target: &Path, toolchain: &str) -> io::Result<()> {
     let toolchain = toolchain.trim_end();
     let stamp = target.join("toolchain");

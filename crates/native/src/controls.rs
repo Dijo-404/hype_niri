@@ -249,7 +249,6 @@ async fn power_profile(action: &str) -> Result<()> {
     apply_profile(&connection, profile, cycle_lock).await
 }
 
-/// A cycle keeps its lock until the change lands and reports failure; the menu only notifies.
 async fn apply_profile(
     connection: &gio::DBusConnection,
     profile: Option<&str>,

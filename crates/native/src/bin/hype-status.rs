@@ -4,8 +4,6 @@ use hype_desktop::{
 };
 
 // Every command here must stay clear of GTK widgets so this binary never maps libgtk-4.
-// volume and mic link libpulse, about 0.3 MB private dirty per resident process, in exchange
-// for media keys that no longer spawn the 125-library hype-control.
 async fn run(args: &[String]) -> Result<()> {
     let (command, rest) = args
         .split_first()

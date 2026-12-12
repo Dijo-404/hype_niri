@@ -155,7 +155,6 @@ mkdir -p "${XDG_CACHE_HOME:-$HOME/.cache}/zsh"
     setopt local_options extended_glob
     local dir stale
     [[ -n $1(#qN.mh-24) ]] || stale=1
-    # Installing or removing a completion bumps its fpath dir's mtime, so run the full check then too.
     for dir in $fpath; do [[ $dir -nt $1 ]] && stale=1; done
     if [[ -n $stale ]]; then
         # compinit leaves an unchanged dump alone, so touch it to skip the audit for the next 24 h.

@@ -117,7 +117,6 @@ impl Entry {
 #[derive(Default)]
 struct History {
     entries: Vec<Entry>,
-    /// Blob names whose contents matched their hash when this history was loaded.
     verified: HashSet<String>,
 }
 impl History {
@@ -721,7 +720,6 @@ pub async fn watch() -> Result<()> {
             if let Err(error) = saved {
                 eprintln!("Clipboard history skipped offer: {error}");
             }
-            // Return the freed copy of the history to the kernel; glibc keeps this thread's arena.
             #[cfg(target_env = "gnu")]
             unsafe {
                 libc::malloc_trim(0);
@@ -1203,7 +1201,6 @@ mod protocol_tests {
             "Refuse to test against desktop history"
         );
         update(None).unwrap();
-        // The user service runs the watcher from the GTK-free status binary.
         let status = binary.with_file_name("hype-status");
         let mut watcher = Child(
             Command::new(&status)

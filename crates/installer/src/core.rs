@@ -41,7 +41,6 @@ pub const PHASES: &[(&str, Phase)] = &[
     ("Check the install", Installer::validate),
 ];
 
-/// Closing advice for a finished install, repeating the NVIDIA outcome.
 pub fn completion_hint(nvidia: Option<&NvidiaNotice>) -> String {
     let reboot = "Reboot when ready, then select niri-session.";
     match nvidia {
@@ -242,12 +241,10 @@ impl Installer {
         const MIRROR_BACKUP: &str = "/etc/pacman.d/mirrorlist.hype-niri.bak";
         const MIRROR_REFRESH_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
         let destination = self.system("/etc/pacman.d/mirrorlist");
-        // The backup exists only after Hype ranked mirrors once, so a first install always offers ranking.
         let fresh = self.system(MIRROR_BACKUP).exists()
             && fs::metadata(&destination)
                 .and_then(|mirrors| mirrors.modified())
                 .is_ok_and(|ranked| ranked.elapsed().is_ok_and(|age| age < MIRROR_REFRESH_AGE));
-        // Both prompts time out to Yes, so an unattended run keeps a fresh ranking.
         let keep = if fresh {
             self.confirm("Keep the Arch mirrors Hype ranked in the last 7 days?")?
         } else {

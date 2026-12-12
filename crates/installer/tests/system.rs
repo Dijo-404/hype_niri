@@ -488,7 +488,6 @@ fn oomd_requires_effective_limit_and_duration_for_active_user_manager() {
         let mut f = Fixture::new();
         f.prepare_oom();
         put(&f.installer.system(OLD_OOM_DEST), "");
-        // Reload, then check.
         f.override_call("systemctl --user show-environment", &[(0, ""), (0, "")]);
         f.override_call(
             APP_POLICY_QUERY,
@@ -502,7 +501,6 @@ fn oomd_requires_effective_limit_and_duration_for_active_user_manager() {
                 .contains(expected)
         );
         assert!(f.installer.system(APP_OOM_DEST).is_file());
-        // The old policy keeps working until the new one is confirmed.
         assert!(f.installer.system(OLD_OOM_DEST).is_file());
         assert!(!f.log().iter().any(|call| call == "oomctl --no-pager"));
     }
@@ -993,7 +991,6 @@ fn validation_checks_required_services_and_live_oom_settings() {
         &[(0, "")],
     );
     assert!(f.installer.validate().is_err());
-    // Each run checks the OOM policy and the audio services.
     f.override_call("systemctl --user show-environment", &[(0, ""); 6]);
     f.override_call(
         APP_POLICY_QUERY,
@@ -1001,7 +998,6 @@ fn validation_checks_required_services_and_live_oom_settings() {
     );
     assert!(f.installer.validate().is_err());
     f.installer.validate().unwrap();
-    // The policy that used to monitor all of user@.service, Niri included, is outdated.
     put(&f.installer.system(OLD_OOM_DEST), "");
     assert!(f.installer.validate().is_err());
 }
@@ -1054,11 +1050,9 @@ fn validation_warns_about_unapplied_tuning_and_processes_leaked_into_niri() {
     assert!(warned("/proc/sys/vm/swappiness is 60, not 180"));
     assert!(!warned("page-cluster"));
     assert!(!warned("transparent_hugepage"));
-    // CPUs without HWP have no hwp_dynamic_boost and skip it.
     assert!(!warned("hwp_dynamic_boost"));
     assert!(warned("niri.service holds 6 processes"));
     assert!(warned("DefaultOOMPolicy=continue"));
-    // The loaded policy no longer warns.
     f.calls.borrow_mut().messages.clear();
     let _ = f.installer.validate();
     assert!(
@@ -1096,7 +1090,6 @@ fn warp_waits_before_registration_and_respects_skip_connection() {
     )
     .unwrap();
     assert!(filter.contains("LogFilterPatterns=~DEBUG\n"));
-    // An unchanged filter never restarts WARP again.
     f.calls.borrow_mut().log.clear();
     f.installer.setup_cloudflare().unwrap();
     assert!(!f.log().iter().any(|call| call.contains("try-restart")));

@@ -217,7 +217,6 @@ async fn blueman_manager(args: &[OsString]) -> Result<()> {
     let mut command = Command::new("/usr/bin/blueman-manager");
     command.args(args);
     load_blueman_module(&mut command)?;
-    // A Waybar click starts this inside Waybar's scope; leave it before becoming Blueman.
     scope::adopt_self("blueman-manager", scope::Slice::App).await;
     Err(command.exec().into())
 }
@@ -287,7 +286,6 @@ async fn start_waybar(restart: bool) -> Result<()> {
     let mut command = app_with_theme("waybar");
     command.arg("--config").arg(config);
     lock.inherit(&mut command);
-    // Keep the bar apart from its launcher and from the apps its clicks start.
     scope::adopt_self("waybar", scope::Slice::Session).await;
     Err(command.exec().into())
 }
@@ -382,7 +380,6 @@ pub async fn run(command: &str, args: &[OsString]) -> Result<i32> {
         }
         "start-idle" if args.is_empty() => {
             // Keep the start synchronous so fallback only runs when the service fails.
-            // graphical-session.target usually started hypridle already; start is then a no-op.
             let _ = Command::new("dbus-update-activation-environment")
                 .args([
                     "--systemd",

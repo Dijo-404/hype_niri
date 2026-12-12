@@ -183,8 +183,6 @@ fn select(hwmon: &Path, thermal: &Path, cache: &Path) -> Option<(Sensor, i64)> {
     Some((sensor, value))
 }
 
-/// Reads the sensor kept from the last tick and selects again only once it stops giving a
-/// valid reading. The resolved device path disappears when hwmon devices are renumbered.
 fn reading(
     kept: Option<Sensor>,
     hwmon: &Path,
@@ -193,7 +191,6 @@ fn reading(
 ) -> Option<(Sensor, i64)> {
     kept.and_then(|sensor| {
         let value = celsius(&first_line(&sensor.resolved)?)?;
-        // Virtual thermal zone and hwmon paths are reused after a driver reload.
         let kind = if sensor.resolved.ends_with("temp") {
             "type"
         } else {
@@ -205,8 +202,6 @@ fn reading(
     .or_else(|| select(hwmon, thermal, cache))
 }
 
-/// Time until the next 5 s step of the shared monotonic clock, so each bar's watcher wakes
-/// at the same moment.
 fn until_next_tick(now_us: i64) -> Duration {
     // GLib truncates timeouts to whole milliseconds; rounding up avoids an early second tick.
     Duration::from_millis((TICK_US - now_us.unsigned_abs() % TICK_US).div_ceil(1000))
@@ -383,7 +378,6 @@ mod tests {
         let first = sensor(&hwmon, "hwmon0", "coretemp", "Package id 0", "45000");
         let (kept, value) = reading(None, &hwmon, &thermal, &cache).unwrap();
         assert_eq!((kept.path.as_path(), value), (first.as_path(), 45));
-        // A hotter peer appearing later does not trigger a new scan.
         sensor(&hwmon, "hwmon1", "coretemp", "Package id 1", "85000");
         fs::remove_file(&cache).unwrap();
         fs::write(&first, "50000").unwrap();

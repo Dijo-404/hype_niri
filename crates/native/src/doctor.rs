@@ -1,8 +1,3 @@
-//! `hype-control doctor`: a read-only memory report for the desktop's own processes.
-//! PSS leaves out GPU buffers, so DRM fdinfo attributes those to processes. The cgroup
-//! totals are the numbers to compare over time: they charge each GPU buffer once, to the
-//! unit that allocated it, swapped-out pages included.
-
 use crate::{Result, runtime};
 use std::{collections::HashSet, fs, path::Path};
 
@@ -21,8 +16,6 @@ const COMPONENTS: &[&str] = &[
     "blueman-applet",
     "warp-taskbar",
 ];
-// Anything else in niri.service is charged to the compositor, and an OOM kill of the unit
-// ends the session.
 const NIRI_SERVICE: &[&str] = &["niri", "xwayland-satellite", "Xwayland"];
 
 pub fn run() -> Result<()> {
@@ -124,7 +117,6 @@ pub fn run() -> Result<()> {
     Ok(())
 }
 
-/// Lists the `pid name` of each niri.service member that is not part of the compositor.
 fn strays(members: &[(u32, String)]) -> Vec<String> {
     members
         .iter()
@@ -133,14 +125,12 @@ fn strays(members: &[(u32, String)]) -> Vec<String> {
         .collect()
 }
 
-/// Returns the value of a `key: value` or `key value` line.
 fn value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     text.lines()
         .find_map(|line| line.strip_prefix(key)?.strip_prefix([':', ' ']))
         .map(str::trim)
 }
 
-/// Parses `123`, `123 kB`, `123 KiB`, `123 MiB` or `123 GiB` into bytes.
 fn bytes(value: &str) -> u64 {
     let mut parts = value.split_whitespace();
     let number = parts
@@ -175,8 +165,6 @@ fn cgroup_dir(cgroup: &str) -> std::path::PathBuf {
     Path::new("/sys/fs/cgroup").join(cgroup.trim_start_matches('/'))
 }
 
-/// Sums resident and shared GPU memory over all regions of the DRM clients in `fdinfos`.
-/// An fd can be inherited or duplicated, so each (device, client id) counts once overall.
 fn drm_clients(
     fdinfos: impl IntoIterator<Item = String>,
     seen: &mut HashSet<(String, String)>,
@@ -252,16 +240,13 @@ mod tests {
         };
         let mut seen = HashSet::new();
         let resident = (2 << 20) + (4 << 10);
-        // An inherited duplicate of client 3 and a non-DRM fd add nothing.
         let fds = [
             client("0000:00:02.0", 3),
             client("0000:00:02.0", 3),
             "pos:\t0\n".into(),
         ];
         assert_eq!(drm_clients(fds, &mut seen), (resident, 1 << 20));
-        // The same client seen again from another process is not counted twice.
         assert_eq!(drm_clients([client("0000:00:02.0", 3)], &mut seen), (0, 0));
-        // The same id on another GPU is another client.
         assert_eq!(
             drm_clients([client("0000:03:00.0", 3)], &mut seen),
             (resident, 1 << 20)

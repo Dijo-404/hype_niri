@@ -272,7 +272,6 @@ exit 78
         self.assertEqual(process.wait(timeout=5), 1)
 
     def decline_mirror_refresh(self):
-        # The host's /etc/pacman.d decides which prompt appears; both skip ranking.
         prompt = self.expect("Refresh Arch mirrors", "Keep the Arch mirrors")
         self.send(b"n" if prompt == "Refresh Arch mirrors" else b"y")
 
