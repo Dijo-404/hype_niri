@@ -18,7 +18,6 @@ pub(crate) const WATCHER_UNITS: &[&str] = &[
     "systemd/user/hype-sleep-watch.service",
     "systemd/user/hype-clipboard-watch.service",
 ];
-// The installer's umask 077 would leave the icon caches papirus-folders rebuilds unreadable to GTK apps.
 const PAPIRUS_FOLDERS: &str = "umask 022 && exec papirus-folders \"$@\"";
 const REPOSITORY: &str = "https://github.com/Dijo-404/hype_niri.git";
 const CACHE_LOCK: &str = "hype-install.lock";
