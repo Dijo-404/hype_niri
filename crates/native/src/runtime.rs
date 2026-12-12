@@ -5,7 +5,10 @@ use std::{
     io::Write,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
-        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+        unix::{
+            ffi::OsStrExt,
+            fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+        },
     },
     path::{Path, PathBuf},
     process::Command,
@@ -271,8 +274,14 @@ fn real_uid(pid: i32) -> Option<u32> {
         .parse()
         .ok()
 }
+pub(crate) fn same_exe(running: &Path, expected: &Path) -> bool {
+    let running = running.as_os_str().as_bytes();
+    let expected = expected.as_os_str().as_bytes();
+    running == expected || running.strip_suffix(b" (deleted)") == Some(expected)
+}
 fn user_waybar(pid: i32) -> bool {
-    fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| exe == Path::new("/usr/bin/waybar"))
+    fs::read_link(format!("/proc/{pid}/exe"))
+        .is_ok_and(|exe| same_exe(&exe, Path::new("/usr/bin/waybar")))
         && real_uid(pid).is_some_and(|uid| (1000..65534).contains(&uid))
 }
 pub fn signal_user_waybars(offset: i32) {

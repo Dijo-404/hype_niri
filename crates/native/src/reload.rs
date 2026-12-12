@@ -83,12 +83,6 @@ enum Target<'a> {
     Exe(&'a Path),
 }
 
-fn same_exe(running: &Path, expected: &Path) -> bool {
-    let running = running.as_os_str().as_bytes();
-    let expected = expected.as_os_str().as_bytes();
-    running == expected || running.strip_suffix(b" (deleted)") == Some(expected)
-}
-
 fn same_session(environ: &[u8], display: &[u8]) -> bool {
     environ
         .split(|byte| *byte == 0)
@@ -103,7 +97,8 @@ fn matches(target: Target, pid: i32) -> bool {
         Target::Name(name) => runtime::matches_process(pid, name),
         Target::Exe(exe) => {
             fs::metadata(&proc).is_ok_and(|meta| meta.uid() == runtime::uid())
-                && fs::read_link(proc.join("exe")).is_ok_and(|running| same_exe(&running, exe))
+                && fs::read_link(proc.join("exe"))
+                    .is_ok_and(|running| runtime::same_exe(&running, exe))
         }
     };
     found
@@ -249,7 +244,7 @@ async fn restart(name: &str) -> Result<bool> {
         }
         "notch" => {
             let notch = runtime::home()?.join(".config/scripts/hype-notch");
-            stop(Target::Exe(&fs::canonicalize(&notch)?), libc::SIGUSR1)?;
+            stop(Target::Name("hype-notch"), libc::SIGUSR1)?;
             let mut start = Command::new(&notch).stdin(Stdio::null()).spawn()?;
             ready(deadline, async || {
                 healthy(&mut start)?;
@@ -503,13 +498,13 @@ mod tests {
     #[test]
     fn process_matching_requires_exact_exe_and_session() {
         let notch = Path::new("/home/user/.config/scripts/hype-notch");
-        assert!(same_exe(notch, notch));
-        assert!(same_exe(
+        assert!(runtime::same_exe(notch, notch));
+        assert!(runtime::same_exe(
             Path::new("/home/user/.config/scripts/hype-notch (deleted)"),
             notch
         ));
-        assert!(!same_exe(Path::new("/usr/bin/hype-notch"), notch));
-        assert!(!same_exe(
+        assert!(!runtime::same_exe(Path::new("/usr/bin/hype-notch"), notch));
+        assert!(!runtime::same_exe(
             Path::new("/home/user/.config/scripts/hype-notch-old"),
             notch
         ));
