@@ -108,13 +108,19 @@ impl CachedFile {
         })
     }
 
-    pub fn screenshot(root: &Path, texture: gdk::Texture) -> io::Result<Self> {
+    pub fn screenshot(root: &Path, png: &[u8]) -> io::Result<Self> {
+        if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Expected a PNG image",
+            ));
+        }
         let time = glib::DateTime::now_local()
             .and_then(|time| time.format("%H-%M-%S-%f"))
             .map_err(io::Error::other)?;
         let (directory, lock) = Self::directory(root)?;
         let path = directory.path().join(format!("Screenshot {time}.png"));
-        fs::write(&path, texture.save_to_png_bytes())?;
+        fs::write(&path, png)?;
         Ok(Self {
             path,
             source: None,
@@ -213,6 +219,22 @@ mod tests {
         assert!(!orphan.exists());
         assert!(!legacy.exists());
         assert!(unrelated.is_dir());
+    }
+
+    #[test]
+    fn screenshots_keep_png_bytes_and_reject_other_data() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("cache");
+        let png = b"\x89PNG\r\n\x1a\nimage bytes";
+        let file = CachedFile::screenshot(&root, png).unwrap();
+        assert_eq!(fs::read(file.path()).unwrap(), png);
+        assert!(file.path().extension().is_some_and(|ext| ext == "png"));
+        drop(file);
+        for data in [&b""[..], b"GIF89a", b"\x89PNG\r\n"] {
+            let error = CachedFile::screenshot(&root, data).err().unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        }
+        assert_eq!(fs::read_dir(root).unwrap().count(), 0);
     }
 
     #[test]
