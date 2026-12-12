@@ -3,7 +3,6 @@ use hype_desktop::{
     Result, caffeine, clipboard, controls, err, helpers, media, network, temperature,
 };
 
-// Every command here must stay clear of GTK widgets so this binary never maps libgtk-4.
 async fn run(args: &[String]) -> Result<()> {
     let (command, rest) = args
         .split_first()

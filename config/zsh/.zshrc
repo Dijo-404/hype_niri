@@ -219,3 +219,9 @@ backward-delete-one-word() {
 zle -N backward-delete-one-word
 bindkey -M emacs $'\e\x7f' backward-delete-one-word
 bindkey -M viins $'\e\x7f' backward-delete-one-word
+paste-clipboard() {
+    LBUFFER+="${$(wl-paste --no-newline --type text 2>/dev/null)//$'\r'}"
+}
+zle -N paste-clipboard
+bindkey -M emacs '^V' paste-clipboard
+bindkey -M viins '^V' paste-clipboard

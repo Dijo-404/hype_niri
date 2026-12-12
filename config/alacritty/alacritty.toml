@@ -81,11 +81,6 @@ mode = "~Search"
 action = "Copy"
 
 [[keyboard.bindings]]
-key = "V"
-mods = "Control"
-action = "Paste"
-
-[[keyboard.bindings]]
 key = "C"
 mods = "Control|Shift"
 mode = "~Vi|~Search"

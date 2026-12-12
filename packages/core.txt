@@ -8,6 +8,7 @@ zsh-completions
 zsh-autosuggestions
 zsh-syntax-highlighting
 alacritty
+wl-clipboard
 waybar
 gtk4
 gtk4-layer-shell

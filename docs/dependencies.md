@@ -17,7 +17,7 @@ The core requests 53 packages. With all extras selected, the installer requests 
 | pkill for stopping Waybar                            | User-owned process matching and pidfd signaling                        |
 | ImageMagick, lm_sensors, notify-send control helpers | Existing image library, sysfs sensors and notification D-Bus           |
 
-The core runtime no longer requires those utility executables. The optional desktop-tools group retains wl-clipboard for hyprpicker’s own autocopy operation. Native code still uses established libraries, including GTK/GIO/GLib, libpulse and libnftables. A native binding does not remove the underlying library dependency.
+The core runtime no longer requires those utility executables. Core keeps wl-clipboard for `Ctrl+V` paste in the shell, which hyprpicker’s autocopy also uses. Native code still uses established libraries, including GTK/GIO/GLib, libpulse and libnftables. A native binding does not remove the underlying library dependency.
 
 Clipboard history stores up to 750 entries, 8 MiB per entry and 32 MiB total. It preserves supported text/image MIME types and bytes, skips password-manager hints and rejects malformed or unsafe state. Stored history is private under `$XDG_STATE_HOME/hype-niri-clipboard`, or `~/.local/state/hype-niri-clipboard`. A clipboard owner remains alive until another application replaces the selected content. If `cliphist` and its old database are still present, the watcher imports the history once and keeps the source database intact. Use `hype-control clipboard import-cliphist [database]` to import explicitly. Clearing native history prevents another automatic import.
 

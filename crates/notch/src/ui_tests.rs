@@ -417,7 +417,6 @@ fn gtk4_parity_and_native_dbus() {
     status.set_state(&("recording", "Listening", 0.3_f64, 3.5_f64, true).to_variant());
     until(|| shared.flow_levels.borrow()[63] == 0.3);
     assert_eq!(view.flow_status.text(), "");
-    // Synchronous, as the test compositor's focus events collapse an exclusive view.
     view.window.set_keyboard_mode(KeyboardMode::Exclusive);
     shared.update_flow(&("recording", "Listening", 0.4_f64, 3.6_f64, true).to_variant());
     assert_eq!(view.window.keyboard_mode(), KeyboardMode::None);
@@ -478,6 +477,13 @@ fn gtk4_parity_and_native_dbus() {
         .map(|file| file.path().to_path_buf())
         .collect();
     assert_eq!(cached.len(), 4);
+    for path in &cached[1..] {
+        shared.remove_file(path);
+    }
+    settle();
+    assert_eq!(shared.shelf_files().len(), 1);
+    assert!(view.shelf_clear.property::<bool>("visible"));
+    assert!(!view.shelf_all.property::<bool>("visible"));
     view.shelf_clear.emit_clicked();
     settle();
     assert!(shared.shelf_files().is_empty());

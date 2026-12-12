@@ -29,7 +29,6 @@ impl Installer {
         ));
         let staging = tempfile::Builder::new().prefix("hype-flow-").tempdir()?;
         let checkout = staging.path().join("source");
-        // Kept on disk: /tmp is tmpfs, and a persistent target makes updates incremental.
         let (target, _lease) = self.cargo_cache(".cache/hype-niri/flow-target")?;
         let host = self.cargo_host()?;
         let repo = path_arg(&checkout)?;

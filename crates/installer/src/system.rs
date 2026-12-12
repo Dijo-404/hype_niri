@@ -558,7 +558,6 @@ impl Installer {
             let contents = fs::read(self.source.join(source))?;
             self.write_system(destination, &contents, 0o644)?;
         }
-        // --load takes an optional value, so the path must follow `=`.
         let sysctl = format!("--load={}", path_arg(&self.system(SYSCTL_DEST))?);
         let tmpfiles = path_arg(&self.system(TMPFILES_DEST))?.to_owned();
         self.privileged("sysctl", &["--quiet", &sysctl])?;

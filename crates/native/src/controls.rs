@@ -558,7 +558,6 @@ pub async fn run(command: &str, args: &[String]) -> Result<()> {
     run_headless(command, args).await
 }
 
-/// The controls that open no GTK window, shared with hype-status.
 pub async fn run_headless(command: &str, args: &[String]) -> Result<()> {
     let action = args.first().map(String::as_str).unwrap_or("");
     match command {

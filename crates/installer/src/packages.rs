@@ -33,7 +33,6 @@ impl Installer {
         if !self.runner.available("yay") {
             self.install_yay()?;
         }
-        // output() skips the TUI's --sudoflags rewrite, which --save would persist.
         let yay_config = std::env::var_os("XDG_CONFIG_HOME")
             .filter(|dir| !dir.is_empty())
             .map_or_else(|| self.user(".config"), std::path::PathBuf::from)
@@ -653,7 +652,6 @@ mod tests {
             "neovim",
             "vulkan-intel",
             "wofi",
-            "wl-clipboard",
             "cliphist",
             "bemoji",
             "wtype",

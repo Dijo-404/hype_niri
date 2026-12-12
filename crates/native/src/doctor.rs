@@ -150,7 +150,6 @@ fn mib(bytes: u64) -> String {
     format!("{:.1}", bytes as f64 / f64::from(1 << 20))
 }
 
-/// The kernel cuts process names to 15 bytes, so xwayland-satellite reads xwayland-satell.
 fn named(comm: &str, names: &[&str]) -> bool {
     names
         .iter()

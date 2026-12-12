@@ -552,7 +552,6 @@ fn repository_oom_policy_covers_only_apps_and_keeps_units_after_kernel_kills() {
             .join("system/systemd/user@.service.d/60-hype-niri-oomd.conf")
             .exists()
     );
-    // Protection reaches session.slice only when every ancestor grants it.
     for (source, _) in &MEMORY_FILES[3..7] {
         assert!(
             read(source).lines().any(|line| line == "MemoryLow=512M"),

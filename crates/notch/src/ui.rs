@@ -1071,7 +1071,7 @@ impl View {
             &format!("Drag all {} files out of the shelf", files.len()),
         );
         self.shelf_all.set_visible(files.len() > 1);
-        self.shelf_clear.set_visible(files.len() > 1);
+        self.shelf_clear.set_visible(!files.is_empty());
         self.shelf_scroll.set_visible(!files.is_empty());
         self.shelf_open.set_visible(!files.is_empty());
         while let Some(child) = self.shelf_items.first_child() {
@@ -1538,7 +1538,6 @@ impl View {
     }
     pub fn refresh_flow_level(&self, visible: bool) {
         self.flow_meter.queue_draw();
-        // Every Hype Flow frame drops the focus that hover or pin took, as refresh_flow does.
         if visible {
             self.window.set_keyboard_mode(KeyboardMode::None);
         }

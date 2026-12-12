@@ -152,7 +152,6 @@ fn executable_matches(running: &Path, expected: &Path) -> bool {
             .strip_suffix(b" (deleted)")
             == Some(expected.as_os_str().as_encoded_bytes())
 }
-// hype-status holds the inhibitor; older hype-control builds held it themselves.
 fn holder_binary(exe: &Path) -> PathBuf {
     exe.with_file_name("hype-status")
 }

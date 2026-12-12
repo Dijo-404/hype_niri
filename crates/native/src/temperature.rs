@@ -203,7 +203,6 @@ fn reading(
 }
 
 fn until_next_tick(now_us: i64) -> Duration {
-    // GLib truncates timeouts to whole milliseconds; rounding up avoids an early second tick.
     Duration::from_millis((TICK_US - now_us.unsigned_abs() % TICK_US).div_ceil(1000))
 }
 
