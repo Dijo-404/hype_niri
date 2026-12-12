@@ -121,6 +121,7 @@ Desktop commands use the installed binaries. Run `hype --help` for installer opt
 | `~/.config/scripts/hype-control auto-power-profile --check` | Inspect the current power policy and D-Bus support.        |
 | `~/.config/scripts/hype-control clipboard clear`            | Clear stored clipboard history.                            |
 | `~/.config/scripts/hype-control clipboard import-cliphist`  | Import a legacy history using the installed cliphist tool. |
+| `~/.config/scripts/hype-control doctor`                     | Show desktop memory, GPU use and strays in niri.service.   |
 | `~/.config/scripts/hype-notch --toggle`                     | Open or close the notch drawer.                            |
 | `./install.sh --help`                                       | Show bootstrap usage from a local checkout.                |
 

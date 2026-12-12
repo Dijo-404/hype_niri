@@ -84,6 +84,7 @@ async fn run_desktop(command: &str, arguments: &[String]) -> Result<()> {
         "stealth" => hype_desktop::stealth_client::run(arguments).await,
         "open-drives" => drives::run(command, arguments).await,
         "start-watchers" if arguments.is_empty() => hype_desktop::watchers::start(),
+        "doctor" if arguments.is_empty() => hype_desktop::doctor::run(),
         "runtime-dir" => {
             println!("{}", runtime::dir()?.display());
             Ok(())
@@ -94,7 +95,7 @@ async fn run_desktop(command: &str, arguments: &[String]) -> Result<()> {
         }
         "--help" | "help" | "" => {
             println!(
-                "Usage: hype-control <command> [arguments]\nCommands: monitors clipboard emoji app-launcher stop-waybar launch-default media temperature brightness volume mic power-profile auto-power-profile caffeine display-scale monitor-refresh opacity-toggle hotspot open-drives copilot-shortcut copilot-display prepare-sleep suspend-now lock-dim lock wallpaper runtime-dir stealth fullscreen-toggle menu-toggle password-prompt power-menu start-idle start-watchers start-tray-applets start-waybar stealth-indicator"
+                "Usage: hype-control <command> [arguments]\nCommands: monitors clipboard emoji app-launcher stop-waybar launch-default media temperature brightness volume mic power-profile auto-power-profile caffeine display-scale monitor-refresh opacity-toggle hotspot open-drives copilot-shortcut copilot-display prepare-sleep suspend-now lock-dim lock wallpaper runtime-dir stealth fullscreen-toggle menu-toggle password-prompt power-menu start-idle start-watchers doctor start-tray-applets start-waybar stealth-indicator"
             );
             Ok(())
         }

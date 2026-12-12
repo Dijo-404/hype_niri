@@ -1,6 +1,7 @@
 pub mod bus;
 pub mod caffeine;
 pub mod dialog;
+pub mod doctor;
 pub mod helpers;
 pub mod ipc;
 pub mod network;
