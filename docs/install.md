@@ -125,6 +125,8 @@ cp config/zsh/.p10k.zsh ~/
 # ./target/release/hype-install --source "$PWD" --phase lazyvim
 ```
 
+The Niri configuration sets `DE=generic`, so `xdg-open` and `xdg-settings` skip their X11 `xprop` checks and do not start Xwayland.
+
 When editing `~/.config/niri/outputs.kdl`, keep each output block's opening
 line as `output "name" {`, with each setting and the closing brace on separate
 lines. Display helpers reject compact blocks before changing monitor settings.

@@ -2,6 +2,7 @@ include "outputs.kdl"
 
 environment {
     XDG_SESSION_TYPE "wayland"
+    DE "generic"
 }
 
 cursor {
