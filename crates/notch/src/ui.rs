@@ -117,7 +117,7 @@ pub struct View {
     forecast_place: gtk::Label,
     pub flow: gtk::Revealer,
     pub flow_button: gtk::Button,
-    flow_meter: gtk::DrawingArea,
+    pub flow_meter: gtk::DrawingArea,
     flow_label: gtk::Label,
     flow_card: gtk::Box,
     flow_status: gtk::Label,

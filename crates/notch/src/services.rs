@@ -238,7 +238,7 @@ fn volume(pulse: &mut Pulse, set: Option<f64>) -> std::io::Result<f64> {
     Ok(percent)
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Media {
     pub name: String,
     pub title: String,
