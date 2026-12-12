@@ -22,6 +22,7 @@ struct Fake {
     configured_dir: Option<PathBuf>,
     tracker_list: String,
     blueman_plugins: String,
+    rustc: &'static str,
 }
 
 impl Fake {
@@ -54,6 +55,7 @@ impl Runner for Rc<Fake> {
         };
         match (program, args) {
             ("cargo", ["-vV"]) => success("host: x86_64-unknown-linux-gnu\n".into()),
+            ("rustc", ["-vV"]) if !self.rustc.is_empty() => success(self.rustc.into()),
             ("systemctl", ["--user", "show-environment"]) if self.manager_running => {
                 success("HOME=/home/example".into())
             }
@@ -109,6 +111,7 @@ impl Runner for Rc<Fake> {
                 Ok(())
             }
             ("git", _) if self.clone_fails => Err(error("git clone failed")),
+            ("git", ["init", "--quiet", repo]) => Ok(fs::create_dir_all(repo)?),
             (
                 "git",
                 [
@@ -394,6 +397,105 @@ fn only_the_stealth_build_requests_its_binary_and_uses_the_desktop_cache() {
 }
 
 #[test]
+fn cargo_jobs_follow_available_memory_within_cpu_limits() {
+    let meminfo = |gib: usize| format!("MemTotal: 1 kB\nMemAvailable:   {} kB\n", gib << 20);
+    assert_eq!(cargo_jobs(&meminfo(1), 22, None), Some(2));
+    assert_eq!(cargo_jobs(&meminfo(9), 22, None), Some(9));
+    assert_eq!(cargo_jobs(&meminfo(64), 22, None), None);
+    assert_eq!(cargo_jobs("", 8, None), None);
+    assert_eq!(cargo_jobs(&meminfo(9), 1, None), None);
+    assert_eq!(cargo_jobs(&meminfo(9), 22, Some(12)), Some(9));
+    assert_eq!(cargo_jobs(&meminfo(9), 22, Some(4)), None);
+}
+
+#[test]
+fn toolchain_change_empties_the_cache_but_keeps_the_lease() {
+    let target = tempfile::tempdir().unwrap();
+    let target = target.path();
+    write(target.join("release/old-layout"), "stale");
+    write(
+        target.join("x86_64-unknown-linux-gnu/release/hype-notch"),
+        "old",
+    );
+    write(target.join(CACHE_LOCK), "");
+    prune_stale_toolchain(target, "rustc 1.99.0\nhost: x\n").unwrap();
+    let mut left: Vec<_> = fs::read_dir(target)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    left.sort();
+    assert_eq!(left, [CACHE_LOCK, "toolchain"]);
+    write(
+        target.join("x86_64-unknown-linux-gnu/release/hype-notch"),
+        "new",
+    );
+    // The bootstrap script writes the same stamp through shell substitution.
+    fs::write(target.join("toolchain"), "rustc 1.99.0\nhost: x\n").unwrap();
+    prune_stale_toolchain(target, "rustc 1.99.0\nhost: x").unwrap();
+    assert!(target.join("x86_64-unknown-linux-gnu").exists());
+    prune_stale_toolchain(target, "rustc 1.100.0\nhost: x\n").unwrap();
+    assert!(!target.join("x86_64-unknown-linux-gnu").exists());
+    assert!(target.join(CACHE_LOCK).is_file());
+}
+
+#[test]
+fn shared_cargo_cache_prunes_only_for_a_reported_toolchain_change() {
+    for (rustc, pruned) in [
+        ("rustc 1.99.0\nhost: x\n", true),
+        ("error: no default toolchain\n", false),
+    ] {
+        let (_temp, installer, _) = fixture(Fake {
+            rustc,
+            ..Default::default()
+        });
+        let target = installer.user(".cache/hype-niri/cargo-target");
+        write(target.join("toolchain"), "rustc 1.98.0\nhost: x\n");
+        write(target.join("release/hype-install"), "old");
+        installer
+            .cargo_cache(".cache/hype-niri/cargo-target")
+            .unwrap();
+        assert_eq!(!target.join("release").exists(), pruned);
+        assert_eq!(
+            fs::read_to_string(target.join("toolchain")).unwrap(),
+            if pruned {
+                rustc
+            } else {
+                "rustc 1.98.0\nhost: x\n"
+            }
+        );
+    }
+}
+
+#[test]
+fn hype_flow_builds_into_the_persistent_flow_cache() {
+    let (_temp, mut installer, fake) = fixture(Fake::default());
+    installer.optional_groups = Some(vec!["hype-flow".into()]);
+    installer.setup_hype_flow().unwrap();
+    let target = installer.user(".cache/hype-niri/flow-target");
+    assert!(target.join(CACHE_LOCK).is_file());
+    assert!(fake.calls.borrow().iter().any(|call| {
+        call[..2] == ["cargo", "build"]
+            && call.ends_with(&["--target-dir".into(), target.display().to_string()])
+    }));
+}
+
+#[test]
+fn shared_cargo_cache_rejects_writable_directories() {
+    let (_temp, installer, _) = fixture(Fake::default());
+    let (target, lease) = installer
+        .cargo_cache(".cache/hype-niri/flow-target")
+        .unwrap();
+    assert!(target.join(CACHE_LOCK).is_file());
+    drop(lease);
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(
+        installer
+            .cargo_cache(".cache/hype-niri/flow-target")
+            .is_err()
+    );
+}
+
+#[test]
 fn failed_niri_stage_keeps_existing_scripts_and_configuration() {
     let (_temp, mut installer, _) = fixture(Fake::default());
     fs::remove_dir_all(installer.source.join("config/niri")).unwrap();
@@ -463,6 +565,14 @@ fn binaries_are_executable_and_legacy_links_retire_after_publish() {
     );
     assert!(!scripts.join("notch.sh").is_symlink());
     assert!(!scripts.join("fullscreen-toggle.sh").exists());
+    for entry in ["blueman.desktop", "nm-applet.desktop"] {
+        assert!(
+            fs::read_to_string(installer.user(".config/autostart").join(entry))
+                .unwrap()
+                .contains("\nHidden=true\n"),
+            "{entry}"
+        );
+    }
     for helper in WAYBAR_COMPATIBILITY
         .iter()
         .copied()
@@ -846,7 +956,36 @@ fn bluetooth_pairing_failure_allows_service_and_audio_config_installation() {
         .unwrap(),
         "new audio configuration"
     );
+    assert_eq!(
+        fs::read_link(installer.user(".config/systemd/user/localsearch-3.service")).unwrap(),
+        Path::new("/dev/null")
+    );
     assert!(!fake.called("systemctl", &["--user", "daemon-reload"]));
+}
+
+#[test]
+fn indexer_unmask_survives_later_installs() {
+    let (_temp, mut installer, _) = fixture(Fake::default());
+    installer.setup_desktop_integrations().unwrap();
+    let unit = installer.user(".config/systemd/user/localsearch-3.service");
+    assert_eq!(fs::read_link(&unit).unwrap(), Path::new("/dev/null"));
+    fs::remove_file(&unit).unwrap();
+    installer.setup_desktop_integrations().unwrap();
+    assert!(fs::symlink_metadata(unit).is_err());
+}
+
+#[test]
+fn indexer_mask_keeps_an_existing_user_unit() {
+    let (_temp, mut installer, _) = fixture(Fake::default());
+    let unit = installer.user(".config/systemd/user/localsearch-3.service");
+    fs::create_dir_all(unit.parent().unwrap()).unwrap();
+    symlink("/usr/lib/systemd/user/localsearch-3.service", &unit).unwrap();
+    installer.setup_desktop_integrations().unwrap();
+    installer.setup_desktop_integrations().unwrap();
+    assert_eq!(
+        fs::read_link(unit).unwrap(),
+        Path::new("/usr/lib/systemd/user/localsearch-3.service")
+    );
 }
 
 #[test]

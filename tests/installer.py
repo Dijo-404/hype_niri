@@ -17,7 +17,9 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-BINARY = REPO / "target/debug/hype-install"
+BINARY = Path(
+    os.environ.get("HYPE_INSTALL_BINARY", REPO / "target/debug/hype-install")
+)
 ROWS, COLUMNS = 27, 100
 TERMINAL_TOKEN = re.compile(r"\x1b\[([0-?]*)([ -/]*)([@-~])|([\s\S])")
 
@@ -133,6 +135,7 @@ exit 78
             "TERM": "xterm-256color",
             "NO_COLOR": "1",
             "XDG_RUNTIME_DIR": str(self.root / "runtime"),
+            "XDG_CONFIG_HOME": str(self.home / ".config"),
             "TMPDIR": str(self.root),
             "HYPE_NIRI_BOOTSTRAP_SOURCE": "checkout",
             "HYPE_TEST_CALLS": str(self.calls),
@@ -166,10 +169,13 @@ exit 78
     def send(self, keys):
         os.write(self.master, keys)
 
-    def expect(self, text):
+    def expect(self, text, *alternatives):
+        texts = (text, *alternatives)
         deadline = time.monotonic() + 12
         screen = screen_text(self.output.decode(errors="ignore"))
-        while text not in screen and time.monotonic() < deadline:
+        while (
+            not any(text in screen for text in texts) and time.monotonic() < deadline
+        ):
             if select.select([self.master], [], [], 0.1)[0]:
                 try:
                     self.output.extend(os.read(self.master, 65536))
@@ -178,7 +184,9 @@ exit 78
                         raise
                     break
                 screen = screen_text(self.output.decode(errors="ignore"))
-        self.assertIn(text, screen)
+        found = [text for text in texts if text in screen]
+        self.assertTrue(found, f"{texts} not in:\n{screen}")
+        return found[0]
 
     def test_update_fetches_source_and_restores_saved_extras(self):
         saved = self.home / ".config/hype-niri/optional-groups"
@@ -263,6 +271,11 @@ exit 78
         self.close_master()
         self.assertEqual(process.wait(timeout=5), 1)
 
+    def decline_mirror_refresh(self):
+        # The host's /etc/pacman.d decides which prompt appears; both skip ranking.
+        prompt = self.expect("Refresh Arch mirrors", "Keep the Arch mirrors")
+        self.send(b"n" if prompt == "Refresh Arch mirrors" else b"y")
+
     def privileged_calls(self):
         return [
             call
@@ -309,8 +322,7 @@ esac
         self.send(b"wrong\r")
         self.expect("Sorry, try again.")
         self.send(b"secret\r")
-        self.expect("Refresh Arch mirrors")
-        self.send(b"n")
+        self.decline_mirror_refresh()
         self.expect("pacman output line")
         self.expect("Install failed")
         self.assertNotEqual(termios.tcgetattr(slave), original)
@@ -346,6 +358,7 @@ esac
             [
                 "sudo -n pacman -Sy --needed --noconfirm archlinux-keyring",
                 "sudo -n pacman -Syu --noconfirm",
+                "yay -Y --cleanafter --save",
                 "yay -Syu --sudoflags -n --aur --noconfirm --answerclean None"
                 " --answerdiff None --answeredit None",
             ],
@@ -397,20 +410,20 @@ printf '%s (uid %s)\\n' "$*" "$EUID" >> "$HYPE_TEST_CALLS"
         self.send(b"n\r")
         self.expect("Start installation")
         self.send(b"\r")
-        self.expect("Refresh Arch mirrors")
-        self.send(b"n")
+        self.decline_mirror_refresh()
         self.expect("Install failed")
         self.send(b"q")
         self.assertEqual(process.wait(timeout=5), 1)
         calls = self.privileged_calls()
-        self.assertEqual(calls[-5], "sudo -n pacman -Syu --noconfirm")
+        self.assertEqual(calls[-6], "sudo -n pacman -Syu --noconfirm")
         self.assertEqual(
-            calls[-4], "sudo -n pacman -S --needed --noconfirm git base-devel"
+            calls[-5], "sudo -n pacman -S --needed --noconfirm git base-devel"
         )
-        self.assertIn("https://aur.archlinux.org/yay-bin.git", calls[-3])
+        self.assertIn("https://aur.archlinux.org/yay-bin.git", calls[-4])
         self.assertEqual(
-            calls[-2], f"makepkg -si --needed --noconfirm (uid {os.geteuid()})"
+            calls[-3], f"makepkg -si --needed --noconfirm (uid {os.geteuid()})"
         )
+        self.assertEqual(calls[-2], "yay -Y --cleanafter --save")
         self.assertEqual(
             calls[-1],
             "yay -Syu --sudoflags -n --aur --noconfirm --answerclean None"

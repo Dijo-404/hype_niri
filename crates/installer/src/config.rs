@@ -19,6 +19,7 @@ pub(crate) const WATCHER_UNITS: &[&str] = &[
     "systemd/user/hype-clipboard-watch.service",
 ];
 const REPOSITORY: &str = "https://github.com/Dijo-404/hype_niri.git";
+const CACHE_LOCK: &str = "hype-install.lock";
 
 const DESKTOP_DIRS: &[&str] = &[
     "scripts",
@@ -344,29 +345,22 @@ impl Installer {
         binaries: &[&str],
         check: &str,
     ) -> Result<tempfile::TempDir> {
-        let target = self.prepare_user_directory(".cache/hype-niri/cargo-target")?;
-        let metadata = fs::symlink_metadata(&target)?;
-        if !metadata.is_dir()
-            || metadata.uid() != unsafe { libc::geteuid() }
-            || metadata.mode() & 0o022 != 0
-        {
-            return Err(error("Unsafe Cargo build cache directory"));
-        }
-        let lease = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(target.join("hype-install.lock"))?;
-        if !lease.metadata()?.is_file() {
-            return Err(error("Unsafe Cargo build cache lock"));
-        }
-        lease.lock()?;
+        let (target, _lease) = self.cargo_cache(".cache/hype-niri/cargo-target")?;
         let host = self.cargo_host()?;
         let manifest = self.source.join("Cargo.toml");
+        // shortcut: a lower build.jobs in a Cargo config file loses only while memory caps the build;
+        // read Cargo's config if users need that setting to win.
+        let jobs = cargo_jobs(
+            &fs::read_to_string("/proc/meminfo").unwrap_or_default(),
+            std::thread::available_parallelism().map_or(2, usize::from),
+            std::env::var("CARGO_BUILD_JOBS")
+                .ok()
+                .and_then(|jobs| jobs.parse().ok()),
+        )
+        .map(|jobs| format!("--jobs={jobs}"));
         // An inherited build.target must not redirect the build away from the binaries we publish.
         let mut args = vec!["build", "--release", "--locked", "--target", &host];
+        args.extend(jobs.as_deref());
         args.extend_from_slice(targets);
         args.extend([
             "--manifest-path",
@@ -393,6 +387,36 @@ impl Installer {
             copy_regular(&binary, &staged.path().join(name), Some(mode), false)?;
         }
         Ok(staged)
+    }
+
+    /// Returns a private Cargo target directory and holds its build lease.
+    pub(crate) fn cargo_cache(&self, relative: &str) -> Result<(PathBuf, File)> {
+        let target = self.prepare_user_directory(relative)?;
+        let metadata = fs::symlink_metadata(&target)?;
+        if !metadata.is_dir()
+            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.mode() & 0o022 != 0
+        {
+            return Err(error("Unsafe Cargo build cache directory"));
+        }
+        let lease = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(target.join(CACHE_LOCK))?;
+        if !lease.metadata()?.is_file() {
+            return Err(error("Unsafe Cargo build cache lock"));
+        }
+        lease.lock()?;
+        if let Ok(rustc) = self.output("rustc", &["-vV"])
+            && rustc.success()
+            && rustc.stdout.starts_with("rustc ")
+        {
+            prune_stale_toolchain(&target, &rustc.stdout)?;
+        }
+        Ok((target, lease))
     }
 
     pub(crate) fn cargo_host(&self) -> Result<String> {
@@ -596,11 +620,14 @@ impl Installer {
         }
         self.save_optional_groups()?;
         let autostart = self.prepare_user_directory(".config/autostart")?;
-        write_file(
-            &autostart.join("blueman.desktop"),
-            b"[Desktop Entry]\nType=Application\nHidden=true\n",
-            0o644,
-        )?;
+        // start-tray-applets launches these; the XDG copies would race it without its flags.
+        for entry in ["blueman.desktop", "nm-applet.desktop"] {
+            write_file(
+                &autostart.join(entry),
+                b"[Desktop Entry]\nType=Application\nHidden=true\n",
+                0o644,
+            )?;
+        }
         Ok(())
     }
 
@@ -919,6 +946,18 @@ impl Installer {
             Path::new("../hype-auto-power-profile.service"),
             &wants.join("hype-auto-power-profile.service"),
         )?;
+        // Nautilus would D-Bus-activate the resident indexer. Any existing entry is the user's choice,
+        // and masking only once keeps a later `systemctl --user unmask` in place.
+        let indexer = self.user(".config/systemd/user/localsearch-3.service");
+        let masked = self
+            .prepare_user_directory(".config/hype-niri")?
+            .join("localsearch-masked");
+        if metadata(&masked)?.is_none() {
+            if metadata(&indexer)?.is_none() {
+                symlink("/dev/null", &indexer)?;
+            }
+            write_file(&masked, b"", 0o600)?;
+        }
         let user_manager_running = self.user_manager_running();
         if user_manager_running {
             self.command("systemctl", &["--user", "daemon-reload"])?;
@@ -1227,6 +1266,39 @@ impl Installer {
         }
         Ok(directory)
     }
+}
+
+/// Allows one Cargo job per GiB of available memory, at least 2. None leaves Cargo's own
+/// job settings in charge when they already fit, such as a lower CARGO_BUILD_JOBS.
+fn cargo_jobs(meminfo: &str, cpus: usize, configured: Option<usize>) -> Option<usize> {
+    meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))
+        .and_then(|value| value.trim().strip_suffix("kB"))
+        .and_then(|kib| kib.trim().parse::<usize>().ok())
+        .map(|kib| (kib >> 20).max(2))
+        .filter(|&cap| cap < cpus.min(configured.unwrap_or(usize::MAX)))
+}
+
+/// Empties a Cargo target directory when the Rust toolchain changes, keeping the build lease.
+fn prune_stale_toolchain(target: &Path, toolchain: &str) -> io::Result<()> {
+    let toolchain = toolchain.trim_end();
+    let stamp = target.join("toolchain");
+    if fs::read_to_string(&stamp).is_ok_and(|saved| saved.trim_end() == toolchain) {
+        return Ok(());
+    }
+    for entry in fs::read_dir(target)? {
+        let entry = entry?;
+        if entry.file_name() == CACHE_LOCK {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        } else {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    fs::write(stamp, format!("{toolchain}\n"))
 }
 
 fn prune_backups(home: &Path, current: &Path, keep: usize) -> io::Result<()> {
