@@ -125,6 +125,10 @@ cp config/zsh/.p10k.zsh ~/
 # ./target/release/hype-install --source "$PWD" --phase lazyvim
 ```
 
+The Niri configuration sets `DE=generic`, so `xdg-open` and `xdg-settings` skip their X11 `xprop` checks and do not start Xwayland.
+
+A running Waybar reloads only its style when the files change. The installer's `configs` phase sends it `SIGUSR2` so the configuration reloads too; after a manual copy, run `pkill -USR2 -x waybar`.
+
 When editing `~/.config/niri/outputs.kdl`, keep each output block's opening
 line as `output "name" {`, with each setting and the closing brace on separate
 lines. Display helpers reject compact blocks before changing monitor settings.
@@ -387,14 +391,14 @@ sudo pacman -S --needed tor nftables polkit
 cargo build --release --locked -p hype-desktop --bin stealth -p hype-install --bin hype-install
 cp config/zsh/stealth.zsh \
     system/stealth/stealth.service system/stealth/stealth.nft system/stealth/stealth.sudoers \
-    system/stealth/torrc.conf ~/.local/share/stealth/
+    system/stealth/torrc.conf system/stealth/tor-waybar.conf ~/.local/share/stealth/
 install -m 755 target/release/stealth ~/.local/share/stealth/stealth
 sudo ./target/release/hype-install --install-stealth "$HOME/.local/share/stealth"
 ```
 
 Open a new Zsh terminal after installing. The commands are `stealth-start`, `stealth-status`, and `stealth-stop`; they call `hype-control stealth start|status|stop`, which requests elevation through Polkit and uses the native privileged backend. If you use your own `.zshrc`, source `~/.local/share/stealth/stealth.zsh` from it. The direct commands `sudo stealth start`, `sudo stealth status`, and `sudo stealth stop` also work; a direct start leaves the systemd service inactive even while routing is active. The Rust installer adds `/etc/sudoers.d/stealth` to disable sudo's pseudo-terminal for these commands, avoiding reproduced PTY teardown hangs when output cannot drain. A historical report of 100% CPU after terminal closure remains unconfirmed. When upgrading an earlier installation, stop its routing service first; the installer migrates its inactive system files.
 
-While Stealth is active, a green Stealth icon appears beside the Wi-Fi and Bluetooth icons in Waybar's tray pill. It disappears after Stealth stops.
+While Stealth is active, a green Stealth icon appears beside the Wi-Fi and Bluetooth icons in Waybar's tray pill. It disappears after Stealth or Tor stops; the installer adds `/etc/systemd/system/tor.service.d/stealth.conf` so Tor refreshes the icon when it starts, stops or fails.
 
 This version requires a NetworkManager-managed Wi-Fi or Ethernet default IPv4 route and a Tor service account. The `stealth` group includes `tor`, `nftables`, and `polkit`. While active, host IPv4 TCP and DNS go through Tor; IPv6, other UDP, ICMP, and forwarded/container traffic are blocked. Tor's relay connections and DHCP still use the selected physical connection. Wi-Fi mode temporarily spoofs the MAC address and reconnects; Ethernet mode keeps its existing connection and MAC. If startup fails after the firewall is installed, run `stealth-stop` to recover it. Stealth is not a full IP VPN.
 

@@ -326,6 +326,7 @@ impl Fixture {
             "stealth.nft",
             "stealth.sudoers",
             "torrc.conf",
+            "tor-waybar.conf",
         ] {
             let source = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../system/stealth")
@@ -366,6 +367,7 @@ impl Fixture {
             "/etc/systemd/system/stealth.service",
             "/etc/stealth.nft",
             "/etc/tor/torrc.d/stealth.conf",
+            "/etc/systemd/system/tor.service.d/stealth.conf",
             "/etc/sudoers.d/stealth",
             "/var/log/stealth.log",
         ] {
@@ -909,6 +911,7 @@ fn stealth_migrates_existing_files_and_reinstalls_without_duplicate_tor_includes
             ("/etc/systemd/system/stealth.service", 0o644),
             ("/etc/stealth.nft", 0o644),
             ("/etc/tor/torrc.d/stealth.conf", 0o644),
+            ("/etc/systemd/system/tor.service.d/stealth.conf", 0o644),
             ("/etc/sudoers.d/stealth", 0o440),
             ("/var/log/stealth.log", 0o600),
         ] {
@@ -1217,6 +1220,7 @@ fn stealth_publishes_only_rust_payload_after_elevated_install_succeeds() {
             "stealth.service",
             "stealth.sudoers",
             "stealth.zsh",
+            "tor-waybar.conf",
             "torrc.conf"
         ]
     );

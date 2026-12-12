@@ -100,6 +100,7 @@ const STEALTH_UNIT: &str = "/etc/systemd/system/stealth.service";
 const STEALTH_RULES: &str = "/etc/stealth.nft";
 const TORRC: &str = "/etc/tor/torrc";
 const TOR_DROPIN: &str = "/etc/tor/torrc.d/stealth.conf";
+const TOR_UNIT_DROPIN: &str = "/etc/systemd/system/tor.service.d/stealth.conf";
 const SUDOERS: &str = "/etc/sudoers.d/stealth";
 const STEALTH_LOG: &str = "/var/log/stealth.log";
 const OLD_UNIT: &str = "/etc/systemd/system/privacy-shield.service";
@@ -119,6 +120,7 @@ const STEALTH_FILES: &[(&str, &str)] = &[
     (STEALTH_RULES, "rules"),
     (TORRC, "torrc"),
     (TOR_DROPIN, "tor-dropin"),
+    (TOR_UNIT_DROPIN, "tor-unit-dropin"),
     (SUDOERS, "sudoers"),
     (STEALTH_LOG, "log"),
 ];
@@ -126,6 +128,7 @@ const STEALTH_CONFIG: &[(&str, &str, u32)] = &[
     ("stealth.service", STEALTH_UNIT, 0o644),
     ("stealth.nft", STEALTH_RULES, 0o644),
     ("torrc.conf", TOR_DROPIN, 0o644),
+    ("tor-waybar.conf", TOR_UNIT_DROPIN, 0o644),
     ("stealth.sudoers", SUDOERS, 0o440),
 ];
 
@@ -1909,6 +1912,7 @@ impl Installer {
     ) -> Result<()> {
         self.write_system(STEALTH_BINARY, binary, 0o755)?;
         create_directory(&self.system("/etc/tor/torrc.d"), 0o755)?;
+        create_directory(&self.system("/etc/systemd/system/tor.service.d"), 0o755)?;
         create_directory(&self.system("/etc/sudoers.d"), 0o750)?;
         for (name, path, mode) in STEALTH_CONFIG {
             self.write_system(path, &fs::read(stage.join(name))?, *mode)?;

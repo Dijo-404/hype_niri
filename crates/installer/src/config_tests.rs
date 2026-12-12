@@ -159,7 +159,7 @@ impl Runner for Rc<Fake> {
     fn available(&self, program: &str) -> bool {
         matches!(
             program,
-            "gsettings" | "xdg-user-dir" | "xdg-user-dirs-update"
+            "gsettings" | "xdg-user-dir" | "xdg-user-dirs-update" | "papirus-folders"
         )
     }
 }
@@ -510,7 +510,7 @@ fn failed_niri_stage_keeps_existing_scripts_and_configuration() {
 
 #[test]
 fn invalid_staged_config_is_rejected_before_any_publication() {
-    let (_temp, mut installer, _) = fixture(Fake {
+    let (_temp, mut installer, fake) = fixture(Fake {
         invalid_niri: true,
         ..Default::default()
     });
@@ -526,6 +526,7 @@ fn invalid_staged_config_is_rejected_before_any_publication() {
     assert_eq!(fs::read_to_string(outputs).unwrap(), "saved monitor config");
     assert_eq!(fs::read_to_string(launcher).unwrap(), "original launcher");
     assert!(!installer.user(".config/waybar").exists());
+    assert!(!fake.calls.borrow().iter().any(|call| call[0] == "pkill"));
 }
 
 #[test]
@@ -552,6 +553,8 @@ fn binaries_are_executable_and_legacy_links_retire_after_publish() {
         "legacy script",
     );
     installer.copy_configs().unwrap();
+    let uid = unsafe { libc::getuid() }.to_string();
+    assert!(fake.called("pkill", &["-USR2", "-x", "-U", &uid, "waybar"]));
     let scripts = installer.user(".config/scripts");
     assert_ne!(
         scripts
@@ -779,6 +782,87 @@ fn generated_gtk_theme_detaches_directory_and_safely_replaces_settings_link() {
     assert_eq!(
         fs::read_link(installer.user(".local/share/icons/Papirus-Dark/16x16@2x")).unwrap(),
         Path::new("16x16")
+    );
+}
+
+#[test]
+fn papirus_folders_keeps_icon_caches_readable() {
+    let (_temp, mut installer, fake) = fixture(Fake::default());
+    let icons = installer.system("/usr/share/icons");
+    let cache = |theme: &str| icons.join(theme).join("icon-theme.cache");
+    for (theme, mode) in [
+        ("Papirus", 0o644),
+        ("Papirus-Dark", 0o600),
+        ("Papirus-Light", 0o640),
+    ] {
+        write(cache(theme), "cache");
+        fs::set_permissions(cache(theme), fs::Permissions::from_mode(mode)).unwrap();
+    }
+    installer.setup_gtk().unwrap();
+    let theme = icons.join("Papirus-Dark");
+    assert!(fake.called(
+        "sh",
+        &[
+            "-c",
+            PAPIRUS_FOLDERS,
+            "sh",
+            "-C",
+            "grey",
+            "--theme",
+            theme.to_str().unwrap()
+        ]
+    ));
+    let (dark, light) = (cache("Papirus-Dark"), cache("Papirus-Light"));
+    assert!(fake.called(
+        "sudo",
+        &[
+            "chmod",
+            "0644",
+            dark.to_str().unwrap(),
+            light.to_str().unwrap()
+        ]
+    ));
+    for theme in ["Papirus-Dark", "Papirus-Light"] {
+        fs::set_permissions(cache(theme), fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    fake.calls.borrow_mut().clear();
+    installer.setup_gtk().unwrap();
+    assert!(
+        !fake
+            .calls
+            .borrow()
+            .iter()
+            .any(|call| call.join(" ").starts_with("sudo chmod"))
+    );
+}
+
+#[test]
+fn papirus_folders_runs_with_a_readable_umask_and_forwards_arguments() {
+    let stubs = tempfile::tempdir().unwrap();
+    let stub = stubs.path().join("papirus-folders");
+    fs::write(&stub, "#!/bin/sh\numask\nprintf '%s\\n' \"$@\"\n").unwrap();
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        stubs.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let output = std::process::Command::new("sh")
+        .args([
+            "-c",
+            "umask 077 && exec sh -c \"$0\" sh \"$@\"",
+            PAPIRUS_FOLDERS,
+            "-C",
+            "grey",
+            "--theme",
+            "/usr/share/icons/Papirus Dark",
+        ])
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "0022\n-C\ngrey\n--theme\n/usr/share/icons/Papirus Dark\n"
     );
 }
 

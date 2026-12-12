@@ -67,7 +67,7 @@ browser-firefox editor-neovim bluetooth
 | `hardware-intel`                                              | Intel-specific media and Vulkan drivers                                                          |
 | `hardware-nvidia`                                             | Detects NVIDIA GPUs and installs the matching driver, see [NVIDIA](install.md#nvidia-drivers)    |
 
-Selections are recorded in `~/.config/hype-niri/optional-groups`. Missing or empty state means core only. Merely having Docker, Bluetooth or WARP installed does not select their setup during a full install. The tray starts Bluetooth/WARP applets only for their selected groups; Waybar polls WARP/Stealth only for selected integrations.
+Selections are recorded in `~/.config/hype-niri/optional-groups`. Missing or empty state means core only. Merely having Docker, Bluetooth or WARP installed does not select their setup during a full install. The tray starts Bluetooth/WARP applets only for their selected groups. Waybar shows the Stealth icon only when `stealth` is selected, and Stealth and Tor refresh it when they start, stop or fail instead of Waybar polling it.
 
 Changing selections does not uninstall packages or stop previously enabled services. Existing running applications and personal package choices remain under the user's control. Review obsolete packages and services separately before removing them. Manual named phases explicitly request their operation; generic phases follow saved selections.
 
@@ -79,7 +79,7 @@ Package managers, Cargo, Git, sudo/Polkit elevation, authoritative configuration
 
 The `hype-flow` group builds a pinned upstream revision and uses Hype Flow's setup command to validate and publish its Niri shortcuts and background startup entry. Rust startup commands export the session environment before starting Hypridle. The generic `menu-toggle` command remains for custom and legacy callers. Default menus use native GTK dialogs.
 
-Waybar, the watcher services and the volume, brightness and media keys run the headless `hype-status` binary, which loads no GTK widget code. Hotspot follows NetworkManager events. Temperature keeps the existing sensor selection and samples every five seconds, emitting only changes.
+Waybar, its volume and microphone clicks, the watcher services and the volume, brightness and media keys run the headless `hype-status` binary, which loads no GTK widget code. Hotspot follows NetworkManager events. Temperature keeps the existing sensor selection and samples every five seconds, emitting only changes.
 
 ## Library maintenance and compatibility
 

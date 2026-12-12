@@ -1363,6 +1363,11 @@ pub async fn run(args: &[String]) -> Result<()> {
     for signal in signals {
         signal.remove();
     }
+    if action != "status" {
+        let _ = std::process::Command::new("/usr/bin/pkill")
+            .args(["-RTMIN+18", "-x", "waybar"])
+            .status();
+    }
     result
 }
 
