@@ -5,7 +5,7 @@ hype_bootstrap() (
         printf 'Usage: install.sh --setup-cli\n       install.sh [install | update] [--plain]\n       install.sh [--plain] --phase NAME\n\ninstall and --setup-cli register ~/bin/hype. Downloads go to ~/hype-niri/source.\nRun as a regular Arch Linux user with sudo. The installer sets up yay when it is missing.\n'
         return 0
     fi
-    local source_dir="" source_origin=checkout here="${BASH_SOURCE[0]:-}" build_log cargo_host answer code
+    local source_dir="" source_origin=checkout here="${BASH_SOURCE[0]:-}" build_log cargo_host cargo_target toolchain answer code
     bootstrap_stage=""
     trap 'code=$?; [[ -z $bootstrap_stage ]] || rm -rf -- "$bootstrap_stage"; exit "$code"' EXIT
     trap 'exit 130' INT
@@ -88,8 +88,19 @@ hype_bootstrap() (
         printf 'Could not determine Cargo host target.\n' >&2
         exit 1
     fi
+    # Shared with the installer's own builds, so it repeats the installer's cache checks and toolchain stamp.
+    cargo_target="$HOME/.cache/hype-niri/cargo-target"
+    mkdir -p -m 0700 -- "$cargo_target"
+    if [[ -L $cargo_target || ! -O $cargo_target ]] || (($(stat -c 0%a -- "$cargo_target") & 022)); then
+        printf 'Unsafe Cargo build cache directory: %s\n' "$cargo_target" >&2
+        exit 1
+    fi
+    if toolchain="$(rustc -vV 2>/dev/null)" && [[ $toolchain == "rustc "* && $(cat -- "$cargo_target/toolchain" 2>/dev/null) != "$toolchain" ]]; then
+        find "$cargo_target" -mindepth 1 -maxdepth 1 ! -name hype-install.lock -exec rm -rf -- {} +
+        printf '%s\n' "$toolchain" >"$cargo_target/toolchain"
+    fi
     build_log="$(mktemp "${TMPDIR:-/tmp}/hype-niri-build.XXXXXXXX.log")"
-    if ! cargo build --release --locked --package hype-install --target "$cargo_host" --manifest-path "$source_dir/Cargo.toml" --target-dir "$source_dir/target" <&3 >"$build_log" 2>&1; then
+    if ! cargo build --release --locked --package hype-install --target "$cargo_host" --manifest-path "$source_dir/Cargo.toml" --target-dir "$cargo_target" <&3 >"$build_log" 2>&1; then
         tail -n 40 -- "$build_log" >&2
         printf 'Installer build failed. Full log: %s\n' "$build_log" >&2
         exit 1
@@ -99,7 +110,7 @@ hype_bootstrap() (
         exec 4<&-
     fi
     local status=0
-    HYPE_NIRI_BOOTSTRAP_SOURCE="$source_origin" "$source_dir/target/$cargo_host/release/hype-install" --source "$source_dir" "$@" <&3 || status=$?
+    HYPE_NIRI_BOOTSTRAP_SOURCE="$source_origin" "$cargo_target/$cargo_host/release/hype-install" --source "$source_dir" "$@" <&3 || status=$?
     exit "$status"
 )
 

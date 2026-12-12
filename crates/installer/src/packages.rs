@@ -33,6 +33,18 @@ impl Installer {
         if !self.runner.available("yay") {
             self.install_yay()?;
         }
+        // Saved once so the user's own yay runs also drop build sources; a saved choice wins.
+        // output() skips the TUI's --sudoflags rewrite, which --save would persist.
+        if !fs::read_to_string(self.user(".config/yay/config.json"))
+            .is_ok_and(|config| config.contains("\"cleanAfter\""))
+            && !self
+                .output("yay", &["-Y", "--cleanafter", "--save"])
+                .is_ok_and(|saved| saved.success())
+        {
+            self.warn(format_args!(
+                "Could not make yay remove AUR build sources after installs"
+            ));
+        }
         let log = tempfile::Builder::new()
             .prefix("hype-niri-aur-upgrade-")
             .suffix(".log")
@@ -721,5 +733,23 @@ mod tests {
     fn unsatisfied_packages_stop_even_after_successful_installs() {
         let (_root, mut installer, _) = fixture(false, false, true);
         assert!(installer.install_packages().is_err());
+    }
+    #[test]
+    fn aur_upgrade_saves_cleanafter_once_and_keeps_a_saved_choice() {
+        let (_root, mut installer, calls) = fixture(false, false, false);
+        installer.update_aur_packages().unwrap();
+        assert_eq!(
+            calls.borrow()[..2],
+            [
+                "yay -Y --cleanafter --save",
+                "yay -Syu --aur --noconfirm=false --confirm"
+            ]
+        );
+        let config = installer.user(".config/yay/config.json");
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs::write(&config, "{\"cleanAfter\": false}").unwrap();
+        calls.borrow_mut().clear();
+        installer.update_aur_packages().unwrap();
+        assert!(!calls.borrow().iter().any(|call| call.starts_with("yay -Y")));
     }
 }

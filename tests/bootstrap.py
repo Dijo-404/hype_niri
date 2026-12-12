@@ -42,6 +42,10 @@ class BootstrapTests(unittest.TestCase):
         self.tool("pacman", "exit 0")
         self.tool("uname", "printf 'Linux\\n'")
         self.tool(
+            "rustc", "printf 'rustc 1.0.0-test\\nhost: x86_64-test-linux-gnu\\n'"
+        )
+        self.cache = self.home / ".cache/hype-niri/cargo-target"
+        self.tool(
             "cargo",
             """if [[ $1 == -vV ]]; then
     printf 'host: x86_64-test-linux-gnu\\n'
@@ -164,6 +168,36 @@ cp -a "$BOOTSTRAP_SOURCE/." "$destination/"
         self.assertIn("source <checkout>", calls)
         self.assertIn("answer <terminal answer>", calls)
         self.assertNotIn("git clone", calls)
+        self.assertIn(f"--target-dir {self.cache}", calls)
+        self.assertFalse((self.source / "target").exists())
+        self.assertEqual(
+            (self.cache / "toolchain").read_text(),
+            "rustc 1.0.0-test\nhost: x86_64-test-linux-gnu\n",
+        )
+
+    def test_new_toolchain_empties_the_shared_cache_but_keeps_the_lease(self):
+        (self.cache / "release").mkdir(parents=True)
+        (self.cache / "hype-install.lock").write_text("")
+        (self.cache / "toolchain").write_text("rustc 0.9.0-old\n")
+        result = self.run_bootstrap()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(
+            sorted(path.name for path in self.cache.iterdir()),
+            ["hype-install.lock", "toolchain", "x86_64-test-linux-gnu"],
+        )
+        kept = self.cache / "x86_64-test-linux-gnu/kept"
+        kept.write_text("")
+        result = self.run_bootstrap()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertTrue(kept.exists())
+
+    def test_writable_shared_cache_is_refused_before_building(self):
+        self.cache.mkdir(parents=True)
+        self.cache.chmod(0o775)
+        result = self.run_bootstrap()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Unsafe Cargo build cache directory", result.stdout)
+        self.assertFalse(self.log.exists())
 
     def test_piped_source_gets_answers_from_terminal(self):
         result = self.run_bootstrap(piped=True)

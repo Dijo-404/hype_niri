@@ -17,7 +17,9 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-BINARY = REPO / "target/debug/hype-install"
+BINARY = Path(
+    os.environ.get("HYPE_INSTALL_BINARY", REPO / "target/debug/hype-install")
+)
 ROWS, COLUMNS = 27, 100
 TERMINAL_TOKEN = re.compile(r"\x1b\[([0-?]*)([ -/]*)([@-~])|([\s\S])")
 
@@ -263,6 +265,16 @@ exit 78
         self.close_master()
         self.assertEqual(process.wait(timeout=5), 1)
 
+    def decline_mirror_refresh(self):
+        # The installer skips this prompt when Hype ranked these mirrors this week.
+        mirrorlist = Path("/etc/pacman.d/mirrorlist")
+        if not (
+            mirrorlist.with_name("mirrorlist.hype-niri.bak").exists()
+            and time.time() - mirrorlist.stat().st_mtime < 7 * 24 * 60 * 60
+        ):
+            self.expect("Refresh Arch mirrors")
+            self.send(b"n")
+
     def privileged_calls(self):
         return [
             call
@@ -309,8 +321,7 @@ esac
         self.send(b"wrong\r")
         self.expect("Sorry, try again.")
         self.send(b"secret\r")
-        self.expect("Refresh Arch mirrors")
-        self.send(b"n")
+        self.decline_mirror_refresh()
         self.expect("pacman output line")
         self.expect("Install failed")
         self.assertNotEqual(termios.tcgetattr(slave), original)
@@ -346,6 +357,7 @@ esac
             [
                 "sudo -n pacman -Sy --needed --noconfirm archlinux-keyring",
                 "sudo -n pacman -Syu --noconfirm",
+                "yay -Y --cleanafter --save",
                 "yay -Syu --sudoflags -n --aur --noconfirm --answerclean None"
                 " --answerdiff None --answeredit None",
             ],
@@ -397,20 +409,20 @@ printf '%s (uid %s)\\n' "$*" "$EUID" >> "$HYPE_TEST_CALLS"
         self.send(b"n\r")
         self.expect("Start installation")
         self.send(b"\r")
-        self.expect("Refresh Arch mirrors")
-        self.send(b"n")
+        self.decline_mirror_refresh()
         self.expect("Install failed")
         self.send(b"q")
         self.assertEqual(process.wait(timeout=5), 1)
         calls = self.privileged_calls()
-        self.assertEqual(calls[-5], "sudo -n pacman -Syu --noconfirm")
+        self.assertEqual(calls[-6], "sudo -n pacman -Syu --noconfirm")
         self.assertEqual(
-            calls[-4], "sudo -n pacman -S --needed --noconfirm git base-devel"
+            calls[-5], "sudo -n pacman -S --needed --noconfirm git base-devel"
         )
-        self.assertIn("https://aur.archlinux.org/yay-bin.git", calls[-3])
+        self.assertIn("https://aur.archlinux.org/yay-bin.git", calls[-4])
         self.assertEqual(
-            calls[-2], f"makepkg -si --needed --noconfirm (uid {os.geteuid()})"
+            calls[-3], f"makepkg -si --needed --noconfirm (uid {os.geteuid()})"
         )
+        self.assertEqual(calls[-2], "yay -Y --cleanafter --save")
         self.assertEqual(
             calls[-1],
             "yay -Syu --sudoflags -n --aur --noconfirm --answerclean None"
