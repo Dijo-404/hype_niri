@@ -3,7 +3,7 @@ use crate::{
     model::{FocusTimer, Stopwatch, stopwatch_text},
     morph::Morph,
     services::{Backlight, Media},
-    shelf::{CachedFile, cache_dir, thumbnail},
+    shelf::{CachedFile, PNG_SIGNATURE, cache_dir, thumbnail},
     surface::rounded_region,
 };
 use gtk::{cairo, gdk, gio, glib, prelude::*};
@@ -20,6 +20,17 @@ pub enum State {
     Peek,
     Shelf,
     Open,
+}
+
+const FULL_HEIGHT: i32 = 820;
+const PILL_PAD: i32 = 12;
+
+pub(crate) fn window_height(state: State, settled: bool, top: i32, header: i32) -> i32 {
+    if state == State::Hidden && settled {
+        (top + header.max(8 + PILL_PAD)).min(FULL_HEIGHT)
+    } else {
+        FULL_HEIGHT
+    }
 }
 
 pub struct Level {
@@ -87,6 +98,8 @@ pub struct View {
     close_source: RefCell<Option<glib::SourceId>>,
     open_source: RefCell<Option<glib::SourceId>>,
     geometry_tick: RefCell<Option<gtk::TickCallbackId>>,
+    room_tick: RefCell<Option<gtk::TickCallbackId>>,
+    settle_source: RefCell<Option<glib::SourceId>>,
     applied_input: RefCell<Option<cairo::Region>>,
     pub summary: gtk::Label,
     compact: gtk::Label,
@@ -253,10 +266,10 @@ impl View {
             .decorated(false)
             .resizable(false)
             .default_width(400)
-            .default_height(820)
+            .default_height(FULL_HEIGHT)
             .build();
         window.set_widget_name("niri-notch");
-        window.set_size_request(400, 820);
+        window.set_size_request(400, FULL_HEIGHT);
         window.init_layer_shell();
         window.set_namespace(Some("hype-notch"));
         window.set_monitor(Some(monitor));
@@ -539,6 +552,8 @@ impl View {
             close_source: RefCell::new(None),
             open_source: RefCell::new(None),
             geometry_tick: RefCell::new(None),
+            room_tick: RefCell::new(None),
+            settle_source: RefCell::new(None),
             applied_input: RefCell::new(None),
             summary,
             compact,
@@ -584,6 +599,7 @@ impl View {
         });
         this.wire(&skip, &reset, &watch_reset);
         this.refresh_levels();
+        this.settle_later();
         this
     }
     fn wire(self: &Rc<Self>, skip: &gtk::Button, reset: &gtk::Button, watch_reset: &gtk::Button) {
@@ -962,6 +978,7 @@ impl View {
                 if failed && let Some(this) = weak.upgrade() {
                     this.show_shelf_message("Some files could not be stored");
                 }
+                trim_heap();
             });
             true
         });
@@ -980,7 +997,18 @@ impl View {
         let shared = self.shared.clone();
         let root = cache_dir();
         glib::spawn_future_local(async move {
-            let Ok(Some(texture)) = clipboard.read_texture_future().await else {
+            let png = if clipboard.formats().contain_mime_type("image/png") {
+                read_png(&clipboard)
+                    .await
+                    .filter(|png| png.starts_with(PNG_SIGNATURE))
+            } else {
+                None
+            };
+            let texture = if png.is_some() {
+                None
+            } else if let Ok(Some(texture)) = clipboard.read_texture_future().await {
+                Some(texture)
+            } else {
                 if let Some(this) = weak.upgrade()
                     && this.state.get() == State::Shelf
                 {
@@ -993,7 +1021,11 @@ impl View {
             {
                 this.open_shelf();
             }
-            let result = gio::spawn_blocking(move || CachedFile::screenshot(&root, texture)).await;
+            let result = gio::spawn_blocking(move || {
+                let png = png.or_else(|| texture.map(|texture| texture.save_to_png_bytes()));
+                CachedFile::screenshot(&root, png.as_deref().unwrap_or_default())
+            })
+            .await;
             if let Ok(Ok(file)) = result {
                 if let Some(shared) = shared.upgrade() {
                     shared.store_files(vec![file]);
@@ -1001,6 +1033,7 @@ impl View {
             } else if let Some(this) = weak.upgrade() {
                 this.show_shelf_message("Could not store screenshot");
             }
+            trim_heap();
         });
     }
     fn open_shelf(self: &Rc<Self>) {
@@ -1183,6 +1216,16 @@ impl View {
             })]);
         self.header
             .update_state(&[gtk::accessible::State::Expanded(Some(state == State::Open))]);
+        if state == State::Hidden {
+            if !was_hidden {
+                self.settle_later();
+            }
+        } else {
+            if let Some(source) = self.settle_source.take() {
+                source.remove();
+            }
+            self.fit_window(false);
+        }
         if state == State::Open {
             self.refresh_levels();
         } else {
@@ -1270,7 +1313,77 @@ impl View {
             },
         ));
     }
-    fn retarget(&self) {
+    fn settle_later(self: &Rc<Self>) {
+        if let Some(source) = self.settle_source.take() {
+            source.remove();
+        }
+        let weak = Rc::downgrade(self);
+        *self.settle_source.borrow_mut() = Some(glib::timeout_add_local_once(
+            Duration::from_secs(2),
+            move || {
+                let Some(this) = weak.upgrade() else {
+                    return;
+                };
+                this.settle_source.take();
+                if this.morph.animating()
+                    || this.flow.reveals_child() != this.flow.is_child_revealed()
+                {
+                    this.settle_later();
+                } else {
+                    this.fit_window(true);
+                    trim_heap();
+                }
+            },
+        ));
+    }
+    fn fit_window(&self, settled: bool) {
+        let morph_top = self
+            .morph
+            .compute_bounds(&self.window)
+            .map_or(0, |bounds| bounds.y().round() as i32);
+        let top = self.flow_button.measure(gtk::Orientation::Vertical, 400).1 + morph_top
+            - self.flow.height();
+        let header = self.header.measure(gtk::Orientation::Vertical, 400).1;
+        let height = window_height(self.state.get(), settled, top, header);
+        if self.window.default_height() != height {
+            self.window.set_size_request(400, height);
+            self.window.set_default_size(400, height);
+        }
+    }
+    fn retarget(self: &Rc<Self>) {
+        let (width, height, header) = self.target();
+        let room = self.window.height();
+        let top = self
+            .morph
+            .compute_bounds(&self.window)
+            .map_or(0.0, |bounds| f64::from(bounds.y()));
+        if self.window.is_mapped() && room < FULL_HEIGHT && top + height > f64::from(room) {
+            self.wait_for_room();
+        } else {
+            self.morph.retarget(width, height, header);
+        }
+    }
+    fn wait_for_room(self: &Rc<Self>) {
+        if self.room_tick.borrow().is_some() {
+            return;
+        }
+        let start = glib::monotonic_time();
+        let weak = Rc::downgrade(self);
+        *self.room_tick.borrow_mut() = Some(self.window.add_tick_callback(move |window, clock| {
+            let Some(this) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            if window.height() < FULL_HEIGHT && clock.frame_time() - start < 100_000 {
+                return glib::ControlFlow::Continue;
+            }
+            this.room_tick.take();
+            let (width, height, header) = this.target();
+            this.morph.retarget(width, height, header);
+            this.sync_geometry();
+            glib::ControlFlow::Break
+        }));
+    }
+    fn target(&self) -> (f64, f64, i32) {
         let header = self
             .header
             .measure(gtk::Orientation::Vertical, 400)
@@ -1294,7 +1407,7 @@ impl View {
                 f64::from(self.surface.measure(gtk::Orientation::Vertical, 400).1),
             ),
         };
-        self.morph.retarget(width, height, header);
+        (width, height, header)
     }
     fn sync_geometry(self: &Rc<Self>) {
         self.update_regions();
@@ -1345,8 +1458,12 @@ impl View {
             if w > 1 && h > 1 {
                 if self.state.get() == State::Hidden {
                     // Pad the thin pill so it is easy to hit.
-                    let _ =
-                        input.union_rectangle(&cairo::RectangleInt::new(x - 28, y, w + 56, h + 12));
+                    let _ = input.union_rectangle(&cairo::RectangleInt::new(
+                        x - 28,
+                        y,
+                        w + 56,
+                        h + PILL_PAD,
+                    ));
                 } else {
                     let _ = input.union(&rounded_region(x, y, w, h, 22));
                 }
@@ -1756,6 +1873,27 @@ impl View {
         }
     }
 }
+async fn read_png(clipboard: &gdk::Clipboard) -> Option<glib::Bytes> {
+    let (stream, _) = clipboard
+        .read_future(&["image/png"], glib::Priority::DEFAULT)
+        .await
+        .ok()?;
+    let png = gio::MemoryOutputStream::new_resizable();
+    png.splice_future(
+        &stream,
+        gio::OutputStreamSpliceFlags::CLOSE_SOURCE | gio::OutputStreamSpliceFlags::CLOSE_TARGET,
+        glib::Priority::DEFAULT,
+    )
+    .await
+    .ok()?;
+    Some(png.steal_as_bytes())
+}
+fn trim_heap() {
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
 pub(crate) fn top_margin(state: State) -> i32 {
     if state == State::Hidden { 47 } else { 48 }
 }
@@ -1771,7 +1909,13 @@ impl Drop for View {
         if let Some(source) = self.open_source.take() {
             source.remove();
         }
+        if let Some(source) = self.settle_source.take() {
+            source.remove();
+        }
         if let Some(tick) = self.geometry_tick.take() {
+            tick.remove();
+        }
+        if let Some(tick) = self.room_tick.take() {
             tick.remove();
         }
         if let Some(tick) = self.wave_tick.take() {

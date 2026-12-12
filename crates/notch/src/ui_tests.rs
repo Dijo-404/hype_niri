@@ -37,6 +37,17 @@ fn metadata(next: bool) -> glib::Variant {
 }
 
 #[test]
+fn only_a_settled_hidden_notch_uses_the_small_window() {
+    assert_eq!(window_height(State::Hidden, true, 54, 40), 94);
+    assert_eq!(window_height(State::Hidden, true, 2, 9), 2 + 8 + PILL_PAD);
+    assert_eq!(window_height(State::Hidden, true, 900, 40), FULL_HEIGHT);
+    assert_eq!(window_height(State::Hidden, false, 54, 40), FULL_HEIGHT);
+    for state in [State::Peek, State::Shelf, State::Open] {
+        assert_eq!(window_height(state, true, 54, 40), FULL_HEIGHT);
+    }
+}
+
+#[test]
 #[ignore = "requires an isolated session bus and Wayland layer-shell compositor"]
 fn gtk4_parity_and_native_dbus() {
     gtk::init().expect("GTK4 display");
@@ -62,9 +73,47 @@ fn gtk4_parity_and_native_dbus() {
     assert_eq!(view.morph.height(), 8);
     assert!(!view.body.is_child_visible());
     assert_eq!(view.window.exclusive_zone(), -1);
+    let overflow = Rc::new(Cell::new(0));
+    let stage = view.window.child().unwrap();
+    let seen = overflow.clone();
+    let overflow_tick = view.window.add_tick_callback(move |window, _| {
+        let wanted = stage.measure(gtk::Orientation::Vertical, 400).1;
+        seen.set(seen.get().max(wanted - window.height()));
+        glib::ControlFlow::Continue
+    });
+    until(|| view.window.height() < 820);
+    let small = view.window.height();
+    let pill = cairo::RectangleInt::new(0, 0, 0, 0);
+    view.input_region().extents(&pill);
+    assert!(pill.height() > 8);
+    assert!(pill.y() + pill.height() <= small);
+    view.set_state(State::Open);
+    assert!(view.room_tick.borrow().is_some());
+    assert!(!view.morph.animating());
+    assert_eq!(view.morph.height(), 8);
+    settle();
+    assert!(view.room_tick.borrow().is_none());
+    assert_eq!(view.window.height(), 820);
+    assert!(view.morph.height() > 200);
+    view.collapse();
+    until(|| view.window.height() < 820);
+    view.open_shelf();
+    assert!(view.room_tick.borrow().is_some());
+    assert_eq!(view.morph.height(), 8);
+    settle();
+    assert_eq!(view.window.height(), 820);
+    view.collapse();
+    until(|| view.window.height() < 820);
+    assert_eq!(view.window.height(), small);
+    assert_eq!(view.morph.width(), 76);
     view.hover();
+    assert!(view.room_tick.borrow().is_none());
+    assert!(view.morph.animating());
     settle();
     assert_eq!(view.state.get(), State::Peek);
+    assert_eq!(view.window.height(), 820);
+    let peek = view.morph.compute_bounds(&view.window).unwrap();
+    assert!(peek.y() + peek.height() <= small as f32);
     assert_eq!(view.morph.width(), 400);
     assert!(!view.shelf.is_visible());
     assert!(!view.body.is_child_visible());
@@ -423,6 +472,16 @@ fn gtk4_parity_and_native_dbus() {
     view.collapse();
     settle();
     assert_eq!(view.morph.height(), 0);
+    until(|| view.window.height() < 820);
+    let small = view.window.height();
+    let capsule = view.flow_button.compute_bounds(&view.window).unwrap();
+    assert!(capsule.y() + capsule.height() + 8.0 <= small as f32);
+    view.hover();
+    settle();
+    let peek = view.morph.compute_bounds(&view.window).unwrap();
+    assert!(peek.y() + peek.height() <= small as f32);
+    view.collapse();
+    settle();
     view.flow_button.emit_clicked();
     until(|| toggles.get() == 1);
     status.set_state(&("done", "Copied to clipboard", 0.0_f64, 3.0_f64, true).to_variant());
@@ -490,6 +549,65 @@ fn gtk4_parity_and_native_dbus() {
     assert!(!view.shelf_clear.property::<bool>("visible"));
     assert!(cached.iter().all(|path| !path.exists()));
     assert!(fixture.path().join("shot 2.txt").exists());
+    let clipboard = view.window.clipboard();
+    let png = glib::Bytes::from_static(b"\x89PNG\r\n\x1a\nstreamed as offered");
+    clipboard
+        .set_content(Some(&gdk::ContentProvider::for_bytes("image/png", &png)))
+        .unwrap();
+    view.paste_to_shelf();
+    until(|| shared.shelf_files().len() == 1);
+    assert_eq!(
+        std::fs::read(shared.shelf_files()[0].path()).unwrap(),
+        &*png
+    );
+    shared.clear_files();
+    let texture = gdk::MemoryTexture::new(
+        2,
+        2,
+        gdk::MemoryFormat::R8g8b8a8,
+        &glib::Bytes::from_static(&[255; 16]),
+        8,
+    );
+    clipboard
+        .set_content(Some(&gdk::ContentProvider::for_bytes(
+            "image/tiff",
+            &texture.save_to_tiff_bytes(),
+        )))
+        .unwrap();
+    view.paste_to_shelf();
+    until(|| shared.shelf_files().len() == 1);
+    let pasted = std::fs::read(shared.shelf_files()[0].path()).unwrap();
+    assert!(pasted.starts_with(PNG_SIGNATURE));
+    shared.clear_files();
+    view.open_shelf();
+    clipboard
+        .set_content(Some(&gdk::ContentProvider::for_bytes(
+            "image/png",
+            &glib::Bytes::from_static(b"GIF89a"),
+        )))
+        .unwrap();
+    view.paste_to_shelf();
+    until(|| view.shelf_message.text() == "Copy a screenshot first");
+    assert!(shared.shelf_files().is_empty());
+    view.collapse();
+    let other = shared.views.borrow()[1].clone();
+    until(|| other.window.height() < 820);
+    assert!(!other.window.is_active());
+    other.pin(true);
+    assert_eq!(other.state.get(), State::Open);
+    assert!(other.room_tick.borrow().is_some());
+    settle();
+    assert_eq!(other.state.get(), State::Open);
+    assert_eq!(other.window.height(), 820);
+    assert!(other.morph.height() > 200);
+    other.collapse();
+    drop(other);
+    overflow_tick.remove();
+    assert!(
+        overflow.get() <= 0,
+        "notch clipped by {} px",
+        overflow.get()
+    );
     shared.views.borrow_mut().clear();
     view.window.destroy();
     drop(view);
