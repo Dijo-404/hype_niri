@@ -1364,42 +1364,16 @@ pub async fn run(args: &[String]) -> Result<()> {
         signal.remove();
     }
     if action != "status" {
-        signal_named("waybar", libc::SIGRTMIN() + 18);
+        let _ = std::process::Command::new("/usr/bin/pkill")
+            .args(["-RTMIN+18", "-x", "waybar"])
+            .status();
     }
     result
-}
-
-// Runs as root, so it reaches every user's bar; runtime::signal_waybar only matches root's own.
-fn signal_named(name: &str, signal: i32) {
-    for pid in fs::read_dir("/proc")
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok())
-    {
-        if fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|comm| comm.trim_end() == name)
-        {
-            unsafe { libc::kill(pid, signal) };
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn named_processes_of_any_owner_receive_the_signal() {
-        use std::os::unix::process::ExitStatusExt;
-        let temp = tempfile::tempdir().unwrap();
-        let probe = temp.path().join("hype-rt-probe");
-        std::os::unix::fs::symlink("/usr/bin/sleep", &probe).unwrap();
-        let mut child = std::process::Command::new(&probe)
-            .arg("30")
-            .spawn()
-            .unwrap();
-        signal_named("hype-rt-probe", libc::SIGRTMIN() + 18);
-        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGRTMIN() + 18));
-    }
     const ORIGINAL: &str = "98:bd:80:57:0e:ae";
     const UUID: &str = "64595948-f950-4cf0-8a80-d234a3cb4448";
     fn state(link: Link) -> State {

@@ -570,6 +570,8 @@ impl Installer {
             .map_err(|cause| error(format!("Staged Niri configuration is invalid: {cause}")))?;
         let config = self.prepare_user_directory(".config")?;
         publish_config_dirs(stage, &config, DESKTOP_DIRS)?;
+        let uid = unsafe { libc::getuid() }.to_string();
+        let _ = self.command("pkill", &["-USR2", "-x", "-U", &uid, "waybar"]);
         self.configure_blueman_wrapper()?;
         for dir in DESKTOP_DIRS {
             self.note(format_args!("Copied {dir} to ~/.config/{dir}"));

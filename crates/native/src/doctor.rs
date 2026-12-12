@@ -98,10 +98,13 @@ pub fn run() -> Result<()> {
         );
     }
 
-    let caches = unreadable_icon_caches(&[
-        PathBuf::from("/usr/share/icons"),
-        runtime::home()?.join(".local/share/icons"),
-    ]);
+    let mut roots = vec![PathBuf::from("/usr/share/icons")];
+    roots.extend(
+        runtime::home()
+            .ok()
+            .map(|home| home.join(".local/share/icons")),
+    );
+    let caches = unreadable_icon_caches(&roots);
     if !caches.is_empty() {
         println!(
             "\nWarning: GTK apps cannot read {0}, so each one scans every icon and keeps about 40 MiB more. Fix: sudo chmod 0644 {0}",
@@ -244,6 +247,9 @@ mod tests {
 
     #[test]
     fn only_unreadable_icon_caches_are_reported() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
         let icons = tempfile::tempdir().unwrap();
         for (theme, mode) in [("Readable", 0o644), ("Hidden", 0o000)] {
             let cache = icons.path().join(theme).join("icon-theme.cache");

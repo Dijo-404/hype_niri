@@ -510,7 +510,7 @@ fn failed_niri_stage_keeps_existing_scripts_and_configuration() {
 
 #[test]
 fn invalid_staged_config_is_rejected_before_any_publication() {
-    let (_temp, mut installer, _) = fixture(Fake {
+    let (_temp, mut installer, fake) = fixture(Fake {
         invalid_niri: true,
         ..Default::default()
     });
@@ -526,6 +526,7 @@ fn invalid_staged_config_is_rejected_before_any_publication() {
     assert_eq!(fs::read_to_string(outputs).unwrap(), "saved monitor config");
     assert_eq!(fs::read_to_string(launcher).unwrap(), "original launcher");
     assert!(!installer.user(".config/waybar").exists());
+    assert!(!fake.calls.borrow().iter().any(|call| call[0] == "pkill"));
 }
 
 #[test]
@@ -552,6 +553,8 @@ fn binaries_are_executable_and_legacy_links_retire_after_publish() {
         "legacy script",
     );
     installer.copy_configs().unwrap();
+    let uid = unsafe { libc::getuid() }.to_string();
+    assert!(fake.called("pkill", &["-USR2", "-x", "-U", &uid, "waybar"]));
     let scripts = installer.user(".config/scripts");
     assert_ne!(
         scripts
@@ -830,6 +833,36 @@ fn papirus_folders_keeps_icon_caches_readable() {
             .borrow()
             .iter()
             .any(|call| call.join(" ").starts_with("sudo chmod"))
+    );
+}
+
+#[test]
+fn papirus_folders_runs_with_a_readable_umask_and_forwards_arguments() {
+    let stubs = tempfile::tempdir().unwrap();
+    let stub = stubs.path().join("papirus-folders");
+    fs::write(&stub, "#!/bin/sh\numask\nprintf '%s\\n' \"$@\"\n").unwrap();
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        stubs.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let output = std::process::Command::new("sh")
+        .args([
+            "-c",
+            "umask 077 && exec sh -c \"$0\" sh \"$@\"",
+            PAPIRUS_FOLDERS,
+            "-C",
+            "grey",
+            "--theme",
+            "/usr/share/icons/Papirus Dark",
+        ])
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "0022\n-C\ngrey\n--theme\n/usr/share/icons/Papirus Dark\n"
     );
 }
 
