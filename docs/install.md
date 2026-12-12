@@ -196,7 +196,7 @@ HandleLidSwitchExternalPower=suspend
 HandleLidSwitchDocked=ignore
 LidSwitchIgnoreInhibited=yes
 HoldoffTimeoutSec=0s
-InhibitDelayMaxSec=5
+InhibitDelayMaxSec=15
 EOF
 ```
 
@@ -238,11 +238,24 @@ The automated installer enables this by default. To apply only OOM protection on
 ./target/release/hype-install --setup-oomd "$PWD"
 ```
 
-The script installs `system/systemd/user@.service.d/60-hype-niri-oomd.conf` into `/etc/systemd/system/user@.service.d/` and `system/systemd/user/niri.service.d/60-hype-niri-oomd.conf` into `/etc/systemd/user/niri.service.d/`, reloads systemd, and runs `sudo systemctl enable --now systemd-oomd.service`. The Niri drop-in sets `ManagedOOMPreference=avoid`, so a memory pressure kill closes an application before it ends the whole session. systemd honors this preference for swap exhaustion kills only on root-owned groups, so it does not protect Niri there. A running compositor picks it up at the next login. Arch includes the daemon in its `systemd` package; this policy requires systemd 257 or newer, cgroup v2, and PSI. It applies to running user managers without restarting the desktop.
+The script installs three files and runs `sudo systemctl enable --now systemd-oomd.service`:
 
-User applications are monitored for memory pressure above **40% for 10 seconds**, plus the default swap exhaustion threshold. The pressure percentage measures time stalled waiting for memory, rather than RAM usage. This reduces the chance that runaway agent tests freeze the desktop; it does not guarantee a kill within ten seconds of allocation starting. Keep swap enabled so the daemon has time to react.
+- `system/systemd/user/app.slice.d/60-hype-niri-oomd.conf` goes to `/etc/systemd/user/app.slice.d/`. It makes each user's `app.slice`, where apps run, a systemd-oomd kill candidate. Niri, Waybar, the notch, the wallpaper daemon, PipeWire and the portals run in `session.slice`, which systemd-oomd does not monitor.
+- `system/systemd/user.conf.d/60-hype-niri-oom.conf` goes to `/etc/systemd/user.conf.d/`. It sets `DefaultOOMPolicy=continue`. When the kernel OOM killer ends one process, its unit keeps running. With the systemd default, `stop`, losing Xwayland would stop the whole Niri session, and losing one helper would stop the whole app.
+- `system/systemd/user/niri.service.d/60-hype-niri-oomd.conf` goes to `/etc/systemd/user/niri.service.d/`. It sets `ManagedOOMPreference=avoid` in case a parent group is monitored again. systemd honors this preference for swap exhaustion kills only on root-owned groups.
 
-OOMD kills all processes in the selected application group. An agent inside an editor or terminal may cause that entire application to close. Use **niri-session** so applications run in separate systemd groups. Apps started from the launcher, the notch, default-app shortcuts, Waybar clicks and the tray each get their own `app-hype-<app>-<pid>.scope`, so they do not share a group with the command that started them. For memory-intensive tests, an explicit cap in a separate scope provides additional protection:
+Earlier versions installed `/etc/systemd/system/user@.service.d/60-hype-niri-oomd.conf`, which monitored all of `user@<UID>.service`. A swap kill there could select Niri and end the session, so the installer deletes that file and reloads systemd. It does this only after the running user manager reports the new policy, or when no user manager is running, so a failed update keeps the old protection. The installer reloads the running user manager, so the policy applies without restarting the desktop. `DefaultOOMPolicy` applies at the next login at the latest. Arch includes the daemon in its `systemd` package; this policy requires systemd 257 or newer, cgroup v2, and PSI.
+
+Apps are monitored for memory pressure above **40% for 10 seconds**, plus the default swap exhaustion threshold. The pressure percentage measures time stalled waiting for memory, rather than RAM usage. This reduces the chance that runaway agent tests freeze the desktop; it does not guarantee a kill within ten seconds of allocation starting. Keep swap enabled so the daemon has time to react.
+
+OOMD kills all processes in the selected application group. An agent inside an editor or terminal may cause that entire application to close. Use **niri-session** so applications run in separate systemd groups. Apps started from the launcher, the notch, default-app shortcuts, Waybar clicks and the tray each get their own `app-hype-<app>-<pid>.scope`, so they do not share a group with the command that started them. Niri starts other programs in their own `app-niri-*.scope`. The exceptions:
+
+- Apps that D-Bus starts, such as Nautilus, run in `app-dbus-:1.N-<id>.slice` units.
+- Chromium and Electron apps, such as VS Code, move themselves into scopes of their own.
+- The autostart network applet runs in `app-nm-applet@autostart.service`, together with any window it opens.
+- A process that runs inside `niri.service` itself is never a kill candidate. Only Niri, Xwayland and xwayland-satellite belong there, so `hype-install --phase validate` warns when Niri holds more than five processes.
+
+For memory-intensive tests, an explicit cap in a separate scope provides additional protection:
 
 ```bash
 systemd-run --user --scope -p MemoryMax=4G -p MemorySwapMax=1G -- your-test-command
@@ -254,28 +267,36 @@ Verify monitoring and inspect previous kills:
 systemctl is-enabled systemd-oomd.service
 systemctl is-active systemd-oomd.service
 oomctl --no-pager
+systemctl --user show niri.service -p OOMPolicy
 journalctl -u systemd-oomd.service --no-pager -n 30
 ```
 
-`oomctl` should list `/user.slice/user-<UID>.slice/user@<UID>.service` under both swap and memory pressure monitoring. Merely enabling the daemon without a monitored-group policy provides no proactive protection. See the [systemd OOMD documentation](https://github.com/systemd/systemd/blob/main/man/systemd-oomd.service.xml) for how groups are selected.
+`oomctl` should list `/user.slice/user-<UID>.slice/user@<UID>.service/app.slice` under both swap and memory pressure monitoring, and `OOMPolicy` should be `continue`. Merely enabling the daemon without a monitored-group policy provides no proactive protection. See the [systemd OOMD documentation](https://github.com/systemd/systemd/blob/main/man/systemd-oomd.service.xml) for how groups are selected.
 
-#### Desktop memory tuning
+#### Desktop tuning
 
-The system phase asks before installing two kernel tuning files. Both load at every boot, and the installer also applies them immediately:
+The system phase asks before installing these files. They load at every boot, and the installer also applies them immediately. The step needs the `zram-generator` package, which the packages phase installs; without it the installer skips the step, because `vm.swappiness = 180` with disk swap alone would swap heavily:
 
-- `system/sysctl.d/60-hype-niri-memory.conf` goes to `/etc/sysctl.d/`. It starts background reclaim earlier (`vm.watermark_scale_factor = 125`, `vm.watermark_boost_factor = 0`) and writes dirty pages back in 64 MiB to 256 MiB batches instead of a share of RAM.
-- `system/tmpfiles.d/60-hype-niri-memory.conf` goes to `/etc/tmpfiles.d/`. It sets transparent huge pages to `madvise` and the multi-gen LRU `min_ttl_ms` to 1000, which keeps the last second of each working set in memory and prevents thrashing. When that working set no longer fits, the kernel OOM killer closes a single process right away instead of waiting for systemd-oomd. This is the kernel's recommended value.
+- `system/sysctl.d/60-hype-niri-memory.conf` goes to `/etc/sysctl.d/`. It starts background reclaim earlier (`vm.watermark_scale_factor = 125`, `vm.watermark_boost_factor = 0`) and writes dirty pages back in 64 MiB to 256 MiB batches instead of a share of RAM. zram is the swap device with the highest priority, so `vm.swappiness = 180` swaps idle app memory before dropping file cache, and `vm.page-cluster = 0` reads swap back one page at a time.
+- `system/tmpfiles.d/60-hype-niri-memory.conf` goes to `/etc/tmpfiles.d/`. It sets transparent huge pages to `madvise` and the multi-gen LRU `min_ttl_ms` to 1000, which keeps the last second of each working set in memory and prevents thrashing. 1000 is the value the kernel documentation uses as its example. When that working set no longer fits, the kernel OOM killer ends a process right away instead of waiting for systemd-oomd. With `DefaultOOMPolicy=continue` from the OOM protection step, only that process ends. The file also turns off zswap, which would compress pages a second time in front of zram. It turns on Intel HWP dynamic boost, which raises the CPU frequency right after I/O waits such as app launches. Systems without zswap or HWP skip those lines.
+- `system/zram-generator.conf.d/60-hype-niri.conf` goes to `/etc/systemd/zram-generator.conf.d/`. It sizes the `zram0` swap device to half of RAM with zstd compression. It overrides `zram-size` in an existing `/etc/systemd/zram-generator.conf`. When `zram0` is not in use, the installer starts it right away. The installer never turns off swap that is in use, so a new size for an active `zram0` applies after the next reboot.
+- `system/systemd/user.slice.d/`, `system/systemd/user-.slice.d/` and `system/systemd/user@.service.d/60-hype-niri-memory.conf` go to the matching directories in `/etc/systemd/system/`. `system/systemd/user/session.slice.d/60-hype-niri-memory.conf` goes to `/etc/systemd/user/session.slice.d/`. Together they give `session.slice` `MemoryLow=512M`, so the kernel reclaims memory from apps before Niri (including Xwayland), PipeWire, WirePlumber, the portals and GVfs. Each parent group needs the same value, because the smallest value in the chain limits the protection. Waybar, the notch and the wallpaper daemon run in `session.slice` scopes and share this protection. Mako runs in an app scope and is not protected.
+- `system/coredump.conf.d/60-hype-niri.conf` goes to `/etc/systemd/coredump.conf.d/`. It limits processed and stored cores to 1 GiB, so a crashing multi-GB app does not spend seconds compressing and writing its core while memory is short. Larger crashes still get a journal entry, but no usable core.
+- `system/journald.conf.d/60-hype-niri.conf` goes to `/etc/systemd/journald.conf.d/`. It caps the persistent journal at 500 MiB instead of up to 4 GiB, so `journalctl` scans stay fast. Log history gets shorter.
+- `system/systemd/ldconfig.service.d/60-hype-niri.conf` goes to `/etc/systemd/system/ldconfig.service.d/`. Pacman rebuilds the linker cache after each update, so boot skips that rebuild unless the cache is missing. Run `sudo ldconfig` after changing library paths outside pacman.
 
-Swap settings are left alone, so an existing zram or swap file configuration keeps its own `vm.swappiness`. A program that benefits from huge pages can still request them. For example, run a glibc program with `GLIBC_TUNABLES=glibc.malloc.hugetlb=1`.
+A program that benefits from huge pages can still request them. For example, run a glibc program with `GLIBC_TUNABLES=glibc.malloc.hugetlb=1`. `hype-install --phase validate` warns when an installed sysctl or tmpfiles value is not active, for example because another file overrides it.
 
 Check the active values:
 
 ```bash
-sysctl vm.watermark_scale_factor vm.watermark_boost_factor vm.dirty_bytes vm.dirty_background_bytes
+sysctl vm.watermark_scale_factor vm.watermark_boost_factor vm.dirty_bytes vm.dirty_background_bytes vm.swappiness vm.page-cluster
 cat /sys/kernel/mm/transparent_hugepage/enabled /sys/kernel/mm/lru_gen/min_ttl_ms
+zramctl
+systemctl --user show session.slice -p MemoryLow
 ```
 
-To undo the tuning, delete both files and reboot.
+To undo the tuning, delete the files and reboot.
 
 ### 6. Shell Setup
 
@@ -327,7 +348,7 @@ warp-cli --accept-tos connect
 warp-cli --accept-tos status
 ```
 
-Disconnect anytime with `warp-cli disconnect`. Inspect logs with `journalctl -u warp-svc`.
+Disconnect anytime with `warp-cli disconnect`. Inspect logs with `journalctl -u warp-svc`. The installer adds `/etc/systemd/system/warp-svc.service.d/60-hype-niri.conf`, which keeps warp-svc's DEBUG and `NewNeighbour` lines out of the journal; WARP keeps its own logs in `/var/log/cloudflare-warp/`. Adding the filter restarts a running `warp-svc` once, which briefly drops the connection.
 
 When `warp` is selected, Waybar shows WARP's native tray icon while its desktop app is running.
 

@@ -9,10 +9,23 @@ use std::{
     rc::Rc,
 };
 
-const OOM_SOURCE: &str = "system/systemd/user@.service.d/60-hype-niri-oomd.conf";
-const OOM_DEST: &str = "/etc/systemd/system/user@.service.d/60-hype-niri-oomd.conf";
-const NIRI_OOM_SOURCE: &str = "system/systemd/user/niri.service.d/60-hype-niri-oomd.conf";
+const OLD_OOM_DEST: &str = "/etc/systemd/system/user@.service.d/60-hype-niri-oomd.conf";
+const APP_OOM_DEST: &str = "/etc/systemd/user/app.slice.d/60-hype-niri-oomd.conf";
 const NIRI_OOM_DEST: &str = "/etc/systemd/user/niri.service.d/60-hype-niri-oomd.conf";
+const OOM_FILES: &[(&str, &str)] = &[
+    (
+        "system/systemd/user/app.slice.d/60-hype-niri-oomd.conf",
+        APP_OOM_DEST,
+    ),
+    (
+        "system/systemd/user/niri.service.d/60-hype-niri-oomd.conf",
+        NIRI_OOM_DEST,
+    ),
+    (
+        "system/systemd/user.conf.d/60-hype-niri-oom.conf",
+        "/etc/systemd/user.conf.d/60-hype-niri-oom.conf",
+    ),
+];
 const MEMORY_FILES: &[(&str, &str)] = &[
     (
         "system/sysctl.d/60-hype-niri-memory.conf",
@@ -22,7 +35,41 @@ const MEMORY_FILES: &[(&str, &str)] = &[
         "system/tmpfiles.d/60-hype-niri-memory.conf",
         "/etc/tmpfiles.d/60-hype-niri-memory.conf",
     ),
+    (
+        "system/zram-generator.conf.d/60-hype-niri.conf",
+        "/etc/systemd/zram-generator.conf.d/60-hype-niri.conf",
+    ),
+    (
+        "system/systemd/user.slice.d/60-hype-niri-memory.conf",
+        "/etc/systemd/system/user.slice.d/60-hype-niri-memory.conf",
+    ),
+    (
+        "system/systemd/user-.slice.d/60-hype-niri-memory.conf",
+        "/etc/systemd/system/user-.slice.d/60-hype-niri-memory.conf",
+    ),
+    (
+        "system/systemd/user@.service.d/60-hype-niri-memory.conf",
+        "/etc/systemd/system/user@.service.d/60-hype-niri-memory.conf",
+    ),
+    (
+        "system/systemd/user/session.slice.d/60-hype-niri-memory.conf",
+        "/etc/systemd/user/session.slice.d/60-hype-niri-memory.conf",
+    ),
+    (
+        "system/coredump.conf.d/60-hype-niri.conf",
+        "/etc/systemd/coredump.conf.d/60-hype-niri.conf",
+    ),
+    (
+        "system/journald.conf.d/60-hype-niri.conf",
+        "/etc/systemd/journald.conf.d/60-hype-niri.conf",
+    ),
+    (
+        "system/systemd/ldconfig.service.d/60-hype-niri.conf",
+        "/etc/systemd/system/ldconfig.service.d/60-hype-niri.conf",
+    ),
 ];
+const ZRAM_GENERATOR: &str = "/usr/lib/systemd/system-generators/zram-generator";
+const APP_POLICY_QUERY: &str = "systemctl --user show app.slice -p MemoryAccounting -p ManagedOOMMemoryPressure -p ManagedOOMSwap -p ManagedOOMMemoryPressureLimit -p ManagedOOMMemoryPressureDurationUSec";
 const OOM_POLICY: &str = "MemoryAccounting=yes\nManagedOOMMemoryPressure=kill\nManagedOOMSwap=kill\nManagedOOMMemoryPressureLimit=1717986918\nManagedOOMMemoryPressureDurationUSec=10s\n";
 
 #[derive(Default)]
@@ -31,6 +78,8 @@ struct Calls {
     overrides: HashMap<String, VecDeque<(i32, String)>>,
     answer: String,
     unavailable: Vec<String>,
+    interrupt: Option<&'static str>,
+    messages: Vec<String>,
 }
 
 struct Fake {
@@ -77,7 +126,7 @@ impl Runner for Fake {
                 (0, format!("{} enabled\n", args[args.len() - 2]))
             } else if program == "systemctl" && args == ["--version"] {
                 (0, "systemd 257 (257)\n".into())
-            } else if program == "systemctl" && args.first() == Some(&"show") {
+            } else if program == "systemctl" && args.contains(&"app.slice") {
                 (0, OOM_POLICY.into())
             } else if call.starts_with("systemctl is-active --quiet user@")
                 || matches!(
@@ -123,8 +172,15 @@ impl Runner for Fake {
         Ok(true)
     }
 
-    fn confirm_explicit(&self, _: &str) -> Result<bool> {
-        Ok(true)
+    fn confirm_explicit(&self, prompt: &str) -> Result<bool> {
+        match self.calls.borrow().interrupt {
+            Some(topic) if prompt.contains(topic) => Err(error("Installation interrupted")),
+            _ => Ok(true),
+        }
+    }
+
+    fn message(&self, message: std::fmt::Arguments<'_>, _: bool) {
+        self.calls.borrow_mut().messages.push(message.to_string());
     }
 
     fn input(&self, _: &str) -> Result<String> {
@@ -199,6 +255,10 @@ impl Fixture {
         self.calls.borrow().log.clone()
     }
 
+    fn messages(&self) -> Vec<String> {
+        self.calls.borrow().messages.clone()
+    }
+
     fn prepare_oom(&self) {
         put(
             &self.installer.system("/sys/fs/cgroup/cgroup.controllers"),
@@ -208,24 +268,21 @@ impl Fixture {
             &self.installer.system("/proc/pressure/memory"),
             "some avg10=0.00\n",
         );
-        put(
-            &self.installer.source.join(OOM_SOURCE),
-            "[Service]\nManagedOOMSwap=kill\n",
-        );
-        put(
-            &self.installer.source.join(NIRI_OOM_SOURCE),
-            "[Service]\nManagedOOMPreference=avoid\n",
-        );
+        for (source, _) in OOM_FILES {
+            put(&self.installer.source.join(source), format!("# {source}\n"));
+        }
     }
 
     fn prepare_memory(&self) {
         for (source, _) in MEMORY_FILES {
             put(&self.installer.source.join(source), format!("# {source}\n"));
         }
+        put(&self.installer.system(ZRAM_GENERATOR), "");
     }
 
     fn prepare_system(&self) {
         self.prepare_oom();
+        self.prepare_memory();
         put(
             &self.installer.source.join("system/polkit/60-hype.rules"),
             "// polkit fixture\n",
@@ -429,13 +486,11 @@ fn oomd_requires_effective_limit_and_duration_for_active_user_manager() {
     for (incorrect, expected) in [("3221225471", "1717986918"), ("30s", "10s")] {
         let mut f = Fixture::new();
         f.prepare_oom();
-        let uid = unsafe { libc::geteuid() };
+        put(&f.installer.system(OLD_OOM_DEST), "");
+        // Reload, then check.
+        f.override_call("systemctl --user show-environment", &[(0, ""), (0, "")]);
         f.override_call(
-            &format!("systemctl is-active --quiet user@{uid}.service"),
-            &[(0, "")],
-        );
-        f.override_call(
-            &format!("systemctl show user@{uid}.service -p MemoryAccounting -p ManagedOOMMemoryPressure -p ManagedOOMSwap -p ManagedOOMMemoryPressureLimit -p ManagedOOMMemoryPressureDurationUSec"),
+            APP_POLICY_QUERY,
             &[(0, &OOM_POLICY.replace(expected, incorrect))],
         );
         assert!(
@@ -445,29 +500,73 @@ fn oomd_requires_effective_limit_and_duration_for_active_user_manager() {
                 .to_string()
                 .contains(expected)
         );
-        assert!(f.installer.system(OOM_DEST).is_file());
+        assert!(f.installer.system(APP_OOM_DEST).is_file());
+        // The old policy keeps working until the new one is confirmed.
+        assert!(f.installer.system(OLD_OOM_DEST).is_file());
         assert!(!f.log().iter().any(|call| call == "oomctl --no-pager"));
     }
 }
 
 #[test]
-fn oomd_setup_installs_the_niri_preference_and_reloads_the_user_manager() {
+fn oomd_setup_moves_the_policy_to_app_slice_and_reloads_the_user_manager() {
     let mut f = Fixture::new();
     f.prepare_oom();
+    put(
+        &f.installer.system(OLD_OOM_DEST),
+        "[Service]\nManagedOOMSwap=kill\n",
+    );
     f.override_call("systemctl --user show-environment", &[(0, "")]);
     f.installer.setup_oomd().unwrap();
-    assert_eq!(
-        fs::read_to_string(f.installer.system(NIRI_OOM_DEST)).unwrap(),
-        "[Service]\nManagedOOMPreference=avoid\n"
+    for (source, destination) in OOM_FILES {
+        assert_eq!(
+            fs::read(f.installer.system(destination)).unwrap(),
+            fs::read(f.installer.source.join(source)).unwrap()
+        );
+    }
+    assert!(!f.installer.system(OLD_OOM_DEST).exists());
+    let log = f.log();
+    let position = |call: &str| log.iter().position(|entry| entry == call).unwrap();
+    assert!(log.contains(&"systemctl --user daemon-reload".into()));
+    assert!(
+        position("sudo systemctl enable --now systemd-oomd.service")
+            < position("sudo systemctl daemon-reload")
     );
-    assert!(f.installer.system(OOM_DEST).is_file());
-    assert!(f.log().contains(&"systemctl --user daemon-reload".into()));
 }
 
 #[test]
-fn memory_tuning_installs_and_applies_both_files() {
+fn repository_oom_policy_covers_only_apps_and_keeps_units_after_kernel_kills() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let read = |path: &str| fs::read_to_string(root.join(path)).unwrap();
+    let app = read(OOM_FILES[0].0);
+    for setting in [
+        "[Slice]",
+        "ManagedOOMSwap=kill",
+        "ManagedOOMMemoryPressure=kill",
+        "ManagedOOMMemoryPressureLimit=40%",
+        "ManagedOOMMemoryPressureDurationSec=10s",
+    ] {
+        assert!(app.lines().any(|line| line == setting), "{setting}");
+    }
+    assert!(read(OOM_FILES[2].0).contains("[Manager]\nDefaultOOMPolicy=continue\n"));
+    assert!(
+        !root
+            .join("system/systemd/user@.service.d/60-hype-niri-oomd.conf")
+            .exists()
+    );
+    // Protection reaches session.slice only when every ancestor grants it.
+    for (source, _) in &MEMORY_FILES[3..7] {
+        assert!(
+            read(source).lines().any(|line| line == "MemoryLow=512M"),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn memory_tuning_installs_and_applies_every_file() {
     let mut f = Fixture::new();
     f.prepare_memory();
+    f.override_call("systemctl --user show-environment", &[(0, "")]);
     f.installer.setup_memory().unwrap();
     for (source, destination) in MEMORY_FILES {
         assert_eq!(
@@ -478,21 +577,99 @@ fn memory_tuning_installs_and_applies_both_files() {
     let sysctl = f.installer.system(MEMORY_FILES[0].1);
     let tmpfiles = f.installer.system(MEMORY_FILES[1].1);
     let log = f.log();
+    let position = |call: &str| log.iter().position(|entry| entry == call).unwrap();
     assert!(log.contains(&format!("sudo sysctl --quiet --load={}", sysctl.display())));
     assert!(log.contains(&format!(
         "sudo systemd-tmpfiles --create {}",
         tmpfiles.display()
     )));
+    assert!(
+        position("sudo systemctl daemon-reload")
+            < position("sudo systemctl restart systemd-zram-setup@zram0.service")
+    );
+    assert!(
+        position("sudo systemctl restart systemd-zram-setup@zram0.service")
+            < position("sudo systemctl start dev-zram0.swap")
+    );
+    assert!(log.contains(&"sudo systemctl reload systemd-journald.service".into()));
+    assert!(log.contains(&"systemctl --user daemon-reload".into()));
+}
+
+#[test]
+fn memory_tuning_never_resets_a_zram_device_in_use() {
+    for table in ["/proc/swaps", "/proc/mounts"] {
+        let mut f = Fixture::new();
+        f.prepare_memory();
+        put(
+            &f.installer.system(table),
+            "/dev/zram0                              partition\t16777212\t0\t100\n",
+        );
+        f.installer.setup_memory().unwrap();
+        assert!(!f.log().iter().any(|call| call.contains("zram")));
+        assert!(f.messages().iter().any(|line| line.contains("next reboot")));
+    }
+}
+
+#[test]
+fn memory_tuning_is_skipped_without_zram_generator() {
+    let mut f = Fixture::new();
+    f.prepare_memory();
+    fs::remove_file(f.installer.system(ZRAM_GENERATOR)).unwrap();
+    f.installer.setup_memory().unwrap();
+    for (_, destination) in MEMORY_FILES {
+        assert!(!f.installer.system(destination).exists());
+    }
+    assert!(f.log().is_empty());
+    assert!(
+        f.messages()
+            .iter()
+            .any(|line| line.contains("zram-generator package"))
+    );
+}
+
+#[test]
+fn interrupted_tuning_prompt_stops_the_system_phase_with_its_own_error() {
+    let mut f = Fixture::new();
+    f.prepare_system();
+    f.calls.borrow_mut().interrupt = Some("desktop tuning");
+    let failure = f.installer.setup_system().unwrap_err().to_string();
+    assert_eq!(failure, "Installation interrupted");
+    assert!(!f.log().iter().any(|call| call.contains("NetworkManager")));
+    assert!(!f.messages().iter().any(|line| line.contains("incomplete")));
+}
+
+#[test]
+fn package_cache_timer_is_enabled_only_when_paccache_exists() {
+    for available in [true, false] {
+        let mut f = Fixture::new();
+        f.prepare_system();
+        if !available {
+            f.calls.borrow_mut().unavailable = vec!["paccache".into()];
+        }
+        f.installer.setup_system().unwrap();
+        assert_eq!(
+            f.log()
+                .contains(&"sudo systemctl enable --now paccache.timer".into()),
+            available
+        );
+    }
 }
 
 #[test]
 fn memory_tuning_failure_does_not_stop_system_setup() {
     let mut f = Fixture::new();
     f.prepare_system();
+    f.override_call("sudo systemctl reload systemd-journald.service", &[(1, "")]);
     f.installer.setup_system().unwrap();
-    for (_, destination) in MEMORY_FILES {
-        assert!(!f.installer.system(destination).exists());
-    }
+    assert!(
+        f.messages()
+            .iter()
+            .any(|line| line.contains("desktop tuning is incomplete"))
+    );
+    assert!(
+        f.log()
+            .contains(&"sudo systemctl enable --now NetworkManager.service".into())
+    );
 }
 
 #[test]
@@ -506,6 +683,7 @@ fn lid_policy_is_installed_without_restarting_logind() {
     .unwrap();
     assert!(config.contains("HandleLidSwitchDocked=ignore"));
     assert!(config.contains("HandleLidSwitch=suspend"));
+    assert!(config.contains("InhibitDelayMaxSec=15\n"));
     assert!(f.log().is_empty());
 }
 
@@ -769,7 +947,7 @@ fn validation_checks_required_services_and_live_oom_settings() {
     ];
     let mut f = Fixture::new();
     f.prepare_oom();
-    for (source, destination) in [(OOM_SOURCE, OOM_DEST), (NIRI_OOM_SOURCE, NIRI_OOM_DEST)] {
+    for (source, destination) in OOM_FILES {
         fs::create_dir_all(f.installer.system(destination).parent().unwrap()).unwrap();
         fs::copy(
             f.installer.source.join(source),
@@ -808,27 +986,85 @@ fn validation_checks_required_services_and_live_oom_settings() {
         fs::remove_dir_all(f.installer.user(optional)).unwrap();
     }
     f.installer.validate().unwrap();
-    assert!(
-        !f.log()
-            .iter()
-            .any(|call| call.starts_with("systemctl show user@"))
-    );
+    assert!(!f.log().contains(&APP_POLICY_QUERY.into()));
     f.override_call(
         "systemctl list-unit-files NetworkManager.service --no-legend",
         &[(0, "")],
     );
     assert!(f.installer.validate().is_err());
-    let uid = unsafe { libc::geteuid() };
+    // Each run checks the OOM policy and the audio services.
+    f.override_call("systemctl --user show-environment", &[(0, ""); 6]);
     f.override_call(
-        &format!("systemctl is-active --quiet user@{uid}.service"),
-        &[(0, ""), (0, "")],
-    );
-    f.override_call(
-        &format!("systemctl show user@{uid}.service -p MemoryAccounting -p ManagedOOMMemoryPressure -p ManagedOOMSwap -p ManagedOOMMemoryPressureLimit -p ManagedOOMMemoryPressureDurationUSec"),
+        APP_POLICY_QUERY,
         &[(0, &OOM_POLICY.replace("10s", "30s")), (0, OOM_POLICY)],
     );
     assert!(f.installer.validate().is_err());
     f.installer.validate().unwrap();
+    // The policy that used to monitor all of user@.service, Niri included, is outdated.
+    put(&f.installer.system(OLD_OOM_DEST), "");
+    assert!(f.installer.validate().is_err());
+}
+
+#[test]
+fn validation_warns_about_unapplied_tuning_and_processes_leaked_into_niri() {
+    let mut f = Fixture::new();
+    put(
+        &f.installer.source.join(MEMORY_FILES[0].0),
+        "# comment = ignored\nvm.swappiness = 180\nvm.page-cluster = 0\n",
+    );
+    put(
+        &f.installer.source.join(MEMORY_FILES[1].0),
+        "w- /sys/kernel/mm/transparent_hugepage/enabled - - - - madvise\nw- /sys/devices/system/cpu/intel_pstate/hwp_dynamic_boost - - - - 1\n",
+    );
+    for (source, destination) in &MEMORY_FILES[2..] {
+        put(&f.installer.source.join(source), "");
+        put(&f.installer.system(destination), "");
+    }
+    for (source, destination) in &MEMORY_FILES[..2] {
+        put(
+            &f.installer.system(destination),
+            fs::read(f.installer.source.join(source)).unwrap(),
+        );
+    }
+    put(&f.installer.system("/proc/sys/vm/swappiness"), "60\n");
+    put(&f.installer.system("/proc/sys/vm/page-cluster"), "0\n");
+    put(
+        &f.installer
+            .system("/sys/kernel/mm/transparent_hugepage/enabled"),
+        "always [madvise] never\n",
+    );
+    let uid = unsafe { libc::geteuid() };
+    put(
+        &f.installer.system(&format!(
+            "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/session.slice/niri.service/cgroup.procs"
+        )),
+        "1\n2\n3\n4\n5\n6\n",
+    );
+    f.override_call(
+        "systemctl --user show -p DefaultOOMPolicy",
+        &[
+            (0, "DefaultOOMPolicy=stop\n"),
+            (0, "DefaultOOMPolicy=continue\n"),
+        ],
+    );
+    let _ = f.installer.validate();
+    let warnings = f.messages();
+    let warned = |text: &str| warnings.iter().any(|line| line.contains(text));
+    assert!(warned("/proc/sys/vm/swappiness is 60, not 180"));
+    assert!(!warned("page-cluster"));
+    assert!(!warned("transparent_hugepage"));
+    // CPUs without HWP have no hwp_dynamic_boost and skip it.
+    assert!(!warned("hwp_dynamic_boost"));
+    assert!(warned("niri.service holds 6 processes"));
+    assert!(warned("DefaultOOMPolicy=continue"));
+    // The loaded policy no longer warns.
+    f.calls.borrow_mut().messages.clear();
+    let _ = f.installer.validate();
+    assert!(
+        !f.messages()
+            .iter()
+            .any(|line| line.contains("DefaultOOMPolicy"))
+    );
 }
 
 #[test]
@@ -844,12 +1080,48 @@ fn warp_waits_before_registration_and_respects_skip_connection() {
     assert_eq!(
         f.log(),
         [
+            "sudo systemctl daemon-reload",
+            "sudo systemctl try-restart warp-svc",
             "sudo systemctl enable --now warp-svc",
             "warp-cli --accept-tos status",
             "warp-cli --accept-tos status",
             "warp-cli --accept-tos registration show",
             "warp-cli --accept-tos registration new",
         ]
+    );
+    let filter = fs::read_to_string(
+        f.installer
+            .system("/etc/systemd/system/warp-svc.service.d/60-hype-niri.conf"),
+    )
+    .unwrap();
+    assert!(filter.contains("LogFilterPatterns=~DEBUG\n"));
+    // An unchanged filter never restarts WARP again.
+    f.calls.borrow_mut().log.clear();
+    f.installer.setup_cloudflare().unwrap();
+    assert!(!f.log().iter().any(|call| call.contains("try-restart")));
+}
+
+#[test]
+fn warp_log_filter_retries_the_restart_after_a_failure() {
+    let mut f = Fixture::new();
+    f.calls.borrow_mut().answer = "3".into();
+    f.override_call("sudo systemctl try-restart warp-svc", &[(1, "")]);
+    f.installer.setup_cloudflare().unwrap();
+    assert!(
+        !f.installer
+            .system("/etc/systemd/system/warp-svc.service.d/60-hype-niri.conf")
+            .exists()
+    );
+    assert!(
+        f.messages()
+            .iter()
+            .any(|line| line.contains("could not filter warp-svc debug logs"))
+    );
+    f.calls.borrow_mut().log.clear();
+    f.installer.setup_cloudflare().unwrap();
+    assert!(
+        f.log()
+            .contains(&"sudo systemctl try-restart warp-svc".into())
     );
 }
 

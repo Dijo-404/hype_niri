@@ -25,10 +25,12 @@ curl
 base-devel
 rust
 util-linux
+zram-generator
 pipewire
 pipewire-pulse
 wireplumber
 libpulse
+rtkit
 networkmanager
 dnsmasq
 network-manager-applet

@@ -21,19 +21,65 @@ const AUDIO_UNITS: &[&str] = &[
 ];
 const AUTO_POWER: &str = "hype-auto-power-profile.service";
 const OOMD: &str = "systemd-oomd.service";
-const OOM_SOURCE: &str = "system/systemd/user@.service.d/60-hype-niri-oomd.conf";
-const OOM_DEST: &str = "/etc/systemd/system/user@.service.d/60-hype-niri-oomd.conf";
-const NIRI_OOM_SOURCE: &str = "system/systemd/user/niri.service.d/60-hype-niri-oomd.conf";
-const NIRI_OOM_DEST: &str = "/etc/systemd/user/niri.service.d/60-hype-niri-oomd.conf";
-const OOM_FILES: &[(&str, &str)] = &[(OOM_SOURCE, OOM_DEST), (NIRI_OOM_SOURCE, NIRI_OOM_DEST)];
+// Older releases monitored all of user@.service, so swap kills could end the session.
+const OLD_OOM_DEST: &str = "/etc/systemd/system/user@.service.d/60-hype-niri-oomd.conf";
+pub(crate) const OOM_FILES: &[(&str, &str)] = &[
+    (
+        "system/systemd/user/app.slice.d/60-hype-niri-oomd.conf",
+        "/etc/systemd/user/app.slice.d/60-hype-niri-oomd.conf",
+    ),
+    (
+        "system/systemd/user/niri.service.d/60-hype-niri-oomd.conf",
+        "/etc/systemd/user/niri.service.d/60-hype-niri-oomd.conf",
+    ),
+    (
+        "system/systemd/user.conf.d/60-hype-niri-oom.conf",
+        "/etc/systemd/user.conf.d/60-hype-niri-oom.conf",
+    ),
+];
 const SYSCTL_SOURCE: &str = "system/sysctl.d/60-hype-niri-memory.conf";
 const SYSCTL_DEST: &str = "/etc/sysctl.d/60-hype-niri-memory.conf";
 const TMPFILES_SOURCE: &str = "system/tmpfiles.d/60-hype-niri-memory.conf";
 const TMPFILES_DEST: &str = "/etc/tmpfiles.d/60-hype-niri-memory.conf";
-const MEMORY_FILES: &[(&str, &str)] = &[
+const ZRAM_GENERATOR: &str = "/usr/lib/systemd/system-generators/zram-generator";
+pub(crate) const MEMORY_FILES: &[(&str, &str)] = &[
     (SYSCTL_SOURCE, SYSCTL_DEST),
     (TMPFILES_SOURCE, TMPFILES_DEST),
+    (
+        "system/zram-generator.conf.d/60-hype-niri.conf",
+        "/etc/systemd/zram-generator.conf.d/60-hype-niri.conf",
+    ),
+    (
+        "system/systemd/user.slice.d/60-hype-niri-memory.conf",
+        "/etc/systemd/system/user.slice.d/60-hype-niri-memory.conf",
+    ),
+    (
+        "system/systemd/user-.slice.d/60-hype-niri-memory.conf",
+        "/etc/systemd/system/user-.slice.d/60-hype-niri-memory.conf",
+    ),
+    (
+        "system/systemd/user@.service.d/60-hype-niri-memory.conf",
+        "/etc/systemd/system/user@.service.d/60-hype-niri-memory.conf",
+    ),
+    (
+        "system/systemd/user/session.slice.d/60-hype-niri-memory.conf",
+        "/etc/systemd/user/session.slice.d/60-hype-niri-memory.conf",
+    ),
+    (
+        "system/coredump.conf.d/60-hype-niri.conf",
+        "/etc/systemd/coredump.conf.d/60-hype-niri.conf",
+    ),
+    (
+        "system/journald.conf.d/60-hype-niri.conf",
+        "/etc/systemd/journald.conf.d/60-hype-niri.conf",
+    ),
+    (
+        "system/systemd/ldconfig.service.d/60-hype-niri.conf",
+        "/etc/systemd/system/ldconfig.service.d/60-hype-niri.conf",
+    ),
 ];
+const WARP_LOG_FILTER: &str = "/etc/systemd/system/warp-svc.service.d/60-hype-niri.conf";
+const WARP_LOG_CONTENTS: &[u8] = b"# warp-svc logs DEBUG lines every few seconds; /var/log/cloudflare-warp keeps them.\n[Service]\nLogFilterPatterns=~DEBUG\nLogFilterPatterns=~^NewNeighbour\n";
 const OOM_PROPERTIES: &[(&str, &str)] = &[
     ("MemoryAccounting", "yes"),
     ("ManagedOOMMemoryPressure", "kill"),
@@ -160,11 +206,7 @@ impl Installer {
 
         self.setup_oomd()
             .map_err(|cause| error(format!("Could not configure systemd-oomd: {cause}")))?;
-        if let Err(cause) = self.setup_memory() {
-            self.warn(format_args!(
-                "Warning: desktop memory tuning is incomplete: {cause}. Files already installed apply at the next boot."
-            ));
-        }
+        self.setup_memory()?;
         for unit in SYSTEM_REQUIRED {
             self.enable_unit(unit, false, true).map_err(|cause| {
                 error(format!(
@@ -174,6 +216,12 @@ impl Installer {
         }
         if self.selected("bluetooth")
             && let Err(cause) = self.enable_unit("bluetooth.service", false, true)
+        {
+            self.warn(format_args!("Warning: {cause}"));
+        }
+        // The weekly timer keeps the last three versions of each cached package.
+        if self.runner.available("paccache")
+            && let Err(cause) = self.enable_unit("paccache.timer", false, true)
         {
             self.warn(format_args!("Warning: {cause}"));
         }
@@ -415,53 +463,74 @@ impl Installer {
             let contents = fs::read(self.source.join(source))?;
             self.write_system(destination, &contents, 0o644)?;
         }
-        if self.root == Path::new("/") && effective_uid() == 0 {
-            self.command("systemctl", &["daemon-reload"])?;
-            self.command("systemctl", &["enable", "--now", OOMD])?;
-        } else {
-            self.command("sudo", &["systemctl", "daemon-reload"])?;
-            self.command("sudo", &["systemctl", "enable", "--now", OOMD])?;
-            // Load the Niri preference now; a running compositor gets it at the next login.
-            if self.succeeded("systemctl", &["--user", "show-environment"])
-                && !self.succeeded("systemctl", &["--user", "daemon-reload"])
-            {
-                self.warn(format_args!(
-                    "Warning: the Niri OOM preference applies after the next login"
-                ));
-            }
-        }
+        self.privileged("systemctl", &["enable", "--now", OOMD])?;
+        self.reload_user_manager("The app OOM policy");
         self.checked_output("systemctl", &["is-enabled", "--quiet", OOMD])?;
         self.checked_output("systemctl", &["is-active", "--quiet", OOMD])?;
         self.check_oom_policy()?;
+        // The old policy stays until the new one is confirmed, so a failure never leaves none.
+        self.remove_system(OLD_OOM_DEST)?;
+        self.privileged("systemctl", &["daemon-reload"])?;
         self.note(format_args!(
             "systemd-oomd enabled and running. Monitored groups:"
         ));
         self.command("oomctl", &["--no-pager"])
     }
 
-    fn check_oom_policy(&self) -> Result<bool> {
-        let uid = if effective_uid() == 0 {
-            std::env::var("SUDO_UID")
-                .ok()
-                .and_then(|uid| uid.parse::<u32>().ok())
-                .unwrap_or(0)
+    fn privileged(&self, program: &str, args: &[&str]) -> Result<()> {
+        if self.root == Path::new("/") && effective_uid() == 0 {
+            self.command(program, args)
         } else {
-            effective_uid()
-        };
-        let manager = format!("user@{uid}.service");
-        if !self.succeeded("systemctl", &["is-active", "--quiet", &manager]) {
+            self.command("sudo", &[&[program], args].concat())
+        }
+    }
+
+    fn remove_system(&self, absolute: &str) -> Result<()> {
+        let path = self.system(absolute);
+        if !path_exists(&path)? {
+            Ok(())
+        } else if self.root != Path::new("/") || effective_uid() == 0 {
+            Ok(fs::remove_file(path)?)
+        } else {
+            self.command("sudo", &["rm", "-f", "--", absolute])
+        }
+    }
+
+    /// Runs systemctl against the desktop user's manager, also under sudo.
+    fn user_systemctl(&self, args: &[&str]) -> Result<CommandOutput> {
+        let full = user_systemctl_args(effective_uid(), std::env::var("SUDO_USER").ok(), args);
+        self.checked_output(
+            "systemctl",
+            &full.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+    }
+
+    fn reload_user_manager(&self, change: &str) {
+        // A running session loads user drop-ins now; without one they load at login.
+        if self.user_systemctl(&["show-environment"]).is_ok()
+            && self.user_systemctl(&["daemon-reload"]).is_err()
+        {
+            self.warn(format_args!(
+                "Warning: {change} applies after the next login"
+            ));
+        }
+    }
+
+    fn check_oom_policy(&self) -> Result<bool> {
+        // Without a reachable user manager, the policy loads at the next login.
+        if self.user_systemctl(&["show-environment"]).is_err() {
             return Ok(false);
         }
-        let mut args = vec!["show", &manager];
+        let mut args = vec!["show", "app.slice"];
         for (name, _) in OOM_PROPERTIES {
             args.extend(["-p", name]);
         }
-        let policy = self.checked_output("systemctl", &args)?;
+        let policy = self.user_systemctl(&args)?;
         for (name, value) in OOM_PROPERTIES {
             let setting = format!("{name}={value}");
             if !policy.stdout.lines().any(|line| line == setting) {
                 return Err(error(format!(
-                    "OOM policy not active on {manager}: expected {setting}. Check other systemd drop-ins."
+                    "OOM policy not active on app.slice: expected {setting}. Check other systemd drop-ins."
                 )));
             }
         }
@@ -469,13 +538,31 @@ impl Installer {
     }
 
     pub fn setup_memory(&mut self) -> Result<()> {
-        // Kernel-wide settings need an explicit answer, not the timed default.
-        if !self.confirm_explicit(
-            "Apply desktop memory tuning (thrashing protection, smaller disk write bursts, huge pages only on request)?",
-        )? {
-            self.note(format_args!("Desktop memory tuning skipped"));
+        // swappiness 180 assumes zram; with only disk swap the kernel would swap hard.
+        if !self.system(ZRAM_GENERATOR).is_file() {
+            self.warn(format_args!(
+                "Warning: desktop tuning skipped because zram-generator is not installed. Install the zram-generator package and run the system phase again."
+            ));
             return Ok(());
         }
+        // Kernel-wide settings need an explicit answer, not the timed default.
+        if !self.confirm_explicit(
+            "Apply desktop tuning (zram swap at half of RAM, session memory protection, thrashing protection, smaller disk write bursts, huge pages on request, CPU boost after I/O waits, smaller crash dumps and journal, faster boot)?",
+        )? {
+            self.note(format_args!("Desktop tuning skipped"));
+            return Ok(());
+        }
+        // An abort at the prompt stops the phase; a failure while applying does not.
+        match self.apply_memory() {
+            Ok(()) => self.note(format_args!("Desktop tuning applied")),
+            Err(cause) => self.warn(format_args!(
+                "Warning: desktop tuning is incomplete: {cause}. Files already installed apply at the next boot."
+            )),
+        }
+        Ok(())
+    }
+
+    fn apply_memory(&self) -> Result<()> {
         for (source, destination) in MEMORY_FILES {
             let contents = fs::read(self.source.join(source))?;
             self.write_system(destination, &contents, 0o644)?;
@@ -484,18 +571,31 @@ impl Installer {
         // --load takes an optional value, so the path must follow `=`.
         let sysctl = format!("--load={}", path_arg(&self.system(SYSCTL_DEST))?);
         let tmpfiles = path_arg(&self.system(TMPFILES_DEST))?.to_owned();
-        let apply: [(&str, &[&str]); 2] = [
-            ("sysctl", &["--quiet", &sysctl]),
-            ("systemd-tmpfiles", &["--create", &tmpfiles]),
-        ];
-        for (program, args) in apply {
-            if self.root == Path::new("/") && effective_uid() == 0 {
-                self.command(program, args)?;
-            } else {
-                self.command("sudo", &[&[program], args].concat())?;
-            }
+        self.privileged("sysctl", &["--quiet", &sysctl])?;
+        self.privileged("systemd-tmpfiles", &["--create", &tmpfiles])?;
+        // Loads the MemoryLow chain and the ldconfig drop-in, and regenerates the zram units.
+        self.privileged("systemctl", &["daemon-reload"])?;
+        self.privileged("systemctl", &["reload", "systemd-journald.service"])?;
+        self.reload_user_manager("Session memory protection");
+        // Never swap off a zram device in use; its new size waits for the next boot.
+        let zram_busy = ["/proc/swaps", "/proc/mounts"].iter().any(|file| {
+            fs::read_to_string(self.system(file)).is_ok_and(|table| {
+                table
+                    .lines()
+                    .any(|line| line.split_whitespace().next() == Some("/dev/zram0"))
+            })
+        });
+        if zram_busy {
+            self.note(format_args!(
+                "zram0 is in use; its new size applies after the next reboot"
+            ));
+        } else {
+            self.privileged(
+                "systemctl",
+                &["restart", "systemd-zram-setup@zram0.service"],
+            )?;
+            self.privileged("systemctl", &["start", "dev-zram0.swap"])?;
         }
-        self.note(format_args!("Desktop memory tuning applied"));
         Ok(())
     }
 
@@ -505,7 +605,7 @@ impl Installer {
             return Ok(());
         }
         const PATH: &str = "/etc/systemd/logind.conf.d/10-hype-niri-lid.conf";
-        const CONTENTS: &[u8] = b"[Login]\nHandleLidSwitch=suspend\nHandleLidSwitchExternalPower=suspend\nHandleLidSwitchDocked=ignore\nLidSwitchIgnoreInhibited=yes\nHoldoffTimeoutSec=0s\nInhibitDelayMaxSec=5\n";
+        const CONTENTS: &[u8] = b"[Login]\nHandleLidSwitch=suspend\nHandleLidSwitchExternalPower=suspend\nHandleLidSwitchDocked=ignore\nLidSwitchIgnoreInhibited=yes\nHoldoffTimeoutSec=0s\nInhibitDelayMaxSec=15\n";
         self.write_system(PATH, CONTENTS, 0o644)?;
         self.note(format_args!(
             "Wrote {PATH}. Lid switch changes will apply after reboot."
@@ -622,6 +722,11 @@ impl Installer {
             self.note(format_args!("Cloudflare WARP setup skipped"));
             return Ok(());
         }
+        if let Err(cause) = self.filter_warp_logs() {
+            self.warn(format_args!(
+                "Warning: could not filter warp-svc debug logs: {cause}"
+            ));
+        }
 
         if let Err(cause) =
             warp_result(self.output("sudo", &["systemctl", "enable", "--now", "warp-svc"]))
@@ -700,11 +805,38 @@ impl Installer {
         }
         Ok(())
     }
+
+    fn filter_warp_logs(&self) -> Result<()> {
+        if fs::read(self.system(WARP_LOG_FILTER)).is_ok_and(|current| current == WARP_LOG_CONTENTS)
+        {
+            return Ok(());
+        }
+        self.write_system(WARP_LOG_FILTER, WARP_LOG_CONTENTS, 0o644)?;
+        // The filter needs a restart, which briefly drops a running WARP connection once.
+        let applied = self
+            .command("sudo", &["systemctl", "daemon-reload"])
+            .and_then(|()| self.command("sudo", &["systemctl", "try-restart", "warp-svc"]));
+        if applied.is_err() {
+            // Without the file, the next run writes it again and retries the restart.
+            let _ = self.remove_system(WARP_LOG_FILTER);
+        }
+        applied
+    }
 }
 
 fn effective_uid() -> u32 {
     // SAFETY: geteuid has no preconditions.
     unsafe { libc::geteuid() }
+}
+
+fn user_systemctl_args(euid: u32, sudo_user: Option<String>, args: &[&str]) -> Vec<String> {
+    let mut full = vec!["--user".to_owned()];
+    // Under sudo, the desktop user's manager is the one SUDO_USER names, not root's.
+    if let Some(user) = sudo_user.filter(|_| euid == 0) {
+        full.extend(["-M".to_owned(), format!("{user}@")]);
+    }
+    full.extend(args.iter().map(|arg| (*arg).to_owned()));
+    full
 }
 
 fn warp_result(output: Result<CommandOutput>) -> std::result::Result<(), String> {
@@ -898,22 +1030,24 @@ impl Installer {
             self.warn(format_args!("systemd-oomd must be enabled and running"));
             all_ok = false;
         }
-        if OOM_FILES.iter().all(|(source, destination)| {
-            matches!(
-                (fs::read(self.source.join(source)), fs::read(self.system(destination))),
-                (Ok(source), Ok(installed)) if source == installed
-            )
-        }) {
+        if !self.system(OLD_OOM_DEST).exists()
+            && OOM_FILES.iter().all(|(source, destination)| {
+                matches!(
+                    (fs::read(self.source.join(source)), fs::read(self.system(destination))),
+                    (Ok(source), Ok(installed)) if source == installed
+                )
+            })
+        {
             self.note(format_args!(
-                "User memory pressure protection policy installed"
+                "App memory pressure protection policy installed"
             ));
         } else {
             self.warn(format_args!(
-                "User memory pressure protection policy is missing or outdated"
+                "App memory pressure protection policy is missing or outdated"
             ));
             all_ok = false;
         }
-        // Memory tuning is optional, so only an outdated copy needs attention.
+        // Desktop tuning is optional, so only an outdated copy needs attention.
         let tuning = MEMORY_FILES
             .iter()
             .map(|(source, destination)| {
@@ -927,30 +1061,30 @@ impl Installer {
             .iter()
             .all(|(source, installed)| source.is_some() && source == installed)
         {
-            self.note(format_args!("Desktop memory tuning installed"));
+            self.note(format_args!("Desktop tuning installed"));
+            self.validate_live_tuning();
         } else if tuning.iter().any(|(_, installed)| installed.is_some()) {
             self.warn(format_args!(
-                "Desktop memory tuning is outdated. Run the system phase again."
+                "Desktop tuning is outdated. Run the system phase again."
             ));
         } else {
-            self.note(format_args!(
-                "Desktop memory tuning not installed (optional)"
-            ));
+            self.note(format_args!("Desktop tuning not installed (optional)"));
         }
         match self.check_oom_policy() {
             Ok(true) => self.note(format_args!(
-                "User memory pressure and swap monitoring enabled"
+                "App memory pressure and swap monitoring enabled"
             )),
             Ok(false) => self.warn(format_args!(
-                "Warning: user manager inactive; live OOM monitoring will apply at login"
+                "Warning: user manager unreachable; live OOM monitoring will apply at login"
             )),
             Err(cause) => {
                 self.warn(format_args!(
-                    "User OOM monitoring differs from the required 40% for 10 seconds: {cause}"
+                    "App OOM monitoring differs from the required 40% for 10 seconds: {cause}"
                 ));
                 all_ok = false;
             }
         }
+        self.validate_session_oom();
 
         if self.succeeded("systemctl", &["--user", "show-environment"]) {
             for unit in AUDIO_UNITS {
@@ -970,6 +1104,62 @@ impl Installer {
             Err(error(
                 "Validation failed; installation did not complete cleanly",
             ))
+        }
+    }
+
+    /// Warns when installed tuning is overridden by another file or was never applied.
+    fn validate_live_tuning(&self) {
+        let source = |file| fs::read_to_string(self.source.join(file)).unwrap_or_default();
+        let sysctl = source(SYSCTL_SOURCE);
+        let sysctl = sysctl
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .filter_map(|line| line.split_once('='))
+            .map(|(key, value)| (format!("/proc/sys/{}", key.trim().replace('.', "/")), value));
+        let tmpfiles = source(TMPFILES_SOURCE);
+        let tmpfiles = tmpfiles.lines().filter_map(|line| {
+            match line.split_whitespace().collect::<Vec<_>>()[..] {
+                ["w-", path, _, _, _, _, value] => Some((path.to_owned(), value)),
+                _ => None,
+            }
+        });
+        for (path, value) in sysctl.chain(tmpfiles) {
+            let value = value.trim();
+            // A kernel or CPU without the setting skips it at boot as well.
+            let Ok(live) = fs::read_to_string(self.system(&path)) else {
+                continue;
+            };
+            let live = live.trim();
+            // Choice files such as transparent_hugepage/enabled mark the active value.
+            if live != value && !live.contains(&format!("[{value}]")) {
+                self.warn(format_args!(
+                    "Warning: {path} is {live}, not {value}. Another config overrides it, or it applies after a reboot."
+                ));
+            }
+        }
+    }
+
+    fn validate_session_oom(&self) {
+        if self
+            .user_systemctl(&["show", "-p", "DefaultOOMPolicy"])
+            .is_ok_and(|output| output.stdout.trim() != "DefaultOOMPolicy=continue")
+        {
+            self.warn(format_args!(
+                "Warning: a kernel OOM kill still stops a whole app or the session; log in again to load DefaultOOMPolicy=continue"
+            ));
+        }
+        let uid = effective_uid();
+        let procs = self.system(&format!(
+            "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/session.slice/niri.service/cgroup.procs"
+        ));
+        // Niri, Xwayland and xwayland-satellite belong here; more means launched apps leaked in.
+        if let Ok(procs) = fs::read_to_string(procs)
+            && procs.lines().count() > 5
+        {
+            self.warn(format_args!(
+                "Warning: niri.service holds {} processes, and systemd-oomd never closes them. Find the launcher that skips app scopes.",
+                procs.lines().count()
+            ));
         }
     }
 
@@ -1530,5 +1720,22 @@ mod lock_tests {
         drop(lock);
         assert!(lock_stealth(&path, true, "busy").is_ok());
         drop(inherited);
+    }
+}
+
+#[cfg(test)]
+mod user_manager_tests {
+    use super::*;
+    #[test]
+    fn user_manager_is_reached_through_sudo_user_only_as_root() {
+        let args = |euid, user: Option<&str>| {
+            user_systemctl_args(euid, user.map(str::to_owned), &["show", "app.slice"])
+        };
+        assert_eq!(
+            args(0, Some("dj")),
+            ["--user", "-M", "dj@", "show", "app.slice"]
+        );
+        assert_eq!(args(1000, Some("dj")), ["--user", "show", "app.slice"]);
+        assert_eq!(args(0, None), ["--user", "show", "app.slice"]);
     }
 }

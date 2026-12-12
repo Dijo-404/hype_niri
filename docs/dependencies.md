@@ -2,7 +2,7 @@
 
 Hype Niri installs the core Wayland desktop and all extra groups by default. Answer `n` at the extras prompt for core only or `custom` for a subset.
 
-The core requests 49 packages. With all extras selected, the installer requests 121 unique packages and builds Hype Flow from source. Pacman may install additional dependencies.
+The core requests 53 packages. With all extras selected, the installer requests 124 unique packages and builds Hype Flow from source. Pacman may install additional dependencies.
 
 ## Native replacements
 
@@ -30,6 +30,8 @@ The emoji picker uses bemoji's history location and ranks frequently used and re
 | Niri, GTK4, layer-shell, Waybar                 | Compositor, native UI, notch and status bar                               |
 | NetworkManager, network applet/editor           | Network state, Wi-Fi authentication and connection management             |
 | PipeWire, pipewire-pulse, WirePlumber, libpulse | Audio/video services, routing and native audio control                    |
+| RealtimeKit                                     | Realtime priority for PipeWire audio threads, from the next login         |
+| zram-generator                                  | Compressed swap in RAM, sized by the desktop tuning step                  |
 | logind/systemd, Hyprlock, Hypridle              | Session lifecycle, password locking, idle detection and inhibitor support |
 | power-profiles-daemon, UPower                   | Power policy and battery information                                      |
 | systemd-oomd                                    | Existing cgroup memory-pressure protection                                |
@@ -38,7 +40,7 @@ The emoji picker uses bemoji's history location and ranks frequently used and re
 | UDisks2, GVfs, Nautilus                         | Native mount/unlock operations and file browsing                          |
 | Rust, Cargo, base-devel, Git                    | Locally build the installer and desktop binaries                          |
 
-The installer enables essential network, audio, power and OOM services, and offers [desktop memory tuning](install.md#desktop-memory-tuning). Desktop startup launches the bar, notch, notification daemon, authorization agent, network applet and wallpaper backend. Systemd user services supervise the clipboard and sleep watchers and restart them if they exit. D-Bus activation and socket activation remain owned by their upstream services. Hypridle handles idle detection and calls Rust for lock and monitor actions.
+The installer enables essential network, audio, power and OOM services, enables `paccache.timer` when `paccache` from `pacman-contrib` is installed, and offers [desktop tuning](install.md#desktop-tuning). The timer keeps the last three versions of each package in the pacman cache. Desktop startup launches the bar, notch, notification daemon, authorization agent, network applet and wallpaper backend. Systemd user services supervise the clipboard and sleep watchers and restart them if they exit. D-Bus activation and socket activation remain owned by their upstream services. Hypridle handles idle detection and calls Rust for lock and monitor actions.
 
 ## Optional packages
 
