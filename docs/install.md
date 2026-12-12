@@ -392,9 +392,18 @@ It changes nothing, and says why, when:
 - an NVIDIA driver is already installed (including one from NVIDIA's `.run` installer);
 - Secure Boot is on, because the driver would be unsigned and fail to load;
 - the GPUs need different drivers;
-- an installed kernel has no available headers package.
+- an installed kernel has no available headers package, or was not installed by pacman.
 
-It installs headers for every installed kernel, then checks with `dkms status` that the module was built for each one. If not, it removes the NVIDIA packages it added and the desktop install continues. Ctrl+C is ignored from the driver install until it is verified or undone, so an interrupt cannot leave the system half-installed.
+An installed driver is still checked. If it is `nvidia-open` on a Maxwell, Pascal or Volta GPU, or its DKMS module is not built for every kernel, the installer says **do not reboot** and prints the fix.
+
+It installs headers for every installed kernel, then checks with `dkms status` that the module was built for each one and rebuilds the initramfs. If either fails, it removes exactly the packages and power files it added and the desktop install continues. Ctrl+C, Ctrl+Z, hangup and termination wait from the driver install until it is verified or undone, so an interrupt cannot leave the system half-installed. They take effect once the result is shown. The step's log is kept in `~/.local/state/hype-niri/`.
+
+On a hybrid laptop, where another GPU drives the display:
+
+- Turing GPUs (`0x1E00` to `0x21FF`) get `/etc/modprobe.d/nvidia-pm.conf` and `/etc/udev/rules.d/80-nvidia-pm.rules` from `system/nvidia/`, so the GPU powers off when idle. Existing files with those names are left alone. Ampere and newer do this by default.
+- Maxwell, Pascal and Volta GPUs cannot power off with the NVIDIA driver, so battery life is shorter. The summary prints the command to go back to `nouveau`.
+
+When it installs the driver or finds one present, the installer also writes the [niri VRAM profile](https://niri-wm.github.io/niri/Nvidia.html) to `/etc/nvidia/nvidia-application-profiles-rc.d/`. Without it, niri can hold about 1 GiB of VRAM instead of about 100 MiB. The file has no effect without the NVIDIA driver.
 
 `tests/nvidia-sim.sh` runs this step in a throwaway Docker container against real Arch packages and a real DKMS build, using fake or real GPU IDs.
 
@@ -407,7 +416,7 @@ Run only this step with:
 If the installer says **do not reboot**, run the command it prints. In general, recovery is:
 
 ```bash
-sudo pacman -Rns <NVIDIA packages it added>
+sudo pacman -Rn <packages it added>
 sudo mkinitcpio -P
 ```
 

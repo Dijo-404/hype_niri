@@ -183,6 +183,7 @@ impl Installer {
             crate::system::OOM_FILES
                 .iter()
                 .chain(crate::system::MEMORY_FILES)
+                .chain(&crate::nvidia::FILES)
                 .map(|(source, _)| *source),
         ) {
             fs::File::open(self.source.join(file))
