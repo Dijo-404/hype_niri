@@ -84,7 +84,7 @@ async fn run_desktop(command: &str, arguments: &[String]) -> Result<()> {
         "stealth" => hype_desktop::stealth_client::run(arguments).await,
         "open-drives" => drives::run(command, arguments).await,
         "start-watchers" if arguments.is_empty() => hype_desktop::watchers::start(),
-        "doctor" if arguments.is_empty() => hype_desktop::doctor::run(),
+        "doctor" if arguments.is_empty() || arguments == ["--perf"] => hype_desktop::doctor::run(),
         "runtime-dir" => {
             println!("{}", runtime::dir()?.display());
             Ok(())

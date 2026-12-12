@@ -114,11 +114,7 @@ pub fn run() -> Result<()> {
         })
         .collect();
     println!("\nniri.service holds {} processes", members.len());
-    let strays: Vec<String> = members
-        .iter()
-        .filter(|(_, name)| !named(name, NIRI_SERVICE))
-        .map(|(pid, name)| format!("{pid} {name}"))
-        .collect();
+    let strays = strays(&members);
     if !strays.is_empty() {
         println!(
             "Warning: niri.service also holds {}. Start them in their own scope: a memory kill of niri.service ends the session.",
@@ -126,6 +122,15 @@ pub fn run() -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Lists the `pid name` of each niri.service member that is not part of the compositor.
+fn strays(members: &[(u32, String)]) -> Vec<String> {
+    members
+        .iter()
+        .filter(|(_, name)| !named(name, NIRI_SERVICE))
+        .map(|(pid, name)| format!("{pid} {name}"))
+        .collect()
 }
 
 /// Returns the value of a `key: value` or `key value` line.
@@ -199,7 +204,7 @@ fn drm_clients(
 
 #[cfg(test)]
 mod tests {
-    use super::{COMPONENTS, NIRI_SERVICE, bytes, drm_clients, named, value};
+    use super::{COMPONENTS, NIRI_SERVICE, bytes, drm_clients, named, strays, value};
     use std::collections::HashSet;
 
     #[test]
@@ -221,6 +226,19 @@ mod tests {
         assert!(!named("waybar", NIRI_SERVICE));
         assert!(named("blueman-applet", COMPONENTS));
         assert!(!named("hype", COMPONENTS));
+    }
+
+    #[test]
+    fn only_non_compositor_members_of_niri_service_are_strays() {
+        let members = [
+            (1, "niri"),
+            (2, "xwayland-satell"),
+            (3, "Xwayland"),
+            (4, "waybar"),
+        ]
+        .map(|(pid, name)| (pid, name.to_owned()));
+        assert_eq!(strays(&members), ["4 waybar"]);
+        assert!(strays(&members[..3]).is_empty());
     }
 
     #[test]

@@ -96,18 +96,20 @@ impl Drop for Launches {
 }
 
 /// Moves this process into its own scope before it execs `app`. A process that a systemd
-/// service runs, or one already in its own hype app scope, stays where it is so the service
-/// keeps tracking its main process.
+/// service runs, or an app already in its own hype app scope, stays where it is so the
+/// service keeps tracking its main process.
 pub async fn adopt_self(app: &str, slice: Slice) {
-    if leaves(&cgroup_of(std::process::id()).unwrap_or_default()) {
+    if leaves(&cgroup_of(std::process::id()).unwrap_or_default(), slice) {
         adopt_to(std::process::id(), app, slice, SELF_TIMEOUT_MS).await;
     }
 }
 
 /// A shell component's session scope is always left, so an app that Waybar starts does not
-/// stay in Waybar's scope.
-fn leaves(cgroup: &str) -> bool {
-    cgroup.ends_with(".scope") && !cgroup.contains("/app.slice/app-hype-")
+/// stay in Waybar's scope. A shell component always leaves an app scope, so a bar restarted
+/// from a terminal is not charged to that terminal's app.
+fn leaves(cgroup: &str, slice: Slice) -> bool {
+    cgroup.ends_with(".scope")
+        && (slice == Slice::Session || !cgroup.contains("/app.slice/app-hype-"))
 }
 
 /// Moves a spawned process into its own app scope, named after the program it runs.
@@ -397,17 +399,31 @@ mod tests {
 
     #[test]
     fn self_adoption_leaves_launcher_and_session_scopes_only() {
-        let leaves_unit = |unit: &str| {
-            leaves(&format!(
-                "/user.slice/user-1000.slice/user@1000.service/{unit}"
-            ))
+        let leaves_unit = |unit: &str, slice| {
+            leaves(
+                &format!("/user.slice/user-1000.slice/user@1000.service/{unit}"),
+                slice,
+            )
         };
-        assert!(leaves_unit(r"app.slice/app-niri-hype\x2dcontrol-9.scope"));
-        // An app started from a Waybar click must not stay in Waybar's scope.
-        assert!(leaves_unit("session.slice/hype-waybar-9.scope"));
-        assert!(!leaves_unit("app.slice/app-hype-alacritty-9.scope"));
-        assert!(!leaves_unit("session.slice/niri.service"));
-        assert!(!leaves(""));
+        for slice in [Slice::App, Slice::Session] {
+            assert!(leaves_unit(
+                r"app.slice/app-niri-hype\x2dcontrol-9.scope",
+                slice
+            ));
+            // An app started from a Waybar click must not stay in Waybar's scope.
+            assert!(leaves_unit("session.slice/hype-waybar-9.scope", slice));
+            assert!(!leaves_unit("session.slice/niri.service", slice));
+            assert!(!leaves("", slice));
+        }
+        assert!(!leaves_unit(
+            "app.slice/app-hype-alacritty-9.scope",
+            Slice::App
+        ));
+        // Waybar restarted from a launcher-started terminal must not stay in its scope.
+        assert!(leaves_unit(
+            "app.slice/app-hype-code-9.scope",
+            Slice::Session
+        ));
     }
 
     #[test]
