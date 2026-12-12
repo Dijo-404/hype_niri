@@ -10,6 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+const FADE_IN: Duration = Duration::from_millis(180);
 const FADE_OUT: Duration = Duration::from_millis(280);
 const MIN_VISIBLE: Duration = Duration::from_millis(600);
 const WATCHDOG: Duration = Duration::from_secs(12);
@@ -196,6 +197,7 @@ fn shown_when_painted(
     backdrop: gtk::Box,
     pending: Rc<Cell<usize>>,
     shown: Rc<Cell<Option<Instant>>>,
+    animate: bool,
 ) {
     window.connect_map(move |window| {
         if let Some(surface) = window.surface() {
@@ -209,14 +211,22 @@ fn shown_when_painted(
         let id = clock.connect_after_paint({
             let handler = handler.clone();
             move |clock| {
+                if !backdrop.has_css_class("visible") {
+                    backdrop.add_css_class("visible");
+                    return;
+                }
                 if let Some(id) = handler.take() {
                     clock.disconnect(id);
                 }
-                backdrop.add_css_class("visible");
                 pending.set(pending.get().saturating_sub(1));
                 if pending.get() == 0 && shown.get().is_none() {
                     shown.set(Some(Instant::now()));
-                    println!("shown");
+                    glib::spawn_future_local(async move {
+                        if animate {
+                            glib::timeout_future(FADE_IN).await;
+                        }
+                        println!("shown");
+                    });
                 }
             }
         });
@@ -262,6 +272,7 @@ pub async fn run(components: &[String]) -> Result<()> {
             view.backdrop.clone(),
             pending.clone(),
             shown.clone(),
+            animate,
         );
         window.present();
         views.push(view);
@@ -418,6 +429,13 @@ mod tests {
             shown.recv_timeout(Duration::from_secs(5)).unwrap(),
             "shown\n"
         );
+        for (output, raw) in outputs.iter().zip(&background) {
+            let (_, corner) = pixels(output);
+            assert!(
+                corner[2] + 10 < raw[2],
+                "{output}: not dimmed when shown {corner:?} over {raw:?}"
+            );
+        }
         let mut input = splash.stdin.take().unwrap();
         input
             .write_all(b"bar ready\nnotch failed\npolkit ready\n")

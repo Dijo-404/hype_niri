@@ -178,6 +178,9 @@ impl Controller {
         self.shelf.take();
         self.sync_shelf();
     }
+    pub fn keep_shelf(&self) {
+        std::mem::forget(self.shelf.take());
+    }
     fn sync_shelf(self: &Rc<Self>) {
         if let Some(source) = self.shelf_source.take() {
             source.remove();
@@ -789,8 +792,6 @@ impl Drop for Controller {
         if let Some(source) = self.shelf_source.take() {
             source.remove();
         }
-        // Unexpired shelf copies outlive a restart; the next notch restores them.
-        std::mem::forget(self.shelf.take());
         if let Some(source) = self.weather_source.take() {
             source.remove();
         }

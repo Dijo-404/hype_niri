@@ -27,6 +27,21 @@ impl Drop for ItemDir {
     }
 }
 
+fn temporary(name: &str) -> bool {
+    name.strip_prefix(".tmp").is_some_and(|suffix| {
+        suffix.len() == 6 && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    })
+}
+
+fn complete(path: &Path, write: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
+    let partial = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o666))
+        .tempfile_in(path.parent().unwrap_or(path))?;
+    write(partial.path())?;
+    partial.persist(path)?;
+    Ok(())
+}
+
 fn open_directory(path: &Path) -> io::Result<fs::File> {
     fs::OpenOptions::new()
         .read(true)
@@ -61,9 +76,7 @@ fn prune_item(item: fs::DirEntry, now: SystemTime) -> io::Result<Option<(CachedF
     let Some(name) = name.to_str() else {
         return Ok(None);
     };
-    if let Some(suffix) = name.strip_prefix(".tmp")
-        && suffix.len() == 6
-        && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    if temporary(name)
         && now
             .duration_since(item.metadata()?.modified()?)
             .is_ok_and(|age| age >= LIFETIME)
@@ -77,9 +90,10 @@ fn prune_item(item: fs::DirEntry, now: SystemTime) -> io::Result<Option<(CachedF
                 let age = now
                     .duration_since(item.metadata()?.modified()?)
                     .unwrap_or_default();
-                let file = fs::read_dir(item.path())?
-                    .flatten()
-                    .find(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()));
+                let file = fs::read_dir(item.path())?.flatten().find(|entry| {
+                    entry.file_type().is_ok_and(|kind| kind.is_file())
+                        && !temporary(&entry.file_name().to_string_lossy())
+                });
                 match file {
                     Some(file) if age < LIFETIME => {
                         return Ok(Some((
@@ -132,7 +146,7 @@ impl CachedFile {
         };
         let (directory, lock) = Self::directory(root)?;
         let path = directory.0.join(name);
-        fs::copy(&source, &path)?;
+        complete(&path, |partial| fs::copy(&source, partial).map(drop))?;
         Ok(Self {
             path,
             source: Some(source),
@@ -148,7 +162,9 @@ impl CachedFile {
             .map_err(io::Error::other)?;
         let (directory, lock) = Self::directory(root)?;
         let path = directory.0.join(format!("Screenshot {time}.png"));
-        fs::write(&path, texture.save_to_png_bytes())?;
+        complete(&path, |partial| {
+            fs::write(partial, texture.save_to_png_bytes())
+        })?;
         Ok(Self {
             path,
             source: None,
@@ -284,6 +300,27 @@ mod tests {
                 .is_empty()
         );
         assert!(!path.exists());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn restart_removes_copies_that_did_not_finish() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("cache");
+        let (directory, lock) = CachedFile::directory(&root).unwrap();
+        complete(&directory.0.join("large.bin"), |_| {
+            Err(io::ErrorKind::Interrupted.into())
+        })
+        .unwrap_err();
+        assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 0);
+        tempfile::Builder::new()
+            .tempfile_in(&directory.0)
+            .unwrap()
+            .keep()
+            .unwrap();
+        std::mem::forget(directory);
+        drop(lock);
+        assert!(prune(&root, SystemTime::now()).unwrap().is_empty());
         assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
     }
 

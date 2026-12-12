@@ -4,9 +4,9 @@ use serde_json::{Value, json};
 use std::{
     env, fs,
     io::{BufRead, BufReader, Write},
-    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    os::unix::{ffi::OsStrExt, fs::MetadataExt, process::CommandExt},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -146,10 +146,10 @@ fn exited(processes: &[runtime::Process]) -> bool {
         .all(|process| process.exited().unwrap_or(true))
 }
 
-fn stop(target: Target) -> Result<()> {
+fn stop(target: Target, signal: i32) -> Result<()> {
     let processes = open(target)?;
     for process in &processes {
-        process.terminate()?;
+        process.signal(signal)?;
     }
     let began = Instant::now();
     let mut killed = false;
@@ -212,6 +212,13 @@ fn unit_active(unit: &str) -> bool {
     watchers::systemctl(&["is-active", "--quiet", unit]).is_ok_and(|out| out.status.success())
 }
 
+fn healthy(child: &mut Child) -> Result<()> {
+    match child.try_wait()? {
+        Some(status) if !status.success() => Err(err(format!("Exited with {status}"))),
+        _ => Ok(()),
+    }
+}
+
 async fn ready(deadline: Instant, mut check: impl AsyncFnMut() -> Result<bool>) -> Result<bool> {
     loop {
         if check().await? {
@@ -230,25 +237,30 @@ async fn restart(name: &str) -> Result<bool> {
     match name {
         "bar" => {
             let old = open(Target::Name("waybar"))?;
-            Command::new(&exe)
+            let mut start = Command::new(&exe)
                 .args(["start-waybar", "--restart"])
                 .stdin(Stdio::null())
                 .spawn()?;
             ready(deadline, async || {
-                Ok(exited(&old) && layers_present("waybar")?)
+                healthy(&mut start)?;
+                Ok(exited(&old) && layers_present("waybar").unwrap_or(false))
             })
             .await
         }
         "notch" => {
             let notch = runtime::home()?.join(".config/scripts/hype-notch");
-            stop(Target::Exe(&fs::canonicalize(&notch)?))?;
-            Command::new(&notch).stdin(Stdio::null()).spawn()?;
-            ready(deadline, async || layers_present("hype-notch")).await
+            stop(Target::Exe(&fs::canonicalize(&notch)?), libc::SIGUSR1)?;
+            let mut start = Command::new(&notch).stdin(Stdio::null()).spawn()?;
+            ready(deadline, async || {
+                healthy(&mut start)?;
+                Ok(layers_present("hype-notch").unwrap_or(false))
+            })
+            .await
         }
         "wallpaper" => {
-            stop(Target::Name("awww-daemon"))?;
+            stop(Target::Name("awww-daemon"), libc::SIGTERM)?;
             wallpaper::run("wallpaper", &["init".into()]).await?;
-            Ok(true)
+            Ok(!pids(Target::Name("awww-daemon")).is_empty() || !wallpaper::configured())
         }
         "notifications" => {
             if pids(Target::Name("mako")).is_empty() {
@@ -263,7 +275,9 @@ async fn restart(name: &str) -> Result<bool> {
                 return Ok(false);
             }
             ready(deadline, async || {
-                name_owned("org.freedesktop.Notifications").await
+                Ok(name_owned("org.freedesktop.Notifications")
+                    .await
+                    .unwrap_or(false))
             })
             .await
         }
@@ -274,11 +288,14 @@ async fn restart(name: &str) -> Result<bool> {
                 .filter(|applet| installed(Path::new(applet)))
                 .collect();
             for applet in &applets {
-                stop(Target::Name(applet))?;
+                stop(Target::Name(applet), libc::SIGTERM)?;
+                drop(runtime::lock(
+                    &format!("hype-tray-{applet}.lock"),
+                    STOP_WAIT,
+                )?);
             }
-            // Retry: a stopped applet's children can hold its launch lock briefly.
+            helpers::start_tray_applets().await?;
             ready(deadline, async || {
-                helpers::start_tray_applets().await?;
                 Ok(applets
                     .iter()
                     .all(|applet| !pids(Target::Name(applet)).is_empty()))
@@ -302,10 +319,8 @@ async fn restart(name: &str) -> Result<bool> {
                 if unit_active("hypridle.service") || !pids(Target::Name("hypridle")).is_empty() {
                     return Ok(true);
                 }
-                match start.try_wait()? {
-                    Some(status) if !status.success() => Err(err("start-idle failed")),
-                    _ => Ok(false),
-                }
+                healthy(&mut start)?;
+                Ok(false)
             })
             .await
         }
@@ -364,6 +379,7 @@ async fn reload() -> Result<()> {
             let child = Command::new(&exe)
                 .args(["reload-desktop", name])
                 .stdin(Stdio::null())
+                .process_group(0)
                 .spawn();
             (*name, child)
         })
@@ -517,6 +533,14 @@ mod tests {
             .env("WAYLAND_DISPLAY", "hype-test-other")
             .spawn()
             .unwrap();
+        // posix_spawn returns before the kernel finishes exec and fills in the environment.
+        for pid in [ours.id(), other.id()] {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while fs::read(format!("/proc/{pid}/environ")).is_ok_and(|environ| environ.is_empty()) {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
         let sleep = fs::read_link(format!("/proc/{}/exe", ours.id())).unwrap();
         let (ours_pid, other_pid) = (ours.id() as i32, other.id() as i32);
         assert!(matches(Target::Name("sleep"), ours_pid));

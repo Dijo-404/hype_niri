@@ -58,7 +58,7 @@ impl Process {
         self.signal(libc::SIGKILL)
     }
 
-    fn signal(&self, signal: i32) -> std::io::Result<()> {
+    pub(crate) fn signal(&self, signal: i32) -> std::io::Result<()> {
         let sent = unsafe {
             libc::syscall(
                 libc::SYS_pidfd_send_signal,

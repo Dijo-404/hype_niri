@@ -455,7 +455,9 @@ class RuntimeFixture(unittest.TestCase):
     def set_unit(self, name, state):
         (self.root / name).write_text(state)
 
-    def isolated(self, script, *args, extra_env=None, input_text=None, status=0):
+    def isolated(
+        self, script, *args, extra_env=None, input_text=None, status=0, timeout=12
+    ):
         setup = """
 control() { "$HYPE_CONTROL_FIXTURE" "$@"; }
 wait_for() {
@@ -473,7 +475,7 @@ wait_for() {
             input=input_text,
             capture_output=True,
             text=True,
-            timeout=12,
+            timeout=timeout,
             check=False,
         )
         self.assertEqual(result.returncode, status, result.stdout + result.stderr)

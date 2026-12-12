@@ -21,9 +21,9 @@ def main():
     wtype = shutil.which("wtype")
     grim = shutil.which("grim") or str(prefix / "bin/grim")
     cargo = shutil.which("cargo") or str(Path.home() / ".cargo/bin/cargo")
-    if not all(Path(tool).is_file() for tool in (sway, grim, cargo)) or not wtype:
+    if not Path(sway).is_file() or not wtype or not Path(cargo).is_file():
         raise SystemExit(
-            "Install test-only Sway, grim, wtype and Cargo to run isolated GUI checks"
+            "Install test-only Sway, wtype and Cargo to run isolated GUI checks"
         )
     with tempfile.TemporaryDirectory(prefix="hype-native-protocol-") as temporary:
         root = Path(temporary)
@@ -66,7 +66,6 @@ def main():
             GTK_A11Y="none",
             GDK_BACKEND="wayland",
             GSK_RENDERER="cairo",
-            PATH=f"{Path(grim).parent}:{env['PATH']}",
             PULSE_SERVER=f"unix:{root / 'absent-pulse'}",
             LD_LIBRARY_PATH=f"{Path.home() / '.local/lib'}:{prefix / 'lib'}",
             PKG_CONFIG_PATH=f"{Path.home() / '.local/lib/pkgconfig'}:{prefix / 'lib/pkgconfig'}",
@@ -79,6 +78,8 @@ def main():
                 ),
             ),
         )
+        if not shutil.which("grim"):
+            env["PATH"] += f":{Path(grim).parent}"
         # Keep HOME only for Cargo's existing toolchain; all desktop XDG roots are private.
         bus = subprocess.Popen(
             [
@@ -152,6 +153,9 @@ def main():
                 if not cases:
                     raise RuntimeError("No GUI test matches HYPE_GUI_CASE")
                 for package, case in cases:
+                    if case.startswith("splash::") and not Path(grim).is_file():
+                        print(f"SKIP {case} (grim missing)", flush=True)
+                        continue
                     result = subprocess.run(
                         [
                             cargo,
