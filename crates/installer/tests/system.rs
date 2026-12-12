@@ -79,6 +79,8 @@ struct Calls {
     answer: String,
     unavailable: Vec<String>,
     interrupt: Option<&'static str>,
+    decline: bool,
+    prompts: Vec<String>,
     messages: Vec<String>,
 }
 
@@ -168,8 +170,10 @@ impl Runner for Fake {
         }
     }
 
-    fn confirm(&self, _: &str) -> Result<bool> {
-        Ok(true)
+    fn confirm(&self, prompt: &str) -> Result<bool> {
+        let mut calls = self.calls.borrow_mut();
+        calls.prompts.push(prompt.into());
+        Ok(!calls.decline)
     }
 
     fn confirm_explicit(&self, prompt: &str) -> Result<bool> {
@@ -373,6 +377,38 @@ impl Fixture {
 fn put(path: &Path, data: impl AsRef<[u8]>) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, data).unwrap();
+}
+
+fn crypt_disk(f: &Fixture, uuid: &str, discard: &str) {
+    let block = f.installer.system("/sys/block");
+    put(&block.join("dm-0/dm/uuid"), format!("{uuid}\n"));
+    put(&block.join("dm-0/dm/name"), "root\n");
+    put(
+        &block.join("dm-0/queue/discard_max_bytes"),
+        format!("{discard}\n"),
+    );
+    put(
+        &block.join("nvme1n1/queue/discard_max_bytes"),
+        "2199023255040\n",
+    );
+    put(&block.join("nvme1n1/nvme1n1p2/partition"), "2\n");
+    fs::create_dir_all(block.join("dm-0/slaves")).unwrap();
+    std::os::unix::fs::symlink(
+        "../../nvme1n1/nvme1n1p2",
+        block.join("dm-0/slaves/nvme1n1p2"),
+    )
+    .unwrap();
+}
+
+fn backups(f: &Fixture, path: &str) -> Vec<String> {
+    let file = f.installer.system(path);
+    let name = format!("{}.hype-niri-", file.file_name().unwrap().to_str().unwrap());
+    fs::read_dir(file.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.to_str().unwrap().contains(&name))
+        .map(|path| fs::read_to_string(path).unwrap())
+        .collect()
 }
 
 #[test]
@@ -1208,5 +1244,216 @@ fn core_selection_never_configures_installed_optional_services() {
         calls
             .iter()
             .any(|call| call.contains("NetworkManager.service"))
+    );
+}
+
+#[test]
+fn trim_allows_discards_where_the_boot_configuration_names_the_encrypted_disk() {
+    let mkinitcpio = Some("sudo mkinitcpio -P");
+    for (path, before, after, rebuild) in [
+        (
+            "/etc/kernel/cmdline",
+            "cryptdevice=UUID=abc:root root=/dev/mapper/root rw\n",
+            "cryptdevice=UUID=abc:root:allow-discards root=/dev/mapper/root rw\n",
+            mkinitcpio,
+        ),
+        (
+            "/etc/kernel/cmdline",
+            "quiet cryptdevice=/dev/nvme1n1p2:root:no-read-workqueue rw",
+            "quiet cryptdevice=/dev/nvme1n1p2:root:no-read-workqueue,allow-discards rw",
+            mkinitcpio,
+        ),
+        (
+            "/etc/kernel/cmdline",
+            "rd.luks.name=abc=root rd.luks.options=abc=timeout=0 root=/dev/mapper/root\n",
+            "rd.luks.name=abc=root rd.luks.options=abc=timeout=0,discard root=/dev/mapper/root\n",
+            mkinitcpio,
+        ),
+        (
+            "/etc/kernel/cmdline",
+            "rd.luks.uuid=abc root=/dev/mapper/root\n",
+            "rd.luks.uuid=abc root=/dev/mapper/root rd.luks.options=discard\n",
+            mkinitcpio,
+        ),
+        (
+            "/etc/default/grub",
+            "GRUB_CMDLINE_LINUX_DEFAULT=\"loglevel=3 quiet\"\nGRUB_CMDLINE_LINUX=\"cryptdevice=UUID=abc:root root=/dev/mapper/root\"\n",
+            "GRUB_CMDLINE_LINUX_DEFAULT=\"loglevel=3 quiet\"\nGRUB_CMDLINE_LINUX=\"cryptdevice=UUID=abc:root:allow-discards root=/dev/mapper/root\"\n",
+            Some("sudo grub-mkconfig -o /boot/grub/grub.cfg"),
+        ),
+        (
+            "/boot/loader/entries/arch.conf",
+            "title Arch Linux\nlinux /vmlinuz-linux\noptions  cryptdevice=UUID=abc:root root=/dev/mapper/root\n",
+            "title Arch Linux\nlinux /vmlinuz-linux\noptions  cryptdevice=UUID=abc:root:allow-discards root=/dev/mapper/root\n",
+            None,
+        ),
+        (
+            "/etc/crypttab.initramfs",
+            "# <name> <device> <password> <options>\nroot UUID=abc none luks\nswap UUID=def\n",
+            "# <name> <device> <password> <options>\nroot UUID=abc none luks,discard\nswap UUID=def none discard\n",
+            mkinitcpio,
+        ),
+    ] {
+        let f = Fixture::new();
+        crypt_disk(&f, "CRYPT-LUKS2-abc-root", "0");
+        put(&f.installer.system(path), before);
+        put(&f.installer.system("/boot/grub/grub.cfg"), "");
+        f.installer.setup_trim().unwrap();
+        assert_eq!(
+            fs::read_to_string(f.installer.system(path)).unwrap(),
+            after,
+            "{path}"
+        );
+        assert_eq!(backups(&f, path), [before]);
+        let log = f.log();
+        assert!(log.contains(&"sudo systemctl enable fstrim.timer".into()));
+        assert!(!log.iter().any(|call| call.contains("--now fstrim")));
+        let rebuilds: Vec<_> = log
+            .iter()
+            .filter(|call| call.contains("mkinitcpio") || call.contains("grub-mkconfig"))
+            .collect();
+        assert_eq!(rebuilds, rebuild.iter().collect::<Vec<_>>(), "{path}");
+        let prompts = f.calls.borrow().prompts.clone();
+        assert!(prompts[0].contains("which blocks are free, not their contents"));
+        assert!(f.messages().iter().any(|line| line.contains("next reboot")));
+
+        f.calls.borrow_mut().log.clear();
+        f.installer.setup_trim().unwrap();
+        assert_eq!(fs::read_to_string(f.installer.system(path)).unwrap(), after);
+        assert_eq!(backups(&f, path).len(), 1);
+        assert_eq!(f.calls.borrow().prompts.len(), 1);
+        assert!(
+            !f.log()
+                .iter()
+                .any(|call| call.contains("mkinitcpio") || call.contains("grub-mkconfig"))
+        );
+    }
+}
+
+#[test]
+fn trim_leaves_grub_alone_when_the_kernel_cmdline_carries_the_encryption_options() {
+    let f = Fixture::new();
+    crypt_disk(&f, "CRYPT-LUKS2-abc-root", "0");
+    let grub = "GRUB_CMDLINE_LINUX=\"cryptdevice=UUID=abc:root\"\n";
+    put(&f.installer.system("/etc/default/grub"), grub);
+    put(&f.installer.system("/boot/grub/grub.cfg"), "");
+    put(
+        &f.installer.system("/etc/kernel/cmdline"),
+        "cryptdevice=UUID=abc:root root=/dev/mapper/root\n",
+    );
+    f.installer.setup_trim().unwrap();
+    assert_eq!(
+        fs::read_to_string(f.installer.system("/etc/default/grub")).unwrap(),
+        grub
+    );
+    assert!(backups(&f, "/etc/default/grub").is_empty());
+    assert!(!f.log().iter().any(|call| call.contains("grub-mkconfig")));
+    assert!(f.log().contains(&"sudo mkinitcpio -P".into()));
+}
+
+#[test]
+fn trim_changes_nothing_when_no_encrypted_disk_blocks_discards() {
+    let cmdline = "cryptdevice=UUID=abc:root root=/dev/mapper/root\n";
+    for (uuid, discard, disk) in [
+        ("", "", "2199023255040"),
+        ("CRYPT-LUKS2-abc-root", "2199023255040", "2199023255040"),
+        ("LVM-abc", "0", "2199023255040"),
+        ("CRYPT-LUKS2-abc-root", "0", "0"),
+    ] {
+        let f = Fixture::new();
+        if !uuid.is_empty() {
+            crypt_disk(&f, uuid, discard);
+            put(
+                &f.installer
+                    .system("/sys/block/nvme1n1/queue/discard_max_bytes"),
+                disk,
+            );
+        }
+        put(&f.installer.system("/etc/kernel/cmdline"), cmdline);
+        f.installer.setup_trim().unwrap();
+        assert_eq!(
+            fs::read_to_string(f.installer.system("/etc/kernel/cmdline")).unwrap(),
+            cmdline
+        );
+        assert!(f.calls.borrow().prompts.is_empty());
+        assert_eq!(
+            f.log(),
+            [
+                "systemctl list-unit-files fstrim.timer --no-legend",
+                "systemctl list-unit-files fstrim.timer --no-legend",
+                "sudo systemctl enable fstrim.timer",
+            ]
+        );
+    }
+}
+
+#[test]
+fn declined_trim_keeps_the_boot_configuration() {
+    let f = Fixture::new();
+    crypt_disk(&f, "CRYPT-LUKS2-abc-root", "0");
+    let cmdline = "cryptdevice=UUID=abc:root root=/dev/mapper/root\n";
+    put(&f.installer.system("/etc/kernel/cmdline"), cmdline);
+    f.calls.borrow_mut().decline = true;
+    f.installer.setup_trim().unwrap();
+    assert_eq!(
+        fs::read_to_string(f.installer.system("/etc/kernel/cmdline")).unwrap(),
+        cmdline
+    );
+    assert!(backups(&f, "/etc/kernel/cmdline").is_empty());
+    assert!(!f.log().iter().any(|call| call.contains("mkinitcpio")));
+    assert!(f.messages().iter().any(|line| line == "TRIM setup skipped"));
+}
+
+#[test]
+fn trim_without_a_known_boot_configuration_prints_the_cryptsetup_command() {
+    let f = Fixture::new();
+    crypt_disk(&f, "CRYPT-LUKS2-abc-root", "0");
+    f.override_call(
+        "systemctl list-unit-files fstrim.timer --no-legend",
+        &[(0, "")],
+    );
+    f.installer.setup_trim().unwrap();
+    assert!(f.log().iter().all(|call| !call.starts_with("sudo")));
+    assert!(f.calls.borrow().prompts.is_empty());
+    assert!(f.messages().iter().any(|line| {
+        line.contains("sudo cryptsetup --allow-discards --persistent refresh root")
+            && line.contains("passphrase")
+    }));
+}
+
+#[test]
+fn trim_rebuild_failure_warns_without_stopping_the_system_phase() {
+    let mut f = Fixture::new();
+    f.prepare_system();
+    crypt_disk(&f, "CRYPT-LUKS2-abc-root", "0");
+    put(
+        &f.installer.system("/etc/kernel/cmdline"),
+        "cryptdevice=UUID=abc:root\n",
+    );
+    f.override_call("sudo mkinitcpio -P", &[(1, "")]);
+    f.installer.setup_system().unwrap();
+    assert!(
+        f.messages()
+            .iter()
+            .any(|line| line.contains("TRIM setup is incomplete"))
+    );
+    assert!(
+        f.log()
+            .contains(&"sudo systemctl enable --now NetworkManager.service".into())
+    );
+}
+
+#[test]
+fn validation_reports_trim_state_without_failing() {
+    let mut f = Fixture::new();
+    crypt_disk(&f, "CRYPT-LUKS2-abc-root", "0");
+    f.override_call("systemctl is-enabled --quiet fstrim.timer", &[(1, "")]);
+    let _ = f.installer.validate();
+    let messages = f.messages();
+    assert!(messages.contains(&"fstrim.timer disabled".into()));
+    assert!(
+        messages
+            .iter()
+            .any(|line| line.contains("root blocks TRIM"))
     );
 }

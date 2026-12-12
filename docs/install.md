@@ -298,6 +298,28 @@ systemctl --user show session.slice -p MemoryLow
 
 To undo the tuning, delete the files and reboot.
 
+#### SSD TRIM
+
+The system phase enables `fstrim.timer`, which trims mounted filesystems once a week. It enables the timer but does not start a trim.
+
+dm-crypt blocks TRIM unless the boot configuration allows it. When an encrypted disk blocks TRIM on an SSD that supports it, the installer asks before allowing TRIM. The answer defaults to Yes. TRIM keeps the SSD fast. Someone holding the disk can see which blocks are free, but not their contents.
+
+The installer edits the first of these files that names the encrypted disk:
+
+1. `/etc/kernel/cmdline`, which mkinitcpio embeds in unified kernel images. It adds `allow-discards` to the `cryptdevice=` options, or `rd.luks.options=discard` for `rd.luks.*`. Then it runs `sudo mkinitcpio -P`.
+2. `GRUB_CMDLINE_LINUX` or `GRUB_CMDLINE_LINUX_DEFAULT` in `/etc/default/grub`, with the same change. Then it runs `sudo grub-mkconfig -o /boot/grub/grub.cfg`.
+3. The `options` lines of systemd-boot entries in `/boot/loader/entries/`.
+
+It also adds `discard` to the options column of `/etc/crypttab.initramfs` and runs `sudo mkinitcpio -P`. Each changed file keeps a copy next to it, named `<file>.hype-niri-<seconds>.bak`. TRIM starts after the next reboot. When no file names the disk, the installer prints this command for LUKS2 disks. The command asks for the disk passphrase:
+
+```bash
+sudo cryptsetup --allow-discards --persistent refresh root
+```
+
+After the reboot, `lsblk --discard` shows a non-zero `DISC-MAX` for the encrypted disk.
+
+To undo, restore the `.bak` copy, run the same rebuild command and reboot. For the `cryptsetup` method, run the command again without `--allow-discards`. Run `sudo systemctl disable fstrim.timer` to stop the weekly trim.
+
 ### 6. Shell Setup
 
 `fzf-tab` is installed from `packages/core.txt`; no manual plugin clone is needed.
@@ -377,11 +399,11 @@ This version requires a NetworkManager-managed Wi-Fi or Ethernet default IPv4 ro
 
 The installer detects NVIDIA GPUs after installing packages and picks a driver by PCI device ID:
 
-| Device ID | Generation | Result |
-| --- | --- | --- |
-| `0x1E00` and above | Turing and newer (GTX 16, RTX 20 onwards) | `nvidia-open-dkms`, `nvidia-utils`, `libva-nvidia-driver` |
-| `0x1340` to `0x1DFF` | Maxwell, Pascal, Volta | `nvidia-580xx-dkms`, `nvidia-580xx-utils` (AUR) |
-| Below `0x1340` | Kepler and older | Keeps the open-source `nouveau` driver |
+| Device ID            | Generation                                | Result                                                    |
+| -------------------- | ----------------------------------------- | --------------------------------------------------------- |
+| `0x1E00` and above   | Turing and newer (GTX 16, RTX 20 onwards) | `nvidia-open-dkms`, `nvidia-utils`, `libva-nvidia-driver` |
+| `0x1340` to `0x1DFF` | Maxwell, Pascal, Volta                    | `nvidia-580xx-dkms`, `nvidia-580xx-utils` (AUR)           |
+| Below `0x1340`       | Kepler and older                          | Keeps the open-source `nouveau` driver                    |
 
 The 580xx path has not been tested on real hardware.
 
