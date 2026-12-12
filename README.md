@@ -185,8 +185,10 @@ output "DP-1" {
 | `~/.config/hype-niri/optional-groups`            | Selected extras                                                                                                                          |
 | `~/.config/scripts/`                             | Installed desktop binaries and compatibility links                                                                                       |
 | `~/.local/state/niri/current_wallpaper`          | Symlink to the selected wallpaper by default                                                                                             |
+| `~/.local/state/niri/lock_wallpaper`             | Symlink hyprlock reads: a lock-sized JPEG copy of the wallpaper in `lock_cache/`, or the wallpaper itself                                |
 | `~/.local/state/hype-niri-clipboard/history.bin` | Private clipboard history by default                                                                                                     |
-| `~/.cache/hype-niri/cargo-target/`               | Reusable Cargo build artifacts                                                                                                           |
+| `~/.cache/hype-niri/cargo-target/`               | Reusable Cargo build artifacts, shared with `install.sh` and cleared when the Rust toolchain changes                                     |
+| `~/.cache/hype-niri/flow-target/`                | Reusable Hype Flow build artifacts                                                                                                       |
 
 ## Privacy and safety
 
@@ -206,7 +208,7 @@ flowchart LR
     D -->|"Wayland, Niri IPC, and D-Bus"| E["Desktop services"]
 ```
 
-`hype-control` handles desktop actions. `hype-status` streams temperature and hotspot state to Waybar. A single GTK4 layer-shell process renders the notch on each active display and follows GTK's reduced-motion setting. Cargo pins the Niri configuration decoder to Niri 26.04 and the wallpaper client protocol to awww 0.12.1.
+`hype-control` handles desktop actions and dialogs. `hype-status` is the GTK-free headless binary: it streams temperature and hotspot state to Waybar, runs the clipboard and power-profile watchers and the Caffeine holder, and handles volume, microphone, brightness and media keys, so these start in a few milliseconds. A single GTK4 layer-shell process renders the notch on each active display and follows GTK's reduced-motion setting. Cargo pins the Niri configuration decoder to Niri 26.04 and the wallpaper client protocol to awww 0.12.1.
 
 ## Tech stack
 

@@ -46,7 +46,7 @@ class RuntimeTests(RuntimeFixture):
         self.control("start-idle")
         expected = [
             "env --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SESSION_ID NIRI_SOCKET",
-            "systemctl --user restart hypridle.service",
+            "systemctl --user start hypridle.service",
         ]
         self.assertEqual(self.log.read_text().splitlines(), expected)
         self.control("start-idle", extra_env={"FIXTURE_RESTART_STATUS": "1"})

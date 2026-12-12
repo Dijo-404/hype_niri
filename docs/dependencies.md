@@ -78,7 +78,7 @@ Package managers, Cargo, Git, sudo/Polkit elevation, authoritative configuration
 
 The `hype-flow` group builds a pinned upstream revision and uses Hype Flow's setup command to validate and publish its Niri shortcuts and background startup entry. Rust startup commands export the session environment before starting Hypridle. The generic `menu-toggle` command remains for custom and legacy callers. Default menus use native GTK dialogs.
 
-Waybar runs the headless `hype-status` binary for hotspot and temperature. Hotspot follows NetworkManager events. Temperature keeps the existing sensor selection and samples every five seconds, emitting only changes.
+Waybar, the watcher services and the volume, brightness and media keys run the headless `hype-status` binary, which loads no GTK widget code. Hotspot follows NetworkManager events. Temperature keeps the existing sensor selection and samples every five seconds, emitting only changes.
 
 ## Library maintenance and compatibility
 

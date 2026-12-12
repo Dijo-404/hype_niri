@@ -228,7 +228,7 @@ Hardware without Performance support falls back to Balanced. Manual Waybar selec
 systemctl --user status hype-auto-power-profile.service
 ```
 
-With `docker` selected, Docker starts on demand through `docker.socket`; an existing service with running containers is preserved. WirePlumber handles headphone routing and suspends idle audio devices after five seconds. The installer removes the old audio-jack unit only when its expected script is missing, and excludes dependency/cache directories from file indexing while retaining existing exclusions.
+With `docker` selected, Docker starts on demand through `docker.socket`; an existing service with running containers is preserved. WirePlumber handles headphone routing and suspends idle audio devices after five seconds. The installer removes the old audio-jack unit only when its expected script is missing, excludes dependency/cache directories from file indexing while retaining existing exclusions, and masks the resident localsearch indexer once (a later `systemctl --user unmask localsearch-3.service` stays in place).
 
 #### Memory pressure protection (systemd-oomd)
 
@@ -419,7 +419,7 @@ yay -Syu --aur
 - **Learn the Controls**: Check out [keys.md](keys.md) to learn how to navigate the Niri compositor.
 - **User Directories**: The installer sets the XDG user directories to lowercase names (`~/desktop`, `~/documents`, `~/downloads`, `~/music`, `~/pictures`, `~/projects`, `~/public`, `~/templates`, `~/videos`). Existing capitalised folders are renamed when the lowercase folder does not exist yet.
 - **Wallpapers**: The native wallpaper controller looks inside `~/pictures/wallpapers/`. Use `Super+Shift+W` to select one; the selected wallpaper is saved in `~/.local/state/niri/current_wallpaper` and restored after lock, sleep, reboot, and shutdown.
-- **Lock Screen**: `Super+L` locks via hyprlock and uses the saved wallpaper pointer from `~/.local/state/niri/current_wallpaper`.
+- **Lock Screen**: `Super+L` locks via hyprlock. It reads `~/.local/state/niri/lock_wallpaper`, a lock-sized copy of the saved wallpaper with the same framing.
 - **Firewall / WARP / Stealth**: If you skipped step 7, use the relevant commands above later. Stealth remains off until `stealth-start`.
 
 ## Troubleshooting

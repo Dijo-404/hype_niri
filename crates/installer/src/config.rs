@@ -103,7 +103,8 @@ const WAYBAR_COMPATIBILITY: &[&str] = &[
     "temperature-control",
     "volume-control",
 ];
-const WAYBAR_CONNECTIVITY: &str = "\"modules\": [\"custom/hotspot\", \"tray\", \"bluetooth\"]";
+// The installer adds the Bluetooth and Stealth modules for the groups the user selected.
+const WAYBAR_CONNECTIVITY: &str = "\"modules\": [\"custom/hotspot\", \"tray\"]";
 
 impl Installer {
     fn managed_directory(&self) -> Result<PathBuf> {
@@ -509,7 +510,10 @@ impl Installer {
                 "waybar" => {
                     let path = staged.join("config.jsonc");
                     let contents = fs::read_to_string(&path)?;
-                    let mut modules = vec!["\"custom/hotspot\"", "\"tray\"", "\"bluetooth\""];
+                    let mut modules = vec!["\"custom/hotspot\"", "\"tray\""];
+                    if self.selected("bluetooth") {
+                        modules.push("\"bluetooth\"");
+                    }
                     if self.selected("stealth") {
                         modules.push("\"image#stealth\"");
                     }

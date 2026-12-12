@@ -209,7 +209,7 @@ fn fixture(fake: Fake) -> (TempDir, Installer, Rc<Fake>) {
         ("config/niri/config.kdl", "new Niri configuration"),
         (
             "config/waybar/config.jsonc",
-            "{\"modules\": [\"custom/hotspot\", \"tray\", \"bluetooth\"]}",
+            "{\"modules\": [\"custom/hotspot\", \"tray\"]}",
         ),
         (
             "system/systemd/user/hype-auto-power-profile.service",

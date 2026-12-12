@@ -138,7 +138,8 @@ async fn ensure_locked(conn: &gio::DBusConnection) -> Result<()> {
         return Ok(());
     }
     let mut spawned = spawn_locker(true).await?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    // Stay under logind's InhibitDelayMaxSec=15 so suspend waits for the lock, not the cap.
+    let deadline = Instant::now() + Duration::from_secs(12);
     loop {
         if ready(locked_hint(conn).await?, locker_running()) {
             return Ok(());

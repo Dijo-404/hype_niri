@@ -125,7 +125,7 @@
 
   "group/connectivity": {
     "orientation": "horizontal",
-    "modules": ["custom/hotspot", "tray", "bluetooth"]
+    "modules": ["custom/hotspot", "tray"]
   },
   "custom/hotspot": {
     "exec": "~/.config/scripts/hype-status hotspot",
