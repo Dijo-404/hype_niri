@@ -65,6 +65,7 @@ browser-firefox editor-neovim bluetooth
 | `shell-extras`, `theme-extras`                                | Additional terminal tools, prompt and theme packages                                             |
 | `compatibility`                                               | XWayland, Qt, additional audio/filesystem/archive compatibility tools                            |
 | `hardware-intel`                                              | Intel-specific media and Vulkan drivers                                                          |
+| `hardware-nvidia`                                             | Detects NVIDIA GPUs and installs the matching driver, see [NVIDIA](install.md#nvidia-drivers)    |
 
 Selections are recorded in `~/.config/hype-niri/optional-groups`. Missing or empty state means core only. Merely having Docker, Bluetooth or WARP installed does not select their setup during a full install. The tray starts Bluetooth/WARP applets only for their selected groups; Waybar polls WARP/Stealth only for selected integrations.
 
