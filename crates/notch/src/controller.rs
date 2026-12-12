@@ -561,10 +561,11 @@ impl Controller {
         levels[63] = state.level;
         drop(levels);
         let level_only = self.flow.borrow().same_but_level(&state);
+        let visible = state.visible;
         *self.flow.borrow_mut() = state;
         for view in self.views.borrow().iter() {
             if level_only {
-                view.flow_meter.queue_draw();
+                view.refresh_flow_level(visible);
             } else {
                 view.refresh_flow();
             }
