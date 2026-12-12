@@ -1,6 +1,7 @@
 //! Wallpaper state and awww 0.12.1 IPC; no CLI image/control subprocesses.
-use crate::{Result, err, runtime};
+use crate::{Result, err, runtime, scope};
 use awww_common::{
+    cache,
     compression::Compressor,
     ipc::{
         self, Answer, BgInfo, Coord, ImageRequestBuilder, ImgSend, IpcSocket, Nanos, PixelFormat,
@@ -8,7 +9,8 @@ use awww_common::{
     },
 };
 use image::{
-    AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat, ImageReader, imageops::FilterType,
+    AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat, ImageReader,
+    codecs::jpeg::JpegEncoder, imageops::FilterType, metadata::Orientation,
 };
 use rand::Rng;
 use sha2::{Digest, Sha256};
@@ -18,7 +20,7 @@ use std::{
     io::Cursor,
     num::NonZeroU8,
     os::{
-        fd::OwnedFd,
+        fd::{AsRawFd, OwnedFd},
         unix::{ffi::OsStrExt, fs::symlink},
     },
     path::{Path, PathBuf},
@@ -37,6 +39,12 @@ fn wallpaper_dir() -> Result<PathBuf> {
 }
 fn current_link() -> PathBuf {
     runtime::state_dir().join("niri/current_wallpaper")
+}
+fn lock_link() -> PathBuf {
+    runtime::state_dir().join("niri/lock_wallpaper")
+}
+fn lock_cache(lock: &Path) -> PathBuf {
+    lock.with_file_name("lock_cache")
 }
 fn collect_images(dir: &Path, images: &mut Vec<PathBuf>) -> Result<()> {
     if !dir.is_dir() {
@@ -98,15 +106,15 @@ fn ensure(link: &Path, dir: &Path) -> Result<()> {
     };
     update_link(link, &first, |_| Ok(true))
 }
-fn decode(path: &Path) -> Result<DynamicImage> {
+fn decode(path: &Path) -> Result<(DynamicImage, Orientation)> {
     let reader = ImageReader::open(path)?.with_guessed_format()?;
     let mut decoder = reader.into_decoder()?;
     let orientation = decoder.orientation()?;
     let mut image = DynamicImage::from_decoder(decoder)?;
     image.apply_orientation(orientation);
-    Ok(image)
+    Ok((image, orientation))
 }
-fn thumbnail_name(path: &Path) -> Result<String> {
+fn source_hash(path: &Path) -> Result<String> {
     let metadata = fs::metadata(path)?;
     let modified = metadata
         .modified()?
@@ -117,7 +125,10 @@ fn thumbnail_name(path: &Path) -> Result<String> {
     hash.update([0]);
     hash.update(modified.as_nanos().to_ne_bytes());
     hash.update(metadata.len().to_ne_bytes());
-    Ok(format!("{:x}.png", hash.finalize()))
+    Ok(format!("{:x}", hash.finalize()))
+}
+fn thumbnail_name(path: &Path) -> Result<String> {
+    Ok(format!("{}.png", source_hash(path)?))
 }
 fn prune_thumbnails(cache: &Path, images: &[PathBuf]) -> Result<()> {
     let keep: HashSet<_> = images
@@ -150,7 +161,7 @@ fn thumbnail(path: &Path, cache: &Path) -> Result<PathBuf> {
         return Ok(destination);
     }
     fs::create_dir_all(cache)?;
-    let image = decode(path)?.thumbnail(256, 256);
+    let image = decode(path)?.0.thumbnail(256, 256);
     let mut encoded = Cursor::new(Vec::new());
     image.write_to(&mut encoded, ImageFormat::Png)?;
     runtime::atomic_write(&destination, encoded.get_ref())?;
@@ -174,22 +185,16 @@ fn socket_path() -> PathBuf {
     name.push("-awww-daemon.sock");
     runtime.join(name)
 }
-fn connect_at(path: &Path) -> Result<IpcSocket> {
-    let stream = crate::ipc::connect_timeout(path, Duration::from_secs(5))?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-    let fd: OwnedFd = stream.into();
-    Ok(IpcSocket::new(fd))
-}
 fn daemon_ready() -> Result<bool> {
-    match request_at(&socket_path(), RequestSend::Ping)? {
+    match request_at(&socket_path(), RequestSend::Ping, Duration::from_secs(5))? {
         Answer::Ping(ready) => Ok(ready),
         _ => Err(err("awww returned an invalid readiness response")),
     }
 }
-fn ensure_daemon() -> Result<()> {
+/// Starts awww-daemon unless it already runs. Returns whether this call started it.
+async fn ensure_daemon() -> Result<bool> {
     let mut child = match daemon_ready() {
-        Ok(true) => return Ok(()),
+        Ok(true) => return Ok(false),
         Ok(false) => None,
         Err(error)
             if error.downcast_ref::<std::io::Error>().is_some_and(|e| {
@@ -199,21 +204,20 @@ fn ensure_daemon() -> Result<()> {
                 )
             }) =>
         {
-            Some(
-                Command::new("awww-daemon")
-                    .args(["--format", "xrgb"])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()?,
-            )
+            let child = Command::new("awww-daemon")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?;
+            scope::adopt_in(child.id(), "awww-daemon", scope::Slice::Session).await;
+            Some(child)
         }
         Err(error) => return Err(error),
     };
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
         if daemon_ready().unwrap_or(false) {
-            return Ok(());
+            return Ok(child.is_some());
         }
         if let Some(child) = child.as_mut()
             && let Some(status) = child.try_wait()?
@@ -224,9 +228,33 @@ fn ensure_daemon() -> Result<()> {
     }
     Err(err("awww-daemon did not become ready"))
 }
-fn request_at(socket: &Path, request: RequestSend) -> Result<Answer> {
-    let socket = connect_at(socket)?;
+/// Makes sure awww-daemon runs. Returns whether this call started it, and its outputs.
+async fn daemon() -> Result<(bool, Box<[BgInfo]>)> {
+    let started = ensure_daemon().await?;
+    Ok((started, outputs(Duration::from_secs(5))?))
+}
+fn outputs(timeout: Duration) -> Result<Box<[BgInfo]>> {
+    match request_at(&socket_path(), RequestSend::Query, timeout)? {
+        Answer::Info(outputs) => Ok(outputs),
+        _ => Err(err("awww returned an invalid output query response")),
+    }
+}
+fn request_at(socket: &Path, request: RequestSend, timeout: Duration) -> Result<Answer> {
+    let stream = crate::ipc::connect_timeout(socket, timeout)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    let mut answer = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let socket = IpcSocket::new(OwnedFd::from(stream));
     request.send(&socket).map_err(|e| err(e.to_string()))?;
+    // awww's client panics when its read times out, so wait for the answer here.
+    let millis = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+    if unsafe { libc::poll(&mut answer, 1, millis) } != 1 {
+        return Err(err("awww did not answer in time"));
+    }
     Ok(Answer::receive(
         socket.recv().map_err(|e| err(e.to_string()))?,
     ))
@@ -405,10 +433,10 @@ fn group_outputs(outputs: &[BgInfo]) -> Vec<OutputGroup> {
 
 fn build_request(
     path: &Path,
+    image: &DynamicImage,
     outputs: &[BgInfo],
     animate: bool,
-) -> Result<awww_common::mmap::Mmap> {
-    let path = path.canonicalize()?;
+) -> Result<(awww_common::mmap::Mmap, bool)> {
     let path_string = path
         .to_str()
         .ok_or_else(|| err("awww requires UTF-8 image paths"))?
@@ -416,15 +444,15 @@ fn build_request(
     if outputs.len() > u8::MAX as usize {
         return Err(err("Too many wallpaper outputs"));
     }
-    let image = decode(&path)?;
     let mut budget = MAX_ANIMATION_WORK_BYTES;
     let groups = group_outputs(outputs);
     let mut prepared = Vec::with_capacity(groups.len());
     for group in groups {
         check_output_dimensions(group.dim)?;
-        let animation = animation(&path, group.dim, group.format, &mut budget)?;
+        let animation = animation(path, group.dim, group.format, &mut budget)?;
         prepared.push((group, animation));
     }
+    let animated = prepared.iter().any(|(_, animation)| animation.is_some());
     let mut builder = ImageRequestBuilder::new(transition(animate))?;
     for (OutputGroup { dim, format, names }, animation) in prepared {
         builder.push(
@@ -432,7 +460,7 @@ fn build_request(
                 path: path_string.clone(),
                 dim,
                 format,
-                img: pixels(&image, dim, format)?,
+                img: pixels(image, dim, format)?,
             },
             "",
             "crop",
@@ -442,23 +470,191 @@ fn build_request(
             animation,
         );
     }
-    Ok(builder.build())
+    Ok((builder.build(), animated))
 }
-fn apply(path: &Path, animate: bool) -> Result<bool> {
-    ensure_daemon()?;
-    let socket = socket_path();
-    let outputs = match request_at(&socket, RequestSend::Query)? {
-        Answer::Info(outputs) => outputs,
-        _ => return Err(err("awww returned an invalid output query response")),
+/// The smallest size that keeps the source's aspect ratio and still covers every output at
+/// full resolution, or None when that does not drop at least a quarter of the source's pixels.
+fn lock_size((width, height): (u32, u32), outputs: &[BgInfo]) -> Option<(u32, u32)> {
+    // The output edge that needs the largest scale, as the fraction output / source.
+    let (num, den) = outputs
+        .iter()
+        .flat_map(|output| {
+            let (w, h) = output.real_dim();
+            [(w, width), (h, height)]
+        })
+        .map(|(edge, side)| (u64::from(edge), u64::from(side)))
+        .max_by(|a, b| (a.0 * b.1).cmp(&(b.0 * a.1)))?;
+    if num >= den {
+        return None;
+    }
+    // num < den, so each scaled side fits in u32.
+    let scale = |side: u32| (u64::from(side) * num).div_ceil(den) as u32;
+    let (w, h) = (scale(width), scale(height));
+    // A barely smaller copy saves little decoding and would turn a lossless source lossy.
+    (u64::from(w) * u64::from(h) * 4 <= u64::from(width) * u64::from(height) * 3).then_some((w, h))
+}
+/// Where the lock screen reads `source` from: a downscaled JPEG copy when `copy` allows one
+/// and the source is larger than every output needs, otherwise the source itself.
+fn lock_target(
+    lock: &Path,
+    source: &Path,
+    dim: (u32, u32),
+    copy: bool,
+    outputs: &[BgInfo],
+) -> Result<(PathBuf, Option<(u32, u32)>)> {
+    match lock_size(dim, outputs).filter(|_| copy) {
+        Some((w, h)) => Ok((
+            lock_cache(lock).join(format!("{}-{w}x{h}.jpg", source_hash(source)?)),
+            Some((w, h)),
+        )),
+        None => Ok((source.to_owned(), None)),
+    }
+}
+fn points_to(link: &Path, target: &Path) -> bool {
+    link.canonicalize()
+        .is_ok_and(|link| target.canonicalize().is_ok_and(|target| link == target))
+}
+/// Points the lock screen at a copy of `source` that is only as large as the outputs need,
+/// so hyprlock does not decode the full image on every lock. hyprlock still cover-crops it
+/// per output, so the framing stays the same. Without `copy` it points at `source` itself.
+fn update_lock(
+    lock: &Path,
+    source: &Path,
+    image: &DynamicImage,
+    outputs: &[BgInfo],
+    copy: bool,
+) -> Result<()> {
+    let dim = (image.width(), image.height());
+    let (target, size) = lock_target(lock, source, dim, copy, outputs)?;
+    if points_to(lock, &target) {
+        return Ok(());
+    }
+    if let Some((width, height)) = size {
+        let copy = image.resize_exact(width, height, FilterType::Lanczos3);
+        let mut jpeg = Vec::new();
+        JpegEncoder::new_with_quality(&mut jpeg, 95).encode_image(&copy.into_rgb8())?;
+        runtime::atomic_write(&target, &jpeg)?;
+    }
+    // A lock starting now may have resolved the old link already, so its copy stays one
+    // more generation.
+    let previous = fs::read_link(lock).ok();
+    update_link(lock, &target, |_| Ok(true))?;
+    if let Ok(entries) = fs::read_dir(lock_cache(lock)) {
+        for path in entries.flatten().map(|entry| entry.path()) {
+            if path != target && previous.as_deref().and_then(Path::file_name) != path.file_name() {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+    Ok(())
+}
+/// Keeps the lock screen path resolving to the current wallpaper without decoding it. A
+/// missing, dangling or stale link, or a copy smaller than one of `outputs`, points at the
+/// source itself until the next apply.
+fn ensure_lock(
+    lock: &Path,
+    current: &Path,
+    outputs: impl FnOnce() -> Option<Box<[BgInfo]>>,
+) -> Result<()> {
+    let Ok(source) = current.canonicalize() else {
+        return Ok(());
     };
+    let copy = format!("{}-", source_hash(&source)?);
+    let valid = lock.canonicalize().is_ok_and(|target| {
+        if target == source {
+            return true;
+        }
+        let Some((width, height)) = target
+            .file_name()
+            .and_then(|name| name.to_str()?.strip_prefix(&copy)?.strip_suffix(".jpg"))
+            .and_then(|size| size.split_once('x'))
+            .and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)))
+        else {
+            return false;
+        };
+        // A monitor plugged in since the last apply can need more pixels than the copy has.
+        target.is_file()
+            && outputs().is_none_or(|outputs| {
+                outputs.iter().all(|output| {
+                    let (w, h) = output.real_dim();
+                    w <= width && h <= height
+                })
+            })
+    });
+    if !valid {
+        update_link(lock, &source, |_| Ok(true))?;
+    }
+    Ok(())
+}
+fn cached_image(output: &str) -> Option<String> {
+    let data = cache::read_cache_file(output).ok()?;
+    let entry = cache::get_previous_image_cache(output, "", &data).ok()??;
+    Some(entry.img_path.to_owned())
+}
+/// Whether a daemon that just started restores `source` on every output from awww's cache,
+/// and the lock screen copy is already current. Applying it again would only add a second
+/// full decode at login.
+fn restored_from_cache(
+    source: &Path,
+    outputs: &[BgInfo],
+    lock: &Path,
+    cached: impl Fn(&str) -> Option<String>,
+) -> bool {
+    // awww restores with `sh -c "awww img ... '<path>'"`, which a quote in the path breaks.
+    let Some(path) = source.to_str().filter(|path| !path.contains('\'')) else {
+        return false;
+    };
+    if !outputs
+        .iter()
+        .all(|output| cached(&output.name).as_deref() == Some(path))
+    {
+        return false;
+    }
+    let Some(mut decoder) = ImageReader::open(source)
+        .ok()
+        .and_then(|reader| reader.with_guessed_format().ok())
+        .and_then(|reader| reader.into_decoder().ok())
+    else {
+        return false;
+    };
+    // awww's restore client ignores EXIF orientation.
+    if !matches!(decoder.orientation(), Ok(Orientation::NoTransforms)) {
+        return false;
+    }
+    let copy = !decoder.color_type().has_alpha();
+    lock_target(lock, source, decoder.dimensions(), copy, outputs)
+        .is_ok_and(|(target, _)| points_to(lock, &target))
+}
+/// A JPEG copy drops alpha and animation, and bakes in the EXIF rotation that hyprlock
+/// ignores, so those sources keep the original file.
+fn lock_copy_allowed(alpha: bool, orientation: Orientation, animated: bool) -> bool {
+    !alpha && !animated && orientation == Orientation::NoTransforms
+}
+fn apply(path: &Path, outputs: &[BgInfo], animate: bool) -> Result<bool> {
     if outputs.is_empty() {
         return Ok(false);
     }
-    let request = build_request(path, &outputs, animate)?;
-    match request_at(&socket, RequestSend::Img(request))? {
-        Answer::Ok => Ok(true),
-        _ => Err(err("awww did not accept the wallpaper")),
+    let path = path.canonicalize()?;
+    let (image, orientation) = decode(&path)?;
+    let (request, animated) = build_request(&path, &image, outputs, animate)?;
+    if !matches!(
+        request_at(
+            &socket_path(),
+            RequestSend::Img(request),
+            Duration::from_secs(5)
+        )?,
+        Answer::Ok
+    ) {
+        return Err(err("awww did not accept the wallpaper"));
     }
+    let copy = lock_copy_allowed(image.color().has_alpha(), orientation, animated);
+    let lock = lock_link();
+    if let Err(error) = update_lock(&lock, &path, &image, outputs, copy) {
+        eprintln!("Lock screen wallpaper copy failed: {error}");
+        // hyprlock can still decode the full image.
+        let _ = update_link(&lock, &path, |_| Ok(true));
+    }
+    Ok(true)
 }
 pub async fn run(command: &str, args: &[String]) -> Result<()> {
     if command != "wallpaper" {
@@ -473,19 +669,34 @@ pub async fn run(command: &str, args: &[String]) -> Result<()> {
     match action {
         "ensure" => {
             ensure(&current, &dir)?;
+            // The lock path waits on this, so a busy daemon only skips the size check.
+            ensure_lock(&lock_link(), &current, || {
+                outputs(Duration::from_millis(200)).ok()
+            })?;
         }
         "init" | "current" | "restore" | "sync" => {
             if current.is_file() {
-                apply(&current, false)?;
+                let (started, outputs) = daemon().await?;
+                // A daemon started here already restores each output from awww's cache.
+                let restored = action == "init"
+                    && started
+                    && current.canonicalize().is_ok_and(|source| {
+                        restored_from_cache(&source, &outputs, &lock_link(), cached_image)
+                    });
+                if !restored {
+                    apply(&current, &outputs, false)?;
+                }
             } else if let Some(first) = images(&dir)?.into_iter().next() {
-                update_link(&current, &first, |path| apply(path, false))?;
+                let (_, outputs) = daemon().await?;
+                update_link(&current, &first, |path| apply(path, &outputs, false))?;
             }
         }
         "random" => {
             let images = images(&dir)?;
             if !images.is_empty() {
                 let image = &images[rand::rng().random_range(0..images.len())];
-                update_link(&current, image, |path| apply(path, true))?;
+                let (_, outputs) = daemon().await?;
+                update_link(&current, image, |path| apply(path, &outputs, true))?;
             }
         }
         "select" => {
@@ -520,7 +731,8 @@ pub async fn run(command: &str, args: &[String]) -> Result<()> {
                 return Ok(());
             };
             if image.is_file() {
-                update_link(&current, image, |path| apply(path, true))?;
+                let (_, outputs) = daemon().await?;
+                update_link(&current, image, |path| apply(path, &outputs, true))?;
             }
         }
         path => {
@@ -530,7 +742,8 @@ pub async fn run(command: &str, args: &[String]) -> Result<()> {
                     "Usage: hype-control wallpaper {ensure|init|current|restore|sync|random|select|<path>}",
                 ));
             }
-            update_link(&current, image, |path| apply(path, true))?;
+            let (_, outputs) = daemon().await?;
+            update_link(&current, image, |path| apply(path, &outputs, true))?;
         }
     }
     Ok(())
@@ -708,11 +921,180 @@ mod tests {
             .send(&socket)
             .unwrap();
         });
-        let Answer::Info(outputs) = request_at(&path, RequestSend::Query).unwrap() else {
+        let Answer::Info(outputs) =
+            request_at(&path, RequestSend::Query, Duration::from_secs(5)).unwrap()
+        else {
             panic!("wrong reply");
         };
         assert_eq!(outputs[0].real_dim(), (1920, 1200));
         server.join().unwrap();
+    }
+    #[test]
+    fn silent_daemon_is_an_error_not_a_panic() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("awww.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            let _ = wait.recv();
+        });
+        assert!(request_at(&path, RequestSend::Query, Duration::from_millis(50)).is_err());
+        done.send(()).unwrap();
+        server.join().unwrap();
+    }
+    fn output(name: &str, dim: (u32, u32)) -> BgInfo {
+        BgInfo {
+            name: name.into(),
+            dim,
+            scale_factor: ipc::Scale::Output(std::num::NonZeroI32::new(1).unwrap()),
+            img: ipc::BgImg::Color([0, 0, 0, 255]),
+            pixel_format: PixelFormat::Abgr,
+        }
+    }
+    #[test]
+    fn lock_size_keeps_aspect_and_covers_every_output() {
+        let outputs = [output("eDP-1", (2880, 1800)), output("DP-3", (2560, 1440))];
+        assert_eq!(lock_size((6600, 3600), &outputs), Some((3300, 1800)));
+        assert_eq!(lock_size((7680, 4320), &outputs), Some((3200, 1800)));
+        assert_eq!(lock_size((5996, 4002), &outputs), Some((2880, 1923)));
+        assert_eq!(lock_size((2560, 1440), &outputs), None);
+        // Barely larger sources keep the original file.
+        assert_eq!(lock_size((2900, 1813), &outputs), None);
+        assert_eq!(lock_size((6600, 3600), &[]), None);
+    }
+    #[test]
+    fn lock_copy_follows_source_and_outputs() {
+        let temp = tempfile::tempdir().unwrap();
+        let lock = temp.path().join("state/lock_wallpaper");
+        let first = temp.path().join("first.png");
+        let second = temp.path().join("second.png");
+        let image = DynamicImage::new_rgb8(600, 360);
+        image.save(&first).unwrap();
+        image.save(&second).unwrap();
+        let (first, second) = (
+            first.canonicalize().unwrap(),
+            second.canonicalize().unwrap(),
+        );
+        let outputs = [output("eDP-1", (288, 180)), output("DP-3", (256, 144))];
+        update_lock(&lock, &first, &image, &outputs, true).unwrap();
+        let copy = lock.canonicalize().unwrap();
+        assert_eq!(copy.extension().unwrap(), "jpg");
+        assert_eq!(image::image_dimensions(&copy).unwrap(), (300, 180));
+        let written = fs::metadata(&copy).unwrap().modified().unwrap();
+        update_lock(&lock, &first, &image, &outputs, true).unwrap();
+        assert_eq!(fs::metadata(&copy).unwrap().modified().unwrap(), written);
+        assert!(restored_from_cache(&first, &outputs, &lock, |_| Some(
+            first.to_str().unwrap().into()
+        )));
+        assert!(!restored_from_cache(&first, &outputs, &lock, |name| {
+            (name == "eDP-1").then(|| first.to_str().unwrap().into())
+        }));
+        // Another output set changes the lock target, so the login apply must run.
+        let wider = [output("DP-3", (576, 360))];
+        assert!(!restored_from_cache(&first, &wider, &lock, |_| Some(
+            first.to_str().unwrap().into()
+        )));
+        // The copy the link pointed at stays for a lock that resolved it just before.
+        update_lock(&lock, &second, &image, &outputs, true).unwrap();
+        let second_copy = lock.canonicalize().unwrap();
+        assert!(copy.exists());
+        assert_eq!(fs::read_dir(lock_cache(&lock)).unwrap().count(), 2);
+        // Sources a JPEG copy cannot match keep the original file.
+        update_lock(&lock, &second, &image, &outputs, false).unwrap();
+        assert_eq!(fs::read_link(&lock).unwrap(), second);
+        assert!(!copy.exists() && second_copy.exists());
+        update_lock(&lock, &first, &image, &outputs, false).unwrap();
+        assert_eq!(fs::read_dir(lock_cache(&lock)).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(lock.parent().unwrap()).unwrap().count(), 2);
+    }
+    #[test]
+    fn login_skip_needs_a_source_awww_restores_as_applied() {
+        let temp = tempfile::tempdir().unwrap();
+        let lock = temp.path().join("state/lock_wallpaper");
+        let outputs = [output("DP-1", (300, 180))];
+        let skip = |source: &Path| {
+            restored_from_cache(source, &outputs, &lock, |_| source.to_str().map(Into::into))
+        };
+        let save = |name: &str, image: &DynamicImage| {
+            let path = temp.path().join(name);
+            image.save(&path).unwrap();
+            path.canonicalize().unwrap()
+        };
+        let opaque = DynamicImage::new_rgb8(600, 360);
+        let plain = save("plain.png", &opaque);
+        update_lock(&lock, &plain, &opaque, &outputs, true).unwrap();
+        assert!(skip(&plain));
+        let quoted = save("Monet's garden.png", &opaque);
+        update_lock(&lock, &quoted, &opaque, &outputs, true).unwrap();
+        assert!(!skip(&quoted));
+        // Alpha sources keep the original file as their lock background.
+        let translucent = DynamicImage::new_rgba8(600, 360);
+        let alpha = save("alpha.png", &translucent);
+        update_lock(&lock, &alpha, &translucent, &outputs, false).unwrap();
+        assert!(skip(&alpha));
+        update_lock(&lock, &alpha, &translucent, &outputs, true).unwrap();
+        assert!(!skip(&alpha));
+        // awww's restore ignores EXIF rotation, even when the lock copy is current.
+        let rotated = temp.path().join("rotated.jpg");
+        let mut encoder = JpegEncoder::new(fs::File::create(&rotated).unwrap());
+        image::ImageEncoder::set_exif_metadata(
+            &mut encoder,
+            b"MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0".to_vec(),
+        )
+        .unwrap();
+        opaque.write_with_encoder(encoder).unwrap();
+        let rotated = rotated.canonicalize().unwrap();
+        update_lock(&lock, &rotated, &opaque, &outputs, true).unwrap();
+        assert!(!skip(&rotated));
+    }
+    #[test]
+    fn lock_copy_only_for_still_opaque_unrotated_sources() {
+        assert!(lock_copy_allowed(false, Orientation::NoTransforms, false));
+        assert!(!lock_copy_allowed(true, Orientation::NoTransforms, false));
+        assert!(!lock_copy_allowed(false, Orientation::Rotate90, false));
+        assert!(!lock_copy_allowed(false, Orientation::NoTransforms, true));
+    }
+    #[test]
+    fn lock_link_always_resolves_to_the_current_wallpaper() {
+        let temp = tempfile::tempdir().unwrap();
+        let lock = temp.path().join("state/lock_wallpaper");
+        let current = temp.path().join("state/current_wallpaper");
+        let first = temp.path().join("first.png");
+        let second = temp.path().join("second.png");
+        let image = DynamicImage::new_rgb8(600, 360);
+        image.save(&first).unwrap();
+        image.save(&second).unwrap();
+        let (first, second) = (
+            first.canonicalize().unwrap(),
+            second.canonicalize().unwrap(),
+        );
+        let unknown = || None;
+        update_link(&current, &first, |_| Ok(true)).unwrap();
+        ensure_lock(&lock, &current, unknown).unwrap();
+        assert_eq!(fs::read_link(&lock).unwrap(), first);
+        update_lock(&lock, &first, &image, &[output("DP-1", (300, 180))], true).unwrap();
+        let copy = fs::read_link(&lock).unwrap();
+        ensure_lock(&lock, &current, unknown).unwrap();
+        assert_eq!(fs::read_link(&lock).unwrap(), copy);
+        ensure_lock(&lock, &current, || {
+            Some([output("DP-1", (300, 180))].into())
+        })
+        .unwrap();
+        assert_eq!(fs::read_link(&lock).unwrap(), copy);
+        // A larger monitor plugged in after the apply would upscale the copy.
+        ensure_lock(&lock, &current, || {
+            Some([output("DP-2", (576, 360))].into())
+        })
+        .unwrap();
+        assert_eq!(fs::read_link(&lock).unwrap(), first);
+        update_link(&current, &second, |_| Ok(true)).unwrap();
+        ensure_lock(&lock, &current, unknown).unwrap();
+        assert_eq!(fs::read_link(&lock).unwrap(), second);
+        fs::remove_file(&second).unwrap();
+        update_link(&current, &first, |_| Ok(true)).unwrap();
+        ensure_lock(&lock, &current, unknown).unwrap();
+        assert_eq!(fs::read_link(&lock).unwrap(), first);
     }
     #[test]
     fn animated_images_encode_loop_deltas() {
