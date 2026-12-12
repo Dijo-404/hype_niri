@@ -97,9 +97,18 @@ fn gtk4_parity_and_native_dbus() {
     assert!(view.morph.height() > 200);
     view.collapse();
     until(|| view.window.height() < 820);
+    view.open_shelf();
+    assert!(view.room_tick.borrow().is_some());
+    assert_eq!(view.morph.height(), 8);
+    settle();
+    assert_eq!(view.window.height(), 820);
+    view.collapse();
+    until(|| view.window.height() < 820);
     assert_eq!(view.window.height(), small);
     assert_eq!(view.morph.width(), 76);
     view.hover();
+    assert!(view.room_tick.borrow().is_none());
+    assert!(view.morph.animating());
     settle();
     assert_eq!(view.state.get(), State::Peek);
     assert_eq!(view.window.height(), 820);
@@ -568,8 +577,31 @@ fn gtk4_parity_and_native_dbus() {
     view.paste_to_shelf();
     until(|| shared.shelf_files().len() == 1);
     let pasted = std::fs::read(shared.shelf_files()[0].path()).unwrap();
-    assert!(pasted.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert!(pasted.starts_with(PNG_SIGNATURE));
     shared.clear_files();
+    view.open_shelf();
+    clipboard
+        .set_content(Some(&gdk::ContentProvider::for_bytes(
+            "image/png",
+            &glib::Bytes::from_static(b"GIF89a"),
+        )))
+        .unwrap();
+    view.paste_to_shelf();
+    until(|| view.shelf_message.text() == "Copy a screenshot first");
+    assert!(shared.shelf_files().is_empty());
+    view.collapse();
+    let other = shared.views.borrow()[1].clone();
+    until(|| other.window.height() < 820);
+    assert!(!other.window.is_active());
+    other.pin(true);
+    assert_eq!(other.state.get(), State::Open);
+    assert!(other.room_tick.borrow().is_some());
+    settle();
+    assert_eq!(other.state.get(), State::Open);
+    assert_eq!(other.window.height(), 820);
+    assert!(other.morph.height() > 200);
+    other.collapse();
+    drop(other);
     overflow_tick.remove();
     assert!(
         overflow.get() <= 0,

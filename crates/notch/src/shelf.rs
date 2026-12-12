@@ -10,6 +10,7 @@ use std::{
 
 pub const LIFETIME: Duration = Duration::from_secs(10 * 60);
 const ITEM_PREFIX: &str = "item-";
+pub const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
 pub struct CachedFile {
     path: PathBuf,
@@ -109,7 +110,7 @@ impl CachedFile {
     }
 
     pub fn screenshot(root: &Path, png: &[u8]) -> io::Result<Self> {
-        if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
+        if !png.starts_with(PNG_SIGNATURE) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Expected a PNG image",

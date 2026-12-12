@@ -3,7 +3,7 @@ use crate::{
     model::{FocusTimer, Stopwatch, stopwatch_text},
     morph::Morph,
     services::{Backlight, Media},
-    shelf::{CachedFile, cache_dir, thumbnail},
+    shelf::{CachedFile, PNG_SIGNATURE, cache_dir, thumbnail},
     surface::rounded_region,
 };
 use gtk::{cairo, gdk, gio, glib, prelude::*};
@@ -998,7 +998,9 @@ impl View {
         let root = cache_dir();
         glib::spawn_future_local(async move {
             let png = if clipboard.formats().contain_mime_type("image/png") {
-                read_png(&clipboard).await
+                read_png(&clipboard)
+                    .await
+                    .filter(|png| png.starts_with(PNG_SIGNATURE))
             } else {
                 None
             };
