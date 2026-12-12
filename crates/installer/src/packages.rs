@@ -1,7 +1,7 @@
 use crate::{Installer, Result, error};
 use std::{collections::HashSet, fs, io::Write};
 
-const AUR_ANSWERS: &[&str] = &[
+pub(crate) const AUR_ANSWERS: &[&str] = &[
     "--noconfirm",
     "--answerclean",
     "None",
@@ -488,6 +488,7 @@ mod tests {
             root: root.path().join("system"),
             backup: None,
             build_dir: None,
+            nvidia: None,
             optional_groups: Some(Vec::new()),
             runner: Box::new(Fake {
                 calls: calls.clone(),

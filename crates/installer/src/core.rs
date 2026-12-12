@@ -1,4 +1,4 @@
-use crate::{Installer, Result, error, terminal_color};
+use crate::{Installer, NvidiaNotice, Result, error, terminal_color};
 use std::os::unix::fs::DirBuilderExt;
 use std::{
     fs,
@@ -26,6 +26,7 @@ pub const PHASES: &[(&str, Phase)] = &[
     PACKAGE_PHASES[0],
     PACKAGE_PHASES[1],
     ("Install packages", Installer::install_packages),
+    ("Set up NVIDIA driver", Installer::setup_nvidia),
     ("Back up your configs", Installer::backup_configs),
     ("Copy desktop configs", Installer::copy_configs),
     ("Set up LazyVim", Installer::setup_lazyvim),
@@ -39,6 +40,16 @@ pub const PHASES: &[(&str, Phase)] = &[
     ("Set up Stealth routing", Installer::setup_stealth),
     ("Check the install", Installer::validate),
 ];
+
+/// Closing advice for a finished install, repeating the NVIDIA outcome.
+pub fn completion_hint(nvidia: Option<&NvidiaNotice>) -> String {
+    let reboot = "Reboot when ready, then select niri-session.";
+    match nvidia {
+        None => reboot.to_owned(),
+        Some(notice) if notice.reboot_unsafe => notice.message.clone(),
+        Some(notice) => format!("{}\n{reboot}", notice.message),
+    }
+}
 
 fn heading(title: &str, phase: Option<(usize, usize)>) {
     let (accent, reset) = if terminal_color(io::stdout().is_terminal()) {
@@ -378,6 +389,7 @@ impl Installer {
             "firewall" => self.setup_firewall(),
             "warp" => self.setup_cloudflare(),
             "stealth" => self.setup_stealth(),
+            "nvidia" => self.setup_nvidia(),
             "validate" => self.validate(),
             _ => Err(error(format!("Unknown phase: {name}"))),
         }
@@ -396,7 +408,12 @@ impl Installer {
             println!("{operation} cancelled");
             return Ok(());
         }
-        self.run_plain_phases(PHASES)?;
+        if let Err(cause) = self.run_plain_phases(PHASES) {
+            if let Some(notice) = &self.nvidia {
+                eprintln!("{}", notice.message);
+            }
+            return Err(cause);
+        }
         if refresh_cli {
             self.refresh_cli()?;
         }
@@ -404,12 +421,12 @@ impl Installer {
         if let Some(backup) = &self.backup {
             println!("  Configuration backup: {}", backup.display());
         }
-        println!("  Reboot, then select niri-session.");
+        println!("  {}", completion_hint(self.nvidia.as_ref()));
         println!("  Super+A opens the launcher. Super+T opens a terminal.");
         if self.selected("hype-flow") {
             println!("  Alt+Space starts or finishes dictation with the default shortcut.");
         }
-        Ok(())
+        self.nvidia_outcome()
     }
 
     pub fn run_plain_package_update(&mut self) -> Result<()> {
@@ -485,6 +502,7 @@ mod tests {
             root: root.path().join("system"),
             backup: None,
             build_dir: None,
+            nvidia: None,
             optional_groups: None,
             runner: Box::new(Fake {
                 yes,
@@ -492,6 +510,32 @@ mod tests {
             }),
         };
         (root, installer, calls)
+    }
+    #[test]
+    fn nvidia_phase_follows_package_install() {
+        let names: Vec<_> = PHASES.iter().map(|(name, _)| *name).collect();
+        let packages = names.iter().position(|n| *n == "Install packages").unwrap();
+        assert_eq!(names[packages + 1], "Set up NVIDIA driver");
+    }
+    #[test]
+    fn unsafe_driver_state_never_suggests_reboot() {
+        let notice = crate::NvidiaNotice {
+            message: "do not reboot: fix".into(),
+            reboot_unsafe: true,
+        };
+        let hint = completion_hint(Some(&notice));
+        assert!(hint.contains("do not reboot: fix"));
+        assert!(!hint.contains("Reboot, then") && !hint.contains("Reboot when ready"));
+    }
+    #[test]
+    fn safe_outcome_keeps_the_reboot_hint() {
+        assert!(completion_hint(None).contains("Reboot when ready, then select niri-session."));
+        let notice = crate::NvidiaNotice {
+            message: "kept nouveau".into(),
+            reboot_unsafe: false,
+        };
+        let hint = completion_hint(Some(&notice));
+        assert!(hint.contains("kept nouveau") && hint.contains("Reboot when ready"));
     }
     #[test]
     fn declined_upgrade_never_syncs_package_databases() {

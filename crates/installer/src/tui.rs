@@ -6,7 +6,8 @@ use crossterm::{
 use hype_install::{
     CommandOutput, Installer, ProcessRunner, Result, Runner,
     core::{
-        CONFIRM_TIMEOUT, FLOW_PHASES, InstallLock, PACKAGE_PHASES, PHASES, Phase, runtime_directory,
+        CONFIRM_TIMEOUT, FLOW_PHASES, InstallLock, PACKAGE_PHASES, PHASES, Phase, completion_hint,
+        runtime_directory,
     },
     error,
 };
@@ -30,7 +31,6 @@ use std::{
 mod view;
 
 const POLL: Duration = Duration::from_millis(100);
-const SUDO_REFRESH: Duration = Duration::from_secs(60);
 const PROMPT: &str = "[hype-niri password]";
 const MAX_PASSWORD: usize = 256;
 
@@ -214,6 +214,9 @@ pub fn run(
     ui.borrow_mut().keep_alive = None;
     if let Err(cause) = result {
         let mut ui = ui.borrow_mut();
+        if let Some(notice) = &installer.nvidia {
+            ui.log(&notice.message, true);
+        }
         if let Some(backup) = &installer.backup {
             ui.log(
                 &format!("Configuration backup: {}", backup.display()),
@@ -226,17 +229,21 @@ pub fn run(
             true,
         )?;
         ui.screen.leave()?;
+        if let Some(notice) = &installer.nvidia {
+            eprintln!("{}", notice.message);
+        }
         if let Some(backup) = &installer.backup {
             eprintln!("Configuration backup: {}", backup.display());
         }
         return Err(cause);
     }
 
-    let mut summary = String::from(match action {
-        Action::Packages => "Restart when ready if system components were upgraded.",
-        Action::Flow => "Log out and back in if Hype Flow was already running.",
-        Action::Install | Action::Update => "Reboot when ready, then select niri-session.",
-    });
+    let mut summary = match action {
+        Action::Packages => "Restart when ready if system components were upgraded.".to_owned(),
+        Action::Flow => "Log out and back in if Hype Flow was already running.".to_owned(),
+        Action::Install | Action::Update => completion_hint(installer.nvidia.as_ref()),
+    };
+    let reboot_unsafe = installer.nvidia.as_ref().is_some_and(|n| n.reboot_unsafe);
     if let Some(backup) = &installer.backup {
         summary.push_str(&format!("\nConfiguration backup: {}", backup.display()));
     }
@@ -246,14 +253,19 @@ pub fn run(
     let reboot = {
         let mut ui = ui.borrow_mut();
         ui.phase = Some(action.phases().len());
-        ui.finish(&format!("{} complete", action.title()), &summary, false)?
+        // A failed finish screen offers no reboot.
+        ui.finish(
+            &format!("{} complete", action.title()),
+            &summary,
+            reboot_unsafe,
+        )?
     };
     ui.borrow_mut().screen.leave()?;
     println!("{} complete. {summary}", action.title());
     if reboot {
         ProcessRunner.run("systemctl", &["reboot"])?;
     }
-    Ok(())
+    installer.nvidia_outcome()
 }
 
 struct TerminalOutput(Option<io::Stdout>);
@@ -337,6 +349,10 @@ impl Screen {
     }
 
     fn check_interrupt(&self) -> Result<()> {
+        // While shielded, interrupts are remembered but not acted on.
+        if hype_install::shielded() {
+            return Ok(());
+        }
         if self.interrupted.load(Ordering::Relaxed) {
             return Err(error("Installation interrupted"));
         }
@@ -427,7 +443,7 @@ struct Ui {
     step_started: Instant,
     activity: String,
     replace_last: bool,
-    keep_alive: Option<KeepAlive>,
+    keep_alive: Option<hype_install::KeepAlive>,
 }
 
 impl Ui {
@@ -480,7 +496,8 @@ impl Ui {
     }
 
     fn keep_sudo_alive(&mut self) {
-        self.keep_alive.get_or_insert_with(KeepAlive::start);
+        self.keep_alive
+            .get_or_insert_with(hype_install::KeepAlive::start);
     }
 
     fn working(&mut self, title: &str, message: &str) -> Result<()> {
@@ -682,47 +699,6 @@ impl Ui {
     }
 }
 
-struct KeepAlive {
-    stop: Arc<AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-impl KeepAlive {
-    fn start() -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
-        let flag = stop.clone();
-        let thread = std::thread::spawn(move || {
-            let mut waited = Duration::ZERO;
-            while !flag.load(Ordering::Relaxed) {
-                std::thread::sleep(POLL);
-                waited += POLL;
-                if waited >= SUDO_REFRESH {
-                    waited = Duration::ZERO;
-                    let _ = Command::new("sudo")
-                        .args(["-n", "-v"])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
-                }
-            }
-        });
-        Self {
-            stop,
-            thread: Some(thread),
-        }
-    }
-}
-
-impl Drop for KeepAlive {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
 fn wipe(text: &mut String) {
     let bytes = unsafe { text.as_mut_vec() };
     bytes.clear();
@@ -731,9 +707,8 @@ fn wipe(text: &mut String) {
 }
 
 fn command(program: &str, args: &[&str]) -> Command {
-    let mut command = Command::new(program);
+    let mut command = hype_install::spawn_command(program, args);
     command
-        .args(args)
         .stdin(Stdio::piped())
         .env("GIT_TERMINAL_PROMPT", "0");
     command
@@ -855,8 +830,13 @@ impl TuiRunner {
                 let status = child.try_wait()?;
                 {
                     let mut ui = self.0.borrow_mut();
-                    read(&mut ui, status.is_some())?;
-                    ui.draw(view::Page::Progress(view::Prompt::Working))?;
+                    let shown = read(&mut ui, status.is_some())
+                        .map_err(Into::into)
+                        .and_then(|()| ui.draw(view::Page::Progress(view::Prompt::Working)));
+                    // A lost terminal must not stop recovery.
+                    if !hype_install::shielded() {
+                        shown?;
+                    }
                 }
                 if let Some(status) = status {
                     return if stopping {
@@ -873,6 +853,7 @@ impl TuiRunner {
                 match key {
                     Ok(Some(key)) => self.0.borrow_mut().navigate_log(key),
                     Ok(None) => {}
+                    Err(_) if hype_install::shielded() => std::thread::sleep(POLL),
                     Err(_) => {
                         unsafe { libc::kill(0, libc::SIGINT) };
                         self.0
@@ -1058,6 +1039,11 @@ impl Runner for TuiRunner {
         self.0.borrow_mut().confirm(prompt, false)
     }
 
+    fn shield(&self, active: bool) -> Result<()> {
+        hype_install::set_shielded(active);
+        Ok(())
+    }
+
     fn confirm_explicit(&self, prompt: &str) -> Result<bool> {
         self.0.borrow_mut().confirm(prompt, true)
     }
@@ -1094,6 +1080,7 @@ mod tests {
             runner: Box::new(ProcessRunner),
             optional_groups: None,
             build_dir: None,
+            nvidia: None,
         };
         let groups = vec![("firefox".into(), vec![]), ("docker".into(), vec![])];
         assert!(update_defaults(&installer, &groups).unwrap().is_empty());

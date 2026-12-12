@@ -174,6 +174,7 @@ fn fixture(fake: Fake) -> (TempDir, Installer, Rc<Fake>) {
         backup: None,
         runner: Box::new(Rc::clone(&fake)),
         build_dir: None,
+        nvidia: None,
         optional_groups: Some(
             [
                 "bluetooth",

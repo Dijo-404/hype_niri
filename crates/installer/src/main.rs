@@ -97,6 +97,7 @@ fn parse(args: &[String]) -> Result<Options> {
                         | "firewall"
                         | "warp"
                         | "stealth"
+                        | "nvidia"
                         | "validate"
                 ) {
                     return Err(error(format!("Unknown phase: {name}")));
@@ -131,7 +132,7 @@ fn entry() -> Result<()> {
     let options = parse(&args)?;
     if options.mode == Mode::Help {
         println!(
-            "Usage: hype install [--source REPOSITORY] [--plain]\n       hype update [--plain]\n       hype-install [--source REPOSITORY] [--phase NAME] [--plain]\n       hype-install --setup-cli\n       hype-install --setup-oomd REPOSITORY\n       sudo hype-install --install-stealth PAYLOAD\n\ninstall    Open the installer checklist\nupdate     Upgrade Arch and AUR packages with an optional desktop refresh\n--plain    Use line prompts\n\nPhases: packages user-dirs desktop-integrations lazyvim tray-icons docker-socket backup configs gtk shell system logind firewall warp stealth validate\nRun interactively as a regular Arch Linux user with sudo. The installer sets up yay when it is missing."
+            "Usage: hype install [--source REPOSITORY] [--plain]\n       hype update [--plain]\n       hype-install [--source REPOSITORY] [--phase NAME] [--plain]\n       hype-install --setup-cli\n       hype-install --setup-oomd REPOSITORY\n       sudo hype-install --install-stealth PAYLOAD\n\ninstall    Open the installer checklist\nupdate     Upgrade Arch and AUR packages with an optional desktop refresh\n--plain    Use line prompts\n\nPhases: packages user-dirs desktop-integrations lazyvim tray-icons docker-socket backup configs gtk shell system logind firewall warp stealth nvidia validate\nRun interactively as a regular Arch Linux user with sudo. The installer sets up yay when it is missing."
         );
         return Ok(());
     }
@@ -173,6 +174,7 @@ fn entry() -> Result<()> {
         root: PathBuf::from("/"),
         backup: None,
         build_dir: None,
+        nvidia: None,
         optional_groups: None,
         runner: Box::new(ProcessRunner),
     };
@@ -243,11 +245,13 @@ fn entry() -> Result<()> {
                     "warp" => groups.push("warp".into()),
                     "stealth" => groups.push("stealth".into()),
                     "firewall" => groups.push("firewall".into()),
+                    "nvidia" => groups.push("hardware-nvidia".into()),
                     _ => {}
                 }
                 installer.optional_groups = Some(groups);
             }
-            installer.run_phase(&name)
+            installer.run_phase(&name)?;
+            installer.nvidia_outcome()
         }
         Mode::Help => unreachable!(),
     }
@@ -297,6 +301,7 @@ mod tests {
     #[test]
     fn manual_phase_interface_accepts_only_named_operations() {
         assert!(parse(&arguments(&["--phase", "user-dirs"])).is_ok());
+        assert!(parse(&arguments(&["--phase", "nvidia"])).is_ok());
         assert!(parse(&arguments(&["--phase", "arbitrary-command"])).is_err());
     }
 

@@ -89,6 +89,7 @@ unzip
 zip
 7zip
 unrar
+[hardware-nvidia] # detects the GPU and installs its driver; no fixed packages
 [hardware-intel]
 vulkan-intel
 intel-media-driver

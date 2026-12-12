@@ -34,6 +34,7 @@ Hype Niri is a set of dotfiles and an interactive installer for a Niri desktop o
 - **Keep controls close.** Waybar shows system status. The notch provides app search, weather, media controls, a Pomodoro timer, and a stopwatch on each display.
 - **Manage displays and connections.** Pick a wallpaper with previews, set monitor refresh rates, and manage a saved NetworkManager hotspot from the desktop.
 - **Switch power profiles automatically.** Use Performance on AC where supported, Balanced on battery at 30% or above, and Power Saver below 30%.
+- **Set up NVIDIA graphics automatically.** The installer picks a driver for your GPU generation; see [NVIDIA drivers](docs/install.md#nvidia-drivers).
 - **Get the full desktop by default.** The installer includes browsers, tools, Bluetooth, and offline dictation with Hype Flow.
 
 ## Requirements
