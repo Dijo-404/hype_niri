@@ -238,11 +238,11 @@ The automated installer enables this by default. To apply only OOM protection on
 ./target/release/hype-install --setup-oomd "$PWD"
 ```
 
-The script installs `system/systemd/user@.service.d/60-hype-niri-oomd.conf` into `/etc/systemd/system/user@.service.d/`, reloads systemd, and runs `sudo systemctl enable --now systemd-oomd.service`. Arch includes the daemon in its `systemd` package; this policy requires systemd 257 or newer, cgroup v2, and PSI. It applies to running user managers without restarting the desktop.
+The script installs `system/systemd/user@.service.d/60-hype-niri-oomd.conf` into `/etc/systemd/system/user@.service.d/` and `system/systemd/user/niri.service.d/60-hype-niri-oomd.conf` into `/etc/systemd/user/niri.service.d/`, reloads systemd, and runs `sudo systemctl enable --now systemd-oomd.service`. The Niri drop-in sets `ManagedOOMPreference=avoid`, so a memory pressure kill closes an application before it ends the whole session. systemd honors this preference for swap exhaustion kills only on root-owned groups, so it does not protect Niri there. A running compositor picks it up at the next login. Arch includes the daemon in its `systemd` package; this policy requires systemd 257 or newer, cgroup v2, and PSI. It applies to running user managers without restarting the desktop.
 
 User applications are monitored for memory pressure above **40% for 10 seconds**, plus the default swap exhaustion threshold. The pressure percentage measures time stalled waiting for memory, rather than RAM usage. This reduces the chance that runaway agent tests freeze the desktop; it does not guarantee a kill within ten seconds of allocation starting. Keep swap enabled so the daemon has time to react.
 
-OOMD kills all processes in the selected application group. An agent inside an editor or terminal may cause that entire application to close. Use **niri-session** so applications run in separate systemd groups. For memory-intensive tests, an explicit cap in a separate scope provides additional protection:
+OOMD kills all processes in the selected application group. An agent inside an editor or terminal may cause that entire application to close. Use **niri-session** so applications run in separate systemd groups. Apps started from the launcher, the notch, default-app shortcuts, Waybar clicks and the tray each get their own `app-hype-<app>-<pid>.scope`, so they do not share a group with the command that started them. For memory-intensive tests, an explicit cap in a separate scope provides additional protection:
 
 ```bash
 systemd-run --user --scope -p MemoryMax=4G -p MemorySwapMax=1G -- your-test-command
@@ -258,6 +258,24 @@ journalctl -u systemd-oomd.service --no-pager -n 30
 ```
 
 `oomctl` should list `/user.slice/user-<UID>.slice/user@<UID>.service` under both swap and memory pressure monitoring. Merely enabling the daemon without a monitored-group policy provides no proactive protection. See the [systemd OOMD documentation](https://github.com/systemd/systemd/blob/main/man/systemd-oomd.service.xml) for how groups are selected.
+
+#### Desktop memory tuning
+
+The system phase asks before installing two kernel tuning files. Both load at every boot, and the installer also applies them immediately:
+
+- `system/sysctl.d/60-hype-niri-memory.conf` goes to `/etc/sysctl.d/`. It starts background reclaim earlier (`vm.watermark_scale_factor = 125`, `vm.watermark_boost_factor = 0`) and writes dirty pages back in 64 MiB to 256 MiB batches instead of a share of RAM.
+- `system/tmpfiles.d/60-hype-niri-memory.conf` goes to `/etc/tmpfiles.d/`. It sets transparent huge pages to `madvise` and the multi-gen LRU `min_ttl_ms` to 1000, which keeps the last second of each working set in memory and prevents thrashing. When that working set no longer fits, the kernel OOM killer closes a single process right away instead of waiting for systemd-oomd. This is the kernel's recommended value.
+
+Swap settings are left alone, so an existing zram or swap file configuration keeps its own `vm.swappiness`. A program that benefits from huge pages can still request them. For example, run a glibc program with `GLIBC_TUNABLES=glibc.malloc.hugetlb=1`.
+
+Check the active values:
+
+```bash
+sysctl vm.watermark_scale_factor vm.watermark_boost_factor vm.dirty_bytes vm.dirty_background_bytes
+cat /sys/kernel/mm/transparent_hugepage/enabled /sys/kernel/mm/lru_gen/min_ttl_ms
+```
+
+To undo the tuning, delete both files and reboot.
 
 ### 6. Shell Setup
 

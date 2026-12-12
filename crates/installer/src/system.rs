@@ -23,6 +23,17 @@ const AUTO_POWER: &str = "hype-auto-power-profile.service";
 const OOMD: &str = "systemd-oomd.service";
 const OOM_SOURCE: &str = "system/systemd/user@.service.d/60-hype-niri-oomd.conf";
 const OOM_DEST: &str = "/etc/systemd/system/user@.service.d/60-hype-niri-oomd.conf";
+const NIRI_OOM_SOURCE: &str = "system/systemd/user/niri.service.d/60-hype-niri-oomd.conf";
+const NIRI_OOM_DEST: &str = "/etc/systemd/user/niri.service.d/60-hype-niri-oomd.conf";
+const OOM_FILES: &[(&str, &str)] = &[(OOM_SOURCE, OOM_DEST), (NIRI_OOM_SOURCE, NIRI_OOM_DEST)];
+const SYSCTL_SOURCE: &str = "system/sysctl.d/60-hype-niri-memory.conf";
+const SYSCTL_DEST: &str = "/etc/sysctl.d/60-hype-niri-memory.conf";
+const TMPFILES_SOURCE: &str = "system/tmpfiles.d/60-hype-niri-memory.conf";
+const TMPFILES_DEST: &str = "/etc/tmpfiles.d/60-hype-niri-memory.conf";
+const MEMORY_FILES: &[(&str, &str)] = &[
+    (SYSCTL_SOURCE, SYSCTL_DEST),
+    (TMPFILES_SOURCE, TMPFILES_DEST),
+];
 const OOM_PROPERTIES: &[(&str, &str)] = &[
     ("MemoryAccounting", "yes"),
     ("ManagedOOMMemoryPressure", "kill"),
@@ -149,6 +160,11 @@ impl Installer {
 
         self.setup_oomd()
             .map_err(|cause| error(format!("Could not configure systemd-oomd: {cause}")))?;
+        if let Err(cause) = self.setup_memory() {
+            self.warn(format_args!(
+                "Warning: desktop memory tuning is incomplete: {cause}. Files already installed apply at the next boot."
+            ));
+        }
         for unit in SYSTEM_REQUIRED {
             self.enable_unit(unit, false, true).map_err(|cause| {
                 error(format!(
@@ -395,14 +411,24 @@ impl Installer {
                 "OOM protection requires cgroup v2, the memory controller, and PSI",
             ));
         }
-        let contents = fs::read(self.source.join(OOM_SOURCE))?;
-        self.write_system(OOM_DEST, &contents, 0o644)?;
+        for (source, destination) in OOM_FILES {
+            let contents = fs::read(self.source.join(source))?;
+            self.write_system(destination, &contents, 0o644)?;
+        }
         if self.root == Path::new("/") && effective_uid() == 0 {
             self.command("systemctl", &["daemon-reload"])?;
             self.command("systemctl", &["enable", "--now", OOMD])?;
         } else {
             self.command("sudo", &["systemctl", "daemon-reload"])?;
             self.command("sudo", &["systemctl", "enable", "--now", OOMD])?;
+            // Load the Niri preference now; a running compositor gets it at the next login.
+            if self.succeeded("systemctl", &["--user", "show-environment"])
+                && !self.succeeded("systemctl", &["--user", "daemon-reload"])
+            {
+                self.warn(format_args!(
+                    "Warning: the Niri OOM preference applies after the next login"
+                ));
+            }
         }
         self.checked_output("systemctl", &["is-enabled", "--quiet", OOMD])?;
         self.checked_output("systemctl", &["is-active", "--quiet", OOMD])?;
@@ -440,6 +466,37 @@ impl Installer {
             }
         }
         Ok(true)
+    }
+
+    pub fn setup_memory(&mut self) -> Result<()> {
+        // Kernel-wide settings need an explicit answer, not the timed default.
+        if !self.confirm_explicit(
+            "Apply desktop memory tuning (thrashing protection, smaller disk write bursts, huge pages only on request)?",
+        )? {
+            self.note(format_args!("Desktop memory tuning skipped"));
+            return Ok(());
+        }
+        for (source, destination) in MEMORY_FILES {
+            let contents = fs::read(self.source.join(source))?;
+            self.write_system(destination, &contents, 0o644)?;
+        }
+        // The files load at every boot. Apply them now so no reboot is needed.
+        // --load takes an optional value, so the path must follow `=`.
+        let sysctl = format!("--load={}", path_arg(&self.system(SYSCTL_DEST))?);
+        let tmpfiles = path_arg(&self.system(TMPFILES_DEST))?.to_owned();
+        let apply: [(&str, &[&str]); 2] = [
+            ("sysctl", &["--quiet", &sysctl]),
+            ("systemd-tmpfiles", &["--create", &tmpfiles]),
+        ];
+        for (program, args) in apply {
+            if self.root == Path::new("/") && effective_uid() == 0 {
+                self.command(program, args)?;
+            } else {
+                self.command("sudo", &[&[program], args].concat())?;
+            }
+        }
+        self.note(format_args!("Desktop memory tuning applied"));
+        Ok(())
     }
 
     pub fn setup_logind(&mut self) -> Result<()> {
@@ -841,21 +898,44 @@ impl Installer {
             self.warn(format_args!("systemd-oomd must be enabled and running"));
             all_ok = false;
         }
-        match (
-            fs::read(self.source.join(OOM_SOURCE)),
-            fs::read(self.system(OOM_DEST)),
-        ) {
-            (Ok(source), Ok(installed)) if source == installed => {
-                self.note(format_args!(
-                    "User memory pressure protection policy installed"
-                ));
-            }
-            _ => {
-                self.warn(format_args!(
-                    "User memory pressure protection policy is missing or outdated"
-                ));
-                all_ok = false;
-            }
+        if OOM_FILES.iter().all(|(source, destination)| {
+            matches!(
+                (fs::read(self.source.join(source)), fs::read(self.system(destination))),
+                (Ok(source), Ok(installed)) if source == installed
+            )
+        }) {
+            self.note(format_args!(
+                "User memory pressure protection policy installed"
+            ));
+        } else {
+            self.warn(format_args!(
+                "User memory pressure protection policy is missing or outdated"
+            ));
+            all_ok = false;
+        }
+        // Memory tuning is optional, so only an outdated copy needs attention.
+        let tuning = MEMORY_FILES
+            .iter()
+            .map(|(source, destination)| {
+                (
+                    fs::read(self.source.join(source)).ok(),
+                    fs::read(self.system(destination)).ok(),
+                )
+            })
+            .collect::<Vec<_>>();
+        if tuning
+            .iter()
+            .all(|(source, installed)| source.is_some() && source == installed)
+        {
+            self.note(format_args!("Desktop memory tuning installed"));
+        } else if tuning.iter().any(|(_, installed)| installed.is_some()) {
+            self.warn(format_args!(
+                "Desktop memory tuning is outdated. Run the system phase again."
+            ));
+        } else {
+            self.note(format_args!(
+                "Desktop memory tuning not installed (optional)"
+            ));
         }
         match self.check_oom_policy() {
             Ok(true) => self.note(format_args!(

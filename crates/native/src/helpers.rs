@@ -1,4 +1,4 @@
-use crate::{Result, bus, caffeine, dialog, err, ipc, launcher, runtime, session};
+use crate::{Result, bus, caffeine, dialog, err, ipc, launcher, runtime, scope, session};
 use gtk::prelude::*;
 use serde_json::json;
 use std::{
@@ -213,14 +213,16 @@ fn load_blueman_module(command: &mut Command) -> Result<()> {
     Ok(())
 }
 
-fn blueman_manager(args: &[OsString]) -> Result<()> {
+async fn blueman_manager(args: &[OsString]) -> Result<()> {
     let mut command = Command::new("/usr/bin/blueman-manager");
     command.args(args);
     load_blueman_module(&mut command)?;
+    // A Waybar click starts this inside Waybar's scope; leave it before becoming Blueman.
+    scope::adopt_self("blueman-manager", scope::Slice::App).await;
     Err(command.exec().into())
 }
 
-fn start_tray_applets() -> Result<()> {
+async fn start_tray_applets() -> Result<()> {
     let Some(_launching) = runtime::lock("hype-tray-applets.lock", Duration::ZERO)? else {
         return Ok(());
     };
@@ -254,7 +256,9 @@ fn start_tray_applets() -> Result<()> {
             .stderr(Stdio::null());
         lock.inherit(&mut command);
         // Optional applets may be absent. The lock descriptor follows each launched applet.
-        let _ = command.spawn();
+        if let Ok(applet) = command.spawn() {
+            scope::adopt(applet.id(), name).await;
+        }
     }
     Ok(())
 }
@@ -326,7 +330,7 @@ fn bounded_output(program: &str, args: &[&str]) -> Option<Vec<u8>> {
     }
 }
 
-async fn stealth_indicator() -> Result<()> {
+pub(crate) async fn stealth_indicator() -> Result<()> {
     let state = Path::new("/run/stealth");
     let active = state.is_dir()
         && active_unit("tor.service").await.unwrap_or(false)
@@ -352,7 +356,7 @@ pub async fn run(command: &str, args: &[OsString]) -> Result<i32> {
             ipc::action(json!({"FullscreenWindow": {"id": null}}))?;
         }
         "app-launcher" if args.is_empty() => launcher::run().await?,
-        "blueman-manager" => blueman_manager(args)?,
+        "blueman-manager" => blueman_manager(args).await?,
         "launch-default" if args.len() == 1 => {
             launcher::launch_default(&args[0].to_string_lossy()).await?;
         }
@@ -394,7 +398,7 @@ pub async fn run(command: &str, args: &[OsString]) -> Result<i32> {
                 return Err(Command::new("hypridle").exec().into());
             }
         }
-        "start-tray-applets" if args.is_empty() => start_tray_applets()?,
+        "start-tray-applets" if args.is_empty() => start_tray_applets().await?,
         "stop-waybar" if args.is_empty() => {
             terminate_named("waybar");
         }

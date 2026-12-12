@@ -17,3 +17,4 @@ serde_json = "1"
 gio-unix = { version = "0.22", features = ["v2_58"] }
 glib-unix = "0.22"
 tempfile = "3"
+hype-desktop = { path = "../native" }

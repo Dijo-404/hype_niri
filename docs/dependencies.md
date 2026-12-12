@@ -38,7 +38,7 @@ The emoji picker uses bemoji's history location and ranks frequently used and re
 | UDisks2, GVfs, Nautilus                         | Native mount/unlock operations and file browsing                          |
 | Rust, Cargo, base-devel, Git                    | Locally build the installer and desktop binaries                          |
 
-The installer enables essential network, audio, power and OOM services. Desktop startup launches the bar, notch, notification daemon, authorization agent, network applet and wallpaper backend. Systemd user services supervise the clipboard and sleep watchers and restart them if they exit. D-Bus activation and socket activation remain owned by their upstream services. Hypridle handles idle detection and calls Rust for lock and monitor actions.
+The installer enables essential network, audio, power and OOM services, and offers [desktop memory tuning](install.md#desktop-memory-tuning). Desktop startup launches the bar, notch, notification daemon, authorization agent, network applet and wallpaper backend. Systemd user services supervise the clipboard and sleep watchers and restart them if they exit. D-Bus activation and socket activation remain owned by their upstream services. Hypridle handles idle detection and calls Rust for lock and monitor actions.
 
 ## Optional packages
 

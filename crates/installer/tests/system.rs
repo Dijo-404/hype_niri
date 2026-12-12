@@ -11,6 +11,18 @@ use std::{
 
 const OOM_SOURCE: &str = "system/systemd/user@.service.d/60-hype-niri-oomd.conf";
 const OOM_DEST: &str = "/etc/systemd/system/user@.service.d/60-hype-niri-oomd.conf";
+const NIRI_OOM_SOURCE: &str = "system/systemd/user/niri.service.d/60-hype-niri-oomd.conf";
+const NIRI_OOM_DEST: &str = "/etc/systemd/user/niri.service.d/60-hype-niri-oomd.conf";
+const MEMORY_FILES: &[(&str, &str)] = &[
+    (
+        "system/sysctl.d/60-hype-niri-memory.conf",
+        "/etc/sysctl.d/60-hype-niri-memory.conf",
+    ),
+    (
+        "system/tmpfiles.d/60-hype-niri-memory.conf",
+        "/etc/tmpfiles.d/60-hype-niri-memory.conf",
+    ),
+];
 const OOM_POLICY: &str = "MemoryAccounting=yes\nManagedOOMMemoryPressure=kill\nManagedOOMSwap=kill\nManagedOOMMemoryPressureLimit=1717986918\nManagedOOMMemoryPressureDurationUSec=10s\n";
 
 #[derive(Default)]
@@ -200,6 +212,16 @@ impl Fixture {
             &self.installer.source.join(OOM_SOURCE),
             "[Service]\nManagedOOMSwap=kill\n",
         );
+        put(
+            &self.installer.source.join(NIRI_OOM_SOURCE),
+            "[Service]\nManagedOOMPreference=avoid\n",
+        );
+    }
+
+    fn prepare_memory(&self) {
+        for (source, _) in MEMORY_FILES {
+            put(&self.installer.source.join(source), format!("# {source}\n"));
+        }
     }
 
     fn prepare_system(&self) {
@@ -425,6 +447,51 @@ fn oomd_requires_effective_limit_and_duration_for_active_user_manager() {
         );
         assert!(f.installer.system(OOM_DEST).is_file());
         assert!(!f.log().iter().any(|call| call == "oomctl --no-pager"));
+    }
+}
+
+#[test]
+fn oomd_setup_installs_the_niri_preference_and_reloads_the_user_manager() {
+    let mut f = Fixture::new();
+    f.prepare_oom();
+    f.override_call("systemctl --user show-environment", &[(0, "")]);
+    f.installer.setup_oomd().unwrap();
+    assert_eq!(
+        fs::read_to_string(f.installer.system(NIRI_OOM_DEST)).unwrap(),
+        "[Service]\nManagedOOMPreference=avoid\n"
+    );
+    assert!(f.installer.system(OOM_DEST).is_file());
+    assert!(f.log().contains(&"systemctl --user daemon-reload".into()));
+}
+
+#[test]
+fn memory_tuning_installs_and_applies_both_files() {
+    let mut f = Fixture::new();
+    f.prepare_memory();
+    f.installer.setup_memory().unwrap();
+    for (source, destination) in MEMORY_FILES {
+        assert_eq!(
+            fs::read(f.installer.system(destination)).unwrap(),
+            fs::read(f.installer.source.join(source)).unwrap()
+        );
+    }
+    let sysctl = f.installer.system(MEMORY_FILES[0].1);
+    let tmpfiles = f.installer.system(MEMORY_FILES[1].1);
+    let log = f.log();
+    assert!(log.contains(&format!("sudo sysctl --quiet --load={}", sysctl.display())));
+    assert!(log.contains(&format!(
+        "sudo systemd-tmpfiles --create {}",
+        tmpfiles.display()
+    )));
+}
+
+#[test]
+fn memory_tuning_failure_does_not_stop_system_setup() {
+    let mut f = Fixture::new();
+    f.prepare_system();
+    f.installer.setup_system().unwrap();
+    for (_, destination) in MEMORY_FILES {
+        assert!(!f.installer.system(destination).exists());
     }
 }
 
@@ -702,12 +769,14 @@ fn validation_checks_required_services_and_live_oom_settings() {
     ];
     let mut f = Fixture::new();
     f.prepare_oom();
-    fs::create_dir_all(f.installer.system(OOM_DEST).parent().unwrap()).unwrap();
-    fs::copy(
-        f.installer.source.join(OOM_SOURCE),
-        f.installer.system(OOM_DEST),
-    )
-    .unwrap();
+    for (source, destination) in [(OOM_SOURCE, OOM_DEST), (NIRI_OOM_SOURCE, NIRI_OOM_DEST)] {
+        fs::create_dir_all(f.installer.system(destination).parent().unwrap()).unwrap();
+        fs::copy(
+            f.installer.source.join(source),
+            f.installer.system(destination),
+        )
+        .unwrap();
+    }
     for path in CRITICAL.iter().map(|path| f.installer.user(path)).chain([f
         .installer
         .system("/usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1")])

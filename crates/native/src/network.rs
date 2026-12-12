@@ -666,9 +666,10 @@ pub async fn run(_command: &str, args: &[String]) -> Result<()> {
                     .await?
                     .ok_or_else(|| err("Start the hotspot once to create its saved profile."))?;
                 let uuid = text(&settings, "connection", "uuid").ok_or_else(|| err("Missing profile UUID"))?;
-                std::process::Command::new("nm-connection-editor")
+                let editor = std::process::Command::new("nm-connection-editor")
                     .arg(format!("--edit={uuid}"))
                     .spawn()?;
+                crate::scope::adopt(editor.id(), "nm-connection-editor").await;
             }
             _ => return Err(err("Usage: hype-control hotspot {status|watch|menu|toggle|start|stop|credentials|password|edit}")),
         }

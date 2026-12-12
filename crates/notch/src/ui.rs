@@ -1717,10 +1717,12 @@ impl View {
             .flatten();
         let context = gtk::prelude::WidgetExt::display(&self.window).app_launch_context();
         if let Some(app) = app {
+            let launches = hype_desktop::scope::track(context.upcast_ref());
             match app.launch(&[], Some(&context)) {
                 Ok(()) => self.collapse(),
                 Err(error) => self.show_message(&error.to_string()),
             }
+            glib::spawn_future_local(launches.adopt());
         } else {
             let query = self.search.text();
             let uri = if query.starts_with("https://") || query.starts_with("http://") {
@@ -1733,6 +1735,7 @@ impl View {
             };
             let weak = Rc::downgrade(self);
             glib::spawn_future_local(async move {
+                let launches = hype_desktop::scope::track(context.upcast_ref());
                 let result =
                     gio::AppInfo::launch_default_for_uri_future(&uri, Some(&context)).await;
                 if let Some(this) = weak.upgrade() {
@@ -1741,6 +1744,7 @@ impl View {
                         Err(error) => this.show_message(&error.to_string()),
                     }
                 }
+                launches.adopt().await;
             });
         }
     }

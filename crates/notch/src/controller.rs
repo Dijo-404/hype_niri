@@ -563,9 +563,12 @@ impl Controller {
         if action == "show" || action == "toggle" {
             // Desktop activation lets Hype Flow own its setup and process lifecycle.
             if let Some(app) = crate::ui::flow_desktop() {
-                if let Err(error) = app.launch(&[], None::<&gio::AppLaunchContext>) {
+                let context = gio::AppLaunchContext::new();
+                let launches = hype_desktop::scope::track(&context);
+                if let Err(error) = app.launch(&[], Some(&context)) {
                     self.show_error(&error.to_string());
                 }
+                glib::spawn_future_local(launches.adopt());
             } else {
                 self.show_error(
                     "Hype Flow is unavailable. Install its desktop application to start dictation.",

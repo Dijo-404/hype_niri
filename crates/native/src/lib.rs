@@ -35,3 +35,4 @@ pub mod emoji;
 pub mod keyboard;
 
 pub mod launcher;
+pub mod scope;
