@@ -193,7 +193,14 @@ fn reading(
 ) -> Option<(Sensor, i64)> {
     kept.and_then(|sensor| {
         let value = celsius(&first_line(&sensor.resolved)?)?;
-        Some((sensor, value))
+        // Virtual thermal zone and hwmon paths are reused after a driver reload.
+        let kind = if sensor.resolved.ends_with("temp") {
+            "type"
+        } else {
+            "name"
+        };
+        (first_line(&sensor.resolved.with_file_name(kind))? == sensor.name)
+            .then_some((sensor, value))
     })
     .or_else(|| select(hwmon, thermal, cache))
 }
@@ -385,6 +392,32 @@ mod tests {
         assert!(!cache.exists());
         fs::remove_dir_all(first.parent().unwrap()).unwrap();
         assert_eq!(reading(Some(kept), &hwmon, &thermal, &cache).unwrap().1, 85);
+    }
+    #[test]
+    fn kept_thermal_zone_is_dropped_when_its_number_is_reused() {
+        let root = tempfile::tempdir().unwrap();
+        let hwmon = root.path().join("hwmon");
+        let thermal = root.path().join("thermal");
+        let cache = root.path().join("cache");
+        let zone = |directory: &str, kind: &str, raw: &str| {
+            let directory = thermal.join(directory);
+            fs::create_dir_all(&directory).unwrap();
+            fs::write(directory.join("type"), kind).unwrap();
+            fs::write(directory.join("temp"), raw).unwrap();
+        };
+        zone("thermal_zone0", "acpitz", "45000");
+        let (kept, value) = reading(None, &hwmon, &thermal, &cache).unwrap();
+        assert_eq!((kept.name.as_str(), value), ("acpitz", 45));
+        assert_eq!(
+            reading(Some(kept.clone()), &hwmon, &thermal, &cache)
+                .unwrap()
+                .0,
+            kept
+        );
+        zone("thermal_zone0", "iwlwifi_1", "40000");
+        zone("thermal_zone1", "acpitz", "50000");
+        let (kept, value) = reading(Some(kept), &hwmon, &thermal, &cache).unwrap();
+        assert_eq!((kept.name.as_str(), value), ("acpitz", 50));
     }
     #[test]
     fn ticks_align_to_whole_steps_of_the_monotonic_clock() {
