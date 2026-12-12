@@ -240,18 +240,55 @@ pub(crate) fn named_processes(name: &str) -> impl Iterator<Item = i32> {
         .filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok())
         .filter(move |pid| matches_process(*pid, name))
 }
-pub fn signal_waybar(offset: i32) -> Result<()> {
-    let signal = libc::SIGRTMIN() + offset;
-    for pid in named_processes("waybar") {
-        unsafe {
-            libc::kill(pid, signal);
+fn signal_matching(signal: i32, matches: impl Fn(i32) -> bool) {
+    let pids = fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok());
+    for pid in pids.filter(|pid| matches(*pid)) {
+        // Recheck after opening the pidfd so PID reuse cannot signal another process.
+        if let Ok(Some(process)) = Process::open(pid as u32)
+            && matches(pid)
+        {
+            let _ = process.signal(signal);
         }
     }
+}
+pub fn signal_waybar(offset: i32) -> Result<()> {
+    signal_matching(libc::SIGRTMIN() + offset, |pid| {
+        matches_process(pid, "waybar")
+    });
     Ok(())
+}
+fn real_uid(pid: i32) -> Option<u32> {
+    fs::read_to_string(format!("/proc/{pid}/status"))
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+fn user_waybar(pid: i32) -> bool {
+    fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| exe == Path::new("/usr/bin/waybar"))
+        && real_uid(pid).is_some_and(|uid| (1000..65534).contains(&uid))
+}
+pub fn signal_user_waybars(offset: i32) {
+    signal_matching(libc::SIGRTMIN() + offset, user_waybar);
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn user_waybar_needs_the_real_binary() {
+        assert_eq!(real_uid(std::process::id() as i32), Some(uid()));
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        assert!(!user_waybar(child.id() as i32));
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
     #[test]
     fn fallback_rejects_links_and_repairs_permissions() {
         let temp = tempfile::tempdir().unwrap();

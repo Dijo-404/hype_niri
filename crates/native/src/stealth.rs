@@ -1314,6 +1314,10 @@ pub async fn run(args: &[String]) -> Result<()> {
         println!("stealth-transparent-v2");
         return Ok(());
     }
+    if action == "refresh-waybar" {
+        runtime::signal_user_waybars(18);
+        return Ok(());
+    }
     if !matches!(action, "start" | "stop" | "status") {
         return Err(err("Usage: stealth {start|stop|status}"));
     }
@@ -1364,9 +1368,7 @@ pub async fn run(args: &[String]) -> Result<()> {
         signal.remove();
     }
     if action != "status" {
-        let _ = std::process::Command::new("/usr/bin/pkill")
-            .args(["-RTMIN+18", "-x", "waybar"])
-            .status();
+        runtime::signal_user_waybars(18);
     }
     result
 }
