@@ -1031,6 +1031,7 @@ dependencies = [
  "gio-unix",
  "glib-unix",
  "gtk4",
+ "gtk4-layer-shell",
  "image",
  "kdl 6.5.0",
  "libc",

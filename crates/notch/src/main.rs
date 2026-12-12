@@ -112,6 +112,7 @@ fn main() -> glib::ExitCode {
             _ => glib::ExitCode::from(2),
         }
     });
+    let reload = state.clone();
     app.connect_shutdown(move |_| {
         state.take();
     });
@@ -129,8 +130,19 @@ fn main() -> glib::ExitCode {
         }
         glib::ControlFlow::Continue
     });
+    let weak = app.downgrade();
+    let restart = glib_unix::unix_signal_add_local(libc::SIGUSR1, move || {
+        if let Some(controller) = reload.borrow().as_ref() {
+            controller.keep_shelf();
+        }
+        if let Some(app) = weak.upgrade() {
+            app.quit();
+        }
+        glib::ControlFlow::Continue
+    });
     let result = app.run_with_args(&args);
     term.remove();
     interrupt.remove();
+    restart.remove();
     result
 }

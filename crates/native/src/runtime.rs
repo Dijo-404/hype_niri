@@ -51,11 +51,19 @@ impl Process {
     }
 
     pub(crate) fn terminate(&self) -> std::io::Result<()> {
+        self.signal(libc::SIGTERM)
+    }
+
+    pub(crate) fn kill(&self) -> std::io::Result<()> {
+        self.signal(libc::SIGKILL)
+    }
+
+    pub(crate) fn signal(&self, signal: i32) -> std::io::Result<()> {
         let sent = unsafe {
             libc::syscall(
                 libc::SYS_pidfd_send_signal,
                 self.0.as_raw_fd(),
-                libc::SIGTERM,
+                signal,
                 std::ptr::null::<libc::siginfo_t>(),
                 0,
             )

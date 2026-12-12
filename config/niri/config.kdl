@@ -316,6 +316,7 @@ binds {
 
     Mod+Alt+Up { spawn "~/.config/scripts/hype-control" "start-waybar" "--restart"; }
     Mod+Alt+Down { spawn "~/.config/scripts/hype-control" "stop-waybar"; }
+    Mod+Alt+R repeat=false hotkey-overlay-title="Reload the desktop" { spawn "~/.config/scripts/hype-control" "reload-desktop"; }
 
     Mod+1 { focus-workspace 1; }
     Mod+2 { focus-workspace 2; }

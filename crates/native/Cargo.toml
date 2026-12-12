@@ -6,6 +6,7 @@ rust-version = "1.92"
 
 [dependencies]
 gtk = { package = "gtk4", version = "0.11", features = ["v4_24"] }
+gtk4-layer-shell = "0.8"
 glib-unix = "0.22"
 gio-unix = { version = "0.22", features = ["v2_58"] }
 futures-channel = "0.3"

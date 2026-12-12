@@ -6,8 +6,10 @@ pub mod helpers;
 pub mod ipc;
 pub mod network;
 pub mod notify;
+pub mod reload;
 pub mod runtime;
 pub mod session;
+pub mod splash;
 pub mod watchers;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;

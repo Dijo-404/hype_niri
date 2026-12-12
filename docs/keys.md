@@ -135,5 +135,6 @@ With xkeyboard-config 2.49, the F23 key's base symbol is `XF86TouchpadOff` and S
 | `Super + Ctrl + Esc`    | `Hype Flow`              | Cancel the current dictation                                 |
 | `Super + Alt + ↑`       | `start-waybar --restart` | Show or restart Waybar                                       |
 | `Super + Alt + ↓`       | `stop-waybar`            | Hide Waybar                                                  |
+| `Super + Alt + R`       | `reload-desktop`         | Restart the bar, notch, wallpaper and background services    |
 | `Super + Esc`           | `inhibit-shortcuts`      | Toggle Niri keyboard shortcut override                       |
 | `Power Button`          | `suspend-now`            | Lock the session and suspend with Caffeine unchanged         |

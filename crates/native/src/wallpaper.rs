@@ -74,6 +74,12 @@ fn images(dir: &Path) -> Result<Vec<PathBuf>> {
     images.sort();
     Ok(images)
 }
+pub(crate) fn configured() -> bool {
+    current_link().is_file()
+        || wallpaper_dir()
+            .and_then(|dir| images(&dir))
+            .is_ok_and(|images| !images.is_empty())
+}
 fn update_link(
     link: &Path,
     image: &Path,

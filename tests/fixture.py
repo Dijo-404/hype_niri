@@ -40,7 +40,20 @@ class NiriFixture(socketserver.StreamRequestHandler):
         with self.server.log.open("ab") as log:
             log.write(request)
         self.server.requests.put(json.loads(request))
-        self.wfile.write(b'{"Ok":"Handled"}\n')
+        layers = self.server.log.with_name("layers")
+        reply = "Handled"
+        if layers.is_dir() and request in (b'"Outputs"\n', b'"Layers"\n'):
+            output = "TEST-1"
+            reply = {
+                "Outputs": {"Outputs": {output: {"name": output, "logical": {}}}},
+                "Layers": {
+                    "Layers": [
+                        {"namespace": path.name, "output": output}
+                        for path in layers.iterdir()
+                    ]
+                },
+            }[json.loads(request)]
+        self.wfile.write(json.dumps({"Ok": reply}).encode() + b"\n")
 
 
 class PrivateBus:
@@ -442,7 +455,9 @@ class RuntimeFixture(unittest.TestCase):
     def set_unit(self, name, state):
         (self.root / name).write_text(state)
 
-    def isolated(self, script, *args, extra_env=None, input_text=None, status=0):
+    def isolated(
+        self, script, *args, extra_env=None, input_text=None, status=0, timeout=12
+    ):
         setup = """
 control() { "$HYPE_CONTROL_FIXTURE" "$@"; }
 wait_for() {
@@ -460,7 +475,7 @@ wait_for() {
             input=input_text,
             capture_output=True,
             text=True,
-            timeout=12,
+            timeout=timeout,
             check=False,
         )
         self.assertEqual(result.returncode, status, result.stdout + result.stderr)
