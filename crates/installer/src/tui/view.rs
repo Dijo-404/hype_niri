@@ -751,6 +751,9 @@ fn group_note(name: &str) -> &'static str {
         "proton-vpn" => "Proton VPN app.",
         "shell-extras" => "Faster terminal tools and a nicer Zsh prompt.",
         "compatibility" => "Support for X11 apps, archives, phones and extra drives.",
+        "hardware-nvidia" => {
+            "Detects an NVIDIA GPU and installs its driver (blacklists nouveau). Does nothing on other GPUs."
+        }
         "hardware-intel" => "Graphics and video drivers for Intel GPUs.",
         "theme-extras" => "Grey folder icons and the Bibata cursor.",
         _ => "Optional packages.",
@@ -775,6 +778,7 @@ fn group_label(name: &str) -> String {
         "stealth" => "Stealth routing".to_owned(),
         "warp" => "Cloudflare WARP".to_owned(),
         "proton-vpn" => "Proton VPN".to_owned(),
+        "hardware-nvidia" => "NVIDIA driver".to_owned(),
         "hardware-intel" => "Intel graphics".to_owned(),
         _ => {
             let mut chars = name.chars();
@@ -785,6 +789,23 @@ fn group_label(name: &str) -> String {
                 .collect::<String>()
                 + &chars.as_str().replace('-', " ")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_extra_says_what_it_does() {
+        let manifest = include_str!("../../../../packages/extras.txt");
+        for name in manifest
+            .lines()
+            .filter_map(|line| Some(line.strip_prefix('[')?.split_once(']')?.0))
+        {
+            assert_ne!(group_note(name), "Optional packages.", "{name}");
+        }
+        assert_eq!(group_label("hardware-nvidia"), "NVIDIA driver");
     }
 }
 

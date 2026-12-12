@@ -80,11 +80,40 @@ pub fn shielded() -> bool {
     SHIELDED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Serializes tests that toggle the shield and turns it off when they end.
+#[doc(hidden)]
+pub struct ShieldTest {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl ShieldTest {
+    pub fn lock() -> Self {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        Self {
+            _lock: LOCK.lock().unwrap_or_else(|poison| poison.into_inner()),
+        }
+    }
+}
+
+impl Drop for ShieldTest {
+    fn drop(&mut self) {
+        set_shielded(false);
+    }
+}
+
 /// A shielded command cannot read the terminal, so sudo and yay must not ask.
 pub fn no_prompt<'a>(program: &str, args: &[&'a str]) -> Vec<&'a str> {
     let mut args = args.to_vec();
     match program {
-        "sudo" if !args.contains(&"-n") && !args.contains(&"-S") => args.insert(0, "-n"),
+        // Only sudo's own options count: `pacman -S` must still get `-n`.
+        "sudo"
+            if !args
+                .iter()
+                .take_while(|arg| arg.starts_with('-'))
+                .any(|arg| matches!(*arg, "-n" | "-S")) =>
+        {
+            args.insert(0, "-n")
+        }
         "yay" if !args.contains(&"--sudoflags") => {
             let at = 1.min(args.len());
             args.splice(at..at, ["--sudoflags", "-n"]);
@@ -423,6 +452,7 @@ mod tests {
                 .unwrap();
             reply.stdout.trim().parse::<i32>().unwrap()
         };
+        let _shield = ShieldTest::lock();
         let own = unsafe { libc::getpgrp() };
         assert_eq!(group(&ProcessRunner), own);
         set_shielded(true);
@@ -453,6 +483,7 @@ mod tests {
         let own = std::fs::metadata("/proc/self/fd/1").unwrap();
         let seen = tempfile::NamedTempFile::new().unwrap();
         let script = format!("stat -L -c %d:%i /proc/$$/fd/1 > {}", seen.path().display());
+        let _shield = ShieldTest::lock();
         set_shielded(true);
         let result = ProcessRunner.run("sh", &["-c", &script]);
         set_shielded(false);
@@ -502,6 +533,11 @@ mod tests {
             no_prompt("sudo", &["pacman", "-Rns", "x"]),
             ["-n", "pacman", "-Rns", "x"]
         );
+        assert_eq!(
+            no_prompt("sudo", &["pacman", "-S", "x"]),
+            ["-n", "pacman", "-S", "x"]
+        );
+        assert_eq!(no_prompt("sudo", &["foo", "-n"]), ["-n", "foo", "-n"]);
         assert_eq!(no_prompt("sudo", &["-n", "-v"]), ["-n", "-v"]);
         assert_eq!(
             no_prompt("yay", &["-S", "--aur", "x"]),
