@@ -5,8 +5,10 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=notify
-ExecStart=%h/.config/scripts/hype-control clipboard watch
+ExecStart=%h/.config/scripts/hype-status clipboard watch
+Slice=background.slice
 TimeoutStartSec=20
+TimeoutStopSec=5
 Restart=always
 RestartSec=2
 RestartSteps=5

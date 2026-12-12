@@ -454,13 +454,19 @@ class RuntimeTests(RuntimeFixture):
         self.set_unit("tor.service", "inactive")
         self.assertEqual(self.control("stealth-indicator").stdout, "\n\n")
         self.set_unit("tor.service", "active")
+        active = self.control("stealth-indicator").stdout
         self.assertEqual(
-            self.control("stealth-indicator").stdout.splitlines(),
+            active.splitlines(),
             [
                 str(self.home / ".config/waybar/icons/stealth.svg"),
                 "Stealth mode active · Tor routing",
             ],
         )
+        # Waybar polls the indicator through the GTK-free status binary.
+        status = self.isolated(
+            '"${HYPE_CONTROL_FIXTURE%/*}/hype-status" stealth-indicator'
+        )
+        self.assertEqual(status.stdout, active)
 
     def test_stealth_indicator_detects_legacy_active_installation(self):
         (self.root / "stealth").mkdir()

@@ -330,7 +330,7 @@ fn bounded_output(program: &str, args: &[&str]) -> Option<Vec<u8>> {
     }
 }
 
-pub(crate) async fn stealth_indicator() -> Result<()> {
+pub async fn stealth_indicator() -> Result<()> {
     let state = Path::new("/run/stealth");
     let active = state.is_dir()
         && active_unit("tor.service").await.unwrap_or(false)

@@ -114,16 +114,17 @@ fn old_command(unit: &str, command: &[u8], exe: &Path, scripts: &Path) -> bool {
     {
         return true;
     }
-    let binary = scripts.join("hype-control");
     let running = exe.as_os_str().as_encoded_bytes();
-    let expected = binary.as_os_str().as_encoded_bytes();
-    program == expected
-        && (running == expected || running.strip_suffix(b" (deleted)") == Some(expected))
-        && match unit {
-            SLEEP => args == [b"prepare-sleep".as_slice(), b"--watch"],
-            CLIPBOARD => args == [b"clipboard".as_slice(), b"watch"],
-            _ => false,
-        }
+    ["hype-control", "hype-status"].into_iter().any(|name| {
+        let binary = scripts.join(name);
+        let expected = binary.as_os_str().as_encoded_bytes();
+        program == expected
+            && (running == expected || running.strip_suffix(b" (deleted)") == Some(expected))
+    }) && match unit {
+        SLEEP => args == [b"prepare-sleep".as_slice(), b"--watch"],
+        CLIPBOARD => args == [b"clipboard".as_slice(), b"watch"],
+        _ => false,
+    }
 }
 
 fn retire_previous(unit: &str, current_pid: u32, scripts: &Path) -> Result<()> {
@@ -245,6 +246,16 @@ mod tests {
                 &scripts.join("hype-control"),
                 Path::new("/other")
             ));
+            assert!(!old_command(
+                unit,
+                command,
+                &scripts.join("hype-status"),
+                scripts
+            ));
         }
+        let status = b"/home/dj/.config/scripts/hype-status\0clipboard\0watch\0";
+        let deleted = Path::new("/home/dj/.config/scripts/hype-status (deleted)");
+        assert!(old_command(CLIPBOARD, status, deleted, scripts));
+        assert!(!old_command(SLEEP, status, deleted, scripts));
     }
 }

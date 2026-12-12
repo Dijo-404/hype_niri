@@ -37,7 +37,8 @@
   },
 
   "custom/caffeine": {
-    "exec": "~/.config/scripts/hype-control caffeine",
+    "exec": "~/.config/scripts/hype-status caffeine",
+    "exec-on-event": false,
     "return-type": "json",
     "interval": "once",
     "format": "{}",
@@ -45,7 +46,8 @@
     "signal": 15
   },
   "custom/power-profile": {
-    "exec": "~/.config/scripts/hype-control power-profile",
+    "exec": "~/.config/scripts/hype-status power-profile",
+    "exec-on-event": false,
     "return-type": "json",
     "interval": "once",
     "format": "{icon}",
@@ -123,7 +125,7 @@
 
   "group/connectivity": {
     "orientation": "horizontal",
-    "modules": ["custom/hotspot", "tray"]
+    "modules": ["custom/hotspot", "tray", "bluetooth"]
   },
   "custom/hotspot": {
     "exec": "~/.config/scripts/hype-status hotspot",
@@ -134,7 +136,7 @@
     "on-click-right": "~/.config/scripts/hype-control hotspot menu"
   },
   "image#stealth": {
-    "exec": "~/.config/scripts/hype-control stealth-indicator",
+    "exec": "~/.config/scripts/hype-status stealth-indicator",
     "interval": 30,
     "signal": 18,
     "size": 15

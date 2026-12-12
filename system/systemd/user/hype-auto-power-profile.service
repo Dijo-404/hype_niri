@@ -6,7 +6,8 @@ StartLimitIntervalSec=60
 StartLimitBurst=3
 
 [Service]
-ExecStart=%h/.config/scripts/hype-control auto-power-profile
+ExecStart=%h/.config/scripts/hype-status auto-power-profile
+Slice=background.slice
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=5

@@ -49,22 +49,18 @@ impl Entry {
         }
         Ok(())
     }
-    fn write_to(&self, mut writer: impl Write, blobs: bool) -> Result<()> {
+    fn write_to(&self, mut writer: impl Write, blob: Option<&str>) -> Result<()> {
         self.validate()?;
         writer.write_all(&(self.mime.len() as u16).to_le_bytes())?;
         writer.write_all(&(self.data.len() as u32).to_le_bytes())?;
         writer.write_all(self.mime.as_bytes())?;
-        if blobs && self.data.len() > BLOB_BYTES {
-            writer.write_all(blob_name(&self.data).as_bytes())?;
-        } else {
-            writer.write_all(&self.data)?;
-        }
+        writer.write_all(blob.map_or(&self.data[..], str::as_bytes))?;
         Ok(())
     }
     fn read_from(
         mut reader: impl Read,
         budget: usize,
-        blobs: Option<&Path>,
+        blobs: Option<(&Path, &mut HashSet<String>)>,
     ) -> Result<Option<Self>> {
         let mut mime_length = [0; 2];
         let mut data_length = [0; 4];
@@ -82,12 +78,14 @@ impl Entry {
             return Err(err("Invalid clipboard entry"));
         }
         let data = match blobs {
-            Some(blobs) if data_length > BLOB_BYTES => {
+            Some((blobs, verified)) if data_length > BLOB_BYTES => {
                 let mut name = [0; 64];
                 reader.read_exact(&mut name)?;
-                let Ok(data) = read_blob(blobs, std::str::from_utf8(&name)?, data_length) else {
+                let name = std::str::from_utf8(&name)?;
+                let Ok(data) = read_blob(blobs, name, data_length) else {
                     return Ok(None);
                 };
+                verified.insert(name.to_owned());
                 data
             }
             _ => {
@@ -119,6 +117,8 @@ impl Entry {
 #[derive(Default)]
 struct History {
     entries: Vec<Entry>,
+    /// Blob names whose contents matched their hash when this history was loaded.
+    verified: HashSet<String>,
 }
 impl History {
     fn insert(&mut self, entry: Entry) -> Result<bool> {
@@ -161,11 +161,20 @@ impl History {
         }
         self.entries.len() - original
     }
-    fn write_to(&self, mut writer: impl Write) -> Result<()> {
+    fn blob_names(&self) -> Vec<Option<String>> {
+        self.entries
+            .iter()
+            .map(|entry| (entry.data.len() > BLOB_BYTES).then(|| blob_name(&entry.data)))
+            .collect()
+    }
+    fn write_to(&self, mut writer: impl Write, blobs: &[Option<String>]) -> Result<()> {
+        if blobs.len() != self.entries.len() {
+            return Err(err("Clipboard blob names do not match the history"));
+        }
         writer.write_all(MAGIC)?;
         writer.write_all(&(self.entries.len() as u32).to_le_bytes())?;
-        for entry in &self.entries {
-            entry.write_to(&mut writer, true)?;
+        for (entry, blob) in self.entries.iter().zip(blobs) {
+            entry.write_to(&mut writer, blob.as_deref())?;
         }
         Ok(())
     }
@@ -184,9 +193,12 @@ impl History {
             return Err(err("Clipboard history entry limit exceeded"));
         }
         let mut entries = Vec::with_capacity(count);
+        let mut verified = HashSet::new();
         let mut budget = MAX_TOTAL_BYTES;
         for _ in 0..count {
-            let Some(entry) = Entry::read_from(&mut reader, budget, blobs)? else {
+            let Some(entry) =
+                Entry::read_from(&mut reader, budget, blobs.map(|dir| (dir, &mut verified)))?
+            else {
                 continue;
             };
             budget -= entry.data.len();
@@ -198,7 +210,7 @@ impl History {
         if reader.read(&mut [0])? != 0 {
             return Err(err("Trailing clipboard history data"));
         }
-        Ok(Self { entries })
+        Ok(Self { entries, verified })
     }
 }
 fn supported_mime(mime: &str) -> bool {
@@ -347,14 +359,15 @@ fn save(path: &Path, history: &History) -> Result<()> {
         .ok_or_else(|| err("Missing clipboard directory"))?;
     let blobs = blob_dir(path)?;
     private_dir(&blobs)?;
+    let names = history.blob_names();
     let mut kept = HashSet::new();
-    for entry in &history.entries {
-        if entry.data.len() <= BLOB_BYTES {
+    for (entry, name) in history.entries.iter().zip(&names) {
+        let Some(name) = name else {
             continue;
-        }
-        let name = blob_name(&entry.data);
-        let target = blobs.join(&name);
-        if read_blob(&blobs, &name, entry.data.len()).is_err() {
+        };
+        let target = blobs.join(name);
+        // load() hashed the verified blobs under the history lock this save still holds.
+        if !history.verified.contains(name) && read_blob(&blobs, name, entry.data.len()).is_err() {
             let mut staged = tempfile::NamedTempFile::new_in(&blobs)?;
             staged
                 .as_file()
@@ -363,7 +376,7 @@ fn save(path: &Path, history: &History) -> Result<()> {
             staged.as_file().sync_all()?;
             staged.persist(&target)?;
         }
-        kept.insert(name);
+        kept.insert(name.as_str());
     }
     let mut staged = tempfile::NamedTempFile::new_in(directory)?;
     staged
@@ -371,7 +384,7 @@ fn save(path: &Path, history: &History) -> Result<()> {
         .set_permissions(fs::Permissions::from_mode(0o600))?;
     {
         let mut writer = BufWriter::new(staged.as_file_mut());
-        history.write_to(&mut writer)?;
+        history.write_to(&mut writer, &names)?;
         writer.flush()?;
     }
     let mut orphans = Vec::new();
@@ -668,7 +681,7 @@ fn import_legacy(explicit: bool, source: Option<&Path>) -> Result<Option<usize>>
     }
     Ok(Some(count))
 }
-async fn watch() -> Result<()> {
+pub async fn watch() -> Result<()> {
     let Some(_singleton) = runtime::lock("hype-clipboard-watch.lock", Duration::ZERO)? else {
         return Ok(());
     };
@@ -707,6 +720,11 @@ async fn watch() -> Result<()> {
             })();
             if let Err(error) = saved {
                 eprintln!("Clipboard history skipped offer: {error}");
+            }
+            // Return the freed copy of the history to the kernel; glibc keeps this thread's arena.
+            #[cfg(target_env = "gnu")]
+            unsafe {
+                libc::malloc_trim(0);
             }
         }
         Ok(())
@@ -754,7 +772,7 @@ fn start_owner(entry: &Entry) -> Result<()> {
         .stderr(Stdio::null())
         .spawn()?;
     let transfer = (|| -> Result<()> {
-        entry.write_to(&mut parent, false)?;
+        entry.write_to(&mut parent, None)?;
         parent.shutdown(Shutdown::Write)?;
         let mut ready = [0; 1];
         parent.read_exact(&mut ready)?;
@@ -877,7 +895,7 @@ mod tests {
     use super::*;
     fn encode(history: &History) -> Vec<u8> {
         let mut bytes = Vec::new();
-        history.write_to(&mut bytes).unwrap();
+        history.write_to(&mut bytes, &history.blob_names()).unwrap();
         bytes
     }
     fn entry(mime: &str, data: &[u8]) -> Entry {
@@ -985,7 +1003,7 @@ mod tests {
         let other = entry("image/png", &vec![8; BLOB_BYTES + 1]);
         let mut legacy = LEGACY_MAGIC.to_vec();
         legacy.extend(1u32.to_le_bytes());
-        large.write_to(&mut legacy, false).unwrap();
+        large.write_to(&mut legacy, None).unwrap();
         runtime::atomic_write(&path, &legacy).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(load(&path).unwrap().entries, std::slice::from_ref(&large));
@@ -997,7 +1015,12 @@ mod tests {
         assert!(fs::metadata(&path).unwrap().len() < 1024);
         let blob = blobs.join(blob_name(&large.data));
         assert_eq!(fs::metadata(&blob).unwrap().mode() & 0o777, 0o600);
-        assert_eq!(load(&path).unwrap().entries, history.entries);
+        let loaded = load(&path).unwrap();
+        assert_eq!(loaded.entries, history.entries);
+        assert_eq!(
+            loaded.verified,
+            HashSet::from([blob_name(&large.data), blob_name(&other.data)])
+        );
         fs::write(blobs.join("unrelated"), b"kept").unwrap();
         history.entries.retain(|entry| entry != &large);
         save(&path, &history).unwrap();
@@ -1014,7 +1037,8 @@ mod tests {
         same_length[0] = 7;
         fs::write(&blob, &same_length).unwrap();
         fs::set_permissions(&blob, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(load(&path).unwrap().entries.is_empty());
+        let dropped = load(&path).unwrap();
+        assert!(dropped.entries.is_empty() && dropped.verified.is_empty());
         save(&path, &history).unwrap();
         assert_eq!(load(&path).unwrap().entries, [large]);
         history.entries.insert(0, entry("text/plain", b"small"));
@@ -1179,8 +1203,10 @@ mod protocol_tests {
             "Refuse to test against desktop history"
         );
         update(None).unwrap();
+        // The user service runs the watcher from the GTK-free status binary.
+        let status = binary.with_file_name("hype-status");
         let mut watcher = Child(
-            Command::new(&binary)
+            Command::new(&status)
                 .args(["clipboard", "watch"])
                 .spawn()
                 .unwrap(),

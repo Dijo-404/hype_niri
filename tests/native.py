@@ -525,9 +525,9 @@ class NativeRuntimeTests(unittest.TestCase):
             "The typed D-Bus fixture encountered an unexpected request",
         )
 
-    def run_control(self, *args, success=True):
+    def run_control(self, *args, success=True, binary=BINARY):
         result = subprocess.run(
-            self.launch + list(args),
+            self.launch[:-1] + [str(binary), *args],
             env=self.environment,
             capture_output=True,
             text=True,
@@ -539,7 +539,7 @@ class NativeRuntimeTests(unittest.TestCase):
 
     def start_policy(self):
         process = subprocess.Popen(
-            self.launch + ["auto-power-profile"],
+            self.launch[:-1] + [str(STATUS), "auto-power-profile"],
             env=self.environment,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -786,6 +786,25 @@ class NativeRuntimeTests(unittest.TestCase):
         supported_profiles("power-saver")
         self.run_control("power-profile", "cycle")
         self.assertEqual(len(self.bus.snapshot()["sets"]), 4)
+
+    @unittest.skipUnless(STATUS.is_file(), "Build the hype-status binary")
+    def test_status_binary_runs_headless_controls_without_gtk(self):
+        if shutil.which("readelf"):
+            needed = subprocess.run(
+                ["readelf", "-d", str(STATUS)],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+            self.assertIn("libglib-2.0", needed)
+            self.assertNotIn("libgtk-4", needed)
+        status = self.run_control("power-profile", binary=STATUS).stdout
+        self.assertEqual(json.loads(status)["class"], "performance")
+        self.run_control("power-profile", "cycle", binary=STATUS)
+        self.assertEqual(self.bus.snapshot()["sets"], ["power-saver"])
+        menu = self.run_control("power-profile", "menu", success=False, binary=STATUS)
+        self.assertIn("hype-control power-profile menu", menu.stderr)
+        self.assertEqual(self.bus.snapshot()["sets"], ["power-saver"])
 
     def test_power_check_reports_boundaries_without_writing(self):
         for battery, percentage, policy in [

@@ -68,7 +68,9 @@ def main():
             LD_LIBRARY_PATH=f"{Path.home() / '.local/lib'}:{prefix / 'lib'}",
             PKG_CONFIG_PATH=f"{Path.home() / '.local/lib/pkgconfig'}:{prefix / 'lib/pkgconfig'}",
             HYPE_NATIVE_PROTOCOL_TESTS="1",
-            HYPE_CONTROL_TEST_BINARY=str(REPO / "target/debug/hype-control"),
+            HYPE_CONTROL_TEST_BINARY=os.environ.get(
+                "HYPE_CONTROL_BINARY", str(REPO / "target/debug/hype-control")
+            ),
         )
         # Keep HOME only for Cargo's existing toolchain; all desktop XDG roots are private.
         bus = subprocess.Popen(
