@@ -1,6 +1,13 @@
-typeset -g POWERLEVEL9K_INSTANT_PROMPT=off
-
 [[ $- != *i* ]] && return
+
+if [[ -z "${HYPE_NIRI_FASTFETCH_SHOWN:-}" && -t 1 ]] && command -v fastfetch >/dev/null; then
+    export HYPE_NIRI_FASTFETCH_SHOWN=1
+    fastfetch
+fi
+
+if [[ -r "${XDG_CACHE_HOME:-$HOME/.cache}/p10k-instant-prompt-${(%):-%n}.zsh" ]]; then
+    source "${XDG_CACHE_HOME:-$HOME/.cache}/p10k-instant-prompt-${(%):-%n}.zsh"
+fi
 
 
 alias c='clear'
@@ -144,7 +151,15 @@ setopt SHARE_HISTORY
 
 autoload -Uz compinit
 mkdir -p "${XDG_CACHE_HOME:-$HOME/.cache}/zsh"
-compinit -i -d "${XDG_CACHE_HOME:-$HOME/.cache}/zsh/zcompdump"
+() {
+    setopt local_options extended_glob
+    if [[ -n $1(#qN.mh-24) ]]; then
+        compinit -C -d "$1"
+    else
+        # compinit leaves an unchanged dump alone, so touch it to skip the audit for the next 24 h.
+        compinit -i -d "$1" && touch -c -- "$1"
+    fi
+} "${XDG_CACHE_HOME:-$HOME/.cache}/zsh/zcompdump"
 zstyle ':completion:*' matcher-list 'm:{a-z}={A-Z}'
 
 for fzf_tab_plugin in \
@@ -165,11 +180,6 @@ autoload -Uz colors && colors
 [[ -f /usr/share/zsh-theme-powerlevel10k/powerlevel10k.zsh-theme ]] && \
     source /usr/share/zsh-theme-powerlevel10k/powerlevel10k.zsh-theme
 
-if [[ -z "${HYPE_NIRI_FASTFETCH_SHOWN:-}" && -t 1 ]] && command -v fastfetch >/dev/null; then
-    export HYPE_NIRI_FASTFETCH_SHOWN=1
-    fastfetch
-fi
-
 
 [[ -f /usr/share/zsh/plugins/zsh-autosuggestions/zsh-autosuggestions.zsh ]] && \
     source /usr/share/zsh/plugins/zsh-autosuggestions/zsh-autosuggestions.zsh
@@ -188,6 +198,7 @@ export ZSH_AUTOSUGGEST_HIGHLIGHT_STYLE="fg=245"
 
 [[ -d "$HOME/.opencode/bin" ]] && export PATH="$HOME/.opencode/bin:$PATH"
 [[ -d "$HOME/.npm-global/bin" ]] && export PATH="$HOME/.npm-global/bin:$PATH"
+[[ -d "$HOME/.local/opt/node/bin" ]] && export PATH="$PATH:$HOME/.local/opt/node/bin"
 
 if [[ -d "$HOME/.bun" ]]; then
     export BUN_INSTALL="$HOME/.bun"
