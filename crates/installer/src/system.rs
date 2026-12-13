@@ -1,4 +1,4 @@
-use crate::{CommandOutput, Installer, Result, error};
+use crate::{CommandOutput, Installer, Result, config::path_arg, effective_uid, error, executable};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read},
@@ -472,6 +472,15 @@ impl Installer {
         for (source, destination) in OOM_FILES {
             let contents = fs::read(self.source.join(source))?;
             self.write_system(destination, &contents, 0o644)?;
+            let (parent, _) = destination.rsplit_once('/').unwrap_or_default();
+            // A former `sudo hype-install --setup-oomd` left these 0700, hidden from the user manager.
+            if self
+                .system(parent)
+                .metadata()
+                .is_ok_and(|meta| meta.permissions().mode() & 0o005 != 0o005)
+            {
+                self.privileged("chmod", &["go+rx", parent])?;
+            }
         }
         self.privileged("systemctl", &["enable", "--now", OOMD])?;
         self.reload_user_manager("The app OOM policy");
@@ -506,11 +515,7 @@ impl Installer {
     }
 
     fn user_systemctl(&self, args: &[&str]) -> Result<CommandOutput> {
-        let full = user_systemctl_args(effective_uid(), std::env::var("SUDO_USER").ok(), args);
-        self.checked_output(
-            "systemctl",
-            &full.iter().map(String::as_str).collect::<Vec<_>>(),
-        )
+        self.checked_output("systemctl", &[&["--user"], args].concat())
     }
 
     fn reload_user_manager(&self, change: &str) {
@@ -1052,20 +1057,6 @@ impl Installer {
     }
 }
 
-fn effective_uid() -> u32 {
-    // SAFETY: geteuid has no preconditions.
-    unsafe { libc::geteuid() }
-}
-
-fn user_systemctl_args(euid: u32, sudo_user: Option<String>, args: &[&str]) -> Vec<String> {
-    let mut full = vec!["--user".to_owned()];
-    if let Some(user) = sudo_user.filter(|_| euid == 0) {
-        full.extend(["-M".to_owned(), format!("{user}@")]);
-    }
-    full.extend(args.iter().map(|arg| (*arg).to_owned()));
-    full
-}
-
 fn warp_result(output: Result<CommandOutput>) -> std::result::Result<(), String> {
     let output = output.map_err(|cause| cause.to_string())?;
     if output.success() {
@@ -1090,11 +1081,6 @@ fn warn_warp(installer: &Installer, message: &str, diagnostics: &str) {
     installer.warn(format_args!(
         "Inspect WARP logs with: journalctl -u warp-svc"
     ));
-}
-
-fn path_arg(path: &Path) -> Result<&str> {
-    path.to_str()
-        .ok_or_else(|| error(format!("Path is not valid UTF-8: {}", path.display())))
 }
 
 fn add_option(list: &str, option: &str) -> String {
@@ -1960,11 +1946,6 @@ impl Installer {
     }
 }
 
-fn executable(path: &Path) -> bool {
-    path.metadata()
-        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-}
-
 fn path_exists(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
@@ -2057,22 +2038,5 @@ mod lock_tests {
         drop(lock);
         assert!(lock_stealth(&path, true, "busy").is_ok());
         drop(inherited);
-    }
-}
-
-#[cfg(test)]
-mod user_manager_tests {
-    use super::*;
-    #[test]
-    fn user_manager_is_reached_through_sudo_user_only_as_root() {
-        let args = |euid, user: Option<&str>| {
-            user_systemctl_args(euid, user.map(str::to_owned), &["show", "app.slice"])
-        };
-        assert_eq!(
-            args(0, Some("dj")),
-            ["--user", "-M", "dj@", "show", "app.slice"]
-        );
-        assert_eq!(args(1000, Some("dj")), ["--user", "show", "app.slice"]);
-        assert_eq!(args(0, None), ["--user", "show", "app.slice"]);
     }
 }

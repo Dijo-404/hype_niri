@@ -578,6 +578,22 @@ fn oomd_setup_moves_the_policy_to_app_slice_and_reloads_the_user_manager() {
 }
 
 #[test]
+fn oomd_setup_reopens_drop_in_directories_a_root_run_hid_from_the_user_manager() {
+    let mut f = Fixture::new();
+    f.prepare_oom();
+    let hidden = f.installer.system("/etc/systemd/user/app.slice.d");
+    fs::create_dir_all(&hidden).unwrap();
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o700)).unwrap();
+    f.installer.setup_oomd().unwrap();
+    let chmods: Vec<_> = f
+        .log()
+        .into_iter()
+        .filter(|call| call.contains("chmod"))
+        .collect();
+    assert_eq!(chmods, ["sudo chmod go+rx /etc/systemd/user/app.slice.d"]);
+}
+
+#[test]
 fn repository_oom_policy_covers_only_apps_and_keeps_units_after_kernel_kills() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let read = |path: &str| fs::read_to_string(root.join(path)).unwrap();

@@ -324,17 +324,20 @@ impl Runner for ProcessRunner {
     }
 }
 pub fn available(program: &str) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    let executable = |p: PathBuf| {
-        p.is_file()
-            && p.metadata()
-                .is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
-    };
     if program.contains('/') {
-        return executable(PathBuf::from(program));
+        return executable(Path::new(program));
     }
     std::env::var_os("PATH")
-        .is_some_and(|paths| std::env::split_paths(&paths).any(|p| executable(p.join(program))))
+        .is_some_and(|paths| std::env::split_paths(&paths).any(|p| executable(&p.join(program))))
+}
+pub(crate) fn executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+pub fn effective_uid() -> u32 {
+    // SAFETY: geteuid has no preconditions.
+    unsafe { libc::geteuid() }
 }
 pub struct NvidiaNotice {
     pub message: String,
@@ -390,7 +393,7 @@ impl Installer {
     pub fn write_system(&self, absolute: &str, contents: &[u8], mode: u32) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let destination = self.system(absolute);
-        if self.root != Path::new("/") || unsafe { libc::geteuid() } == 0 {
+        if self.root != Path::new("/") || effective_uid() == 0 {
             if let Some(parent) = destination.parent() {
                 std::fs::create_dir_all(parent)?;
             }
