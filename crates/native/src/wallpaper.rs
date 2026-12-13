@@ -492,6 +492,13 @@ fn lock_size((width, height): (u32, u32), outputs: &[BgInfo]) -> Option<(u32, u3
     let (w, h) = (scale(width), scale(height));
     (u64::from(w) * u64::from(h) * 4 <= u64::from(width) * u64::from(height) * 3).then_some((w, h))
 }
+// Resample a large source once; every output group and the lock copy start from this cover.
+fn cover(image: DynamicImage, outputs: &[BgInfo]) -> DynamicImage {
+    match lock_size((image.width(), image.height()), outputs) {
+        Some((width, height)) => image.resize_exact(width, height, FilterType::Lanczos3),
+        None => image,
+    }
+}
 fn lock_target(
     lock: &Path,
     source: &Path,
@@ -514,11 +521,11 @@ fn points_to(link: &Path, target: &Path) -> bool {
 fn update_lock(
     lock: &Path,
     source: &Path,
+    dim: (u32, u32),
     image: &DynamicImage,
     outputs: &[BgInfo],
     copy: bool,
 ) -> Result<()> {
-    let dim = (image.width(), image.height());
     let (target, size) = lock_target(lock, source, dim, copy, outputs)?;
     if points_to(lock, &target) {
         return Ok(());
@@ -617,6 +624,8 @@ fn apply(path: &Path, outputs: &[BgInfo], animate: bool) -> Result<bool> {
     }
     let path = path.canonicalize()?;
     let (image, orientation) = decode(&path)?;
+    let dim = (image.width(), image.height());
+    let image = cover(image, outputs);
     let (request, animated) = build_request(&path, &image, outputs, animate)?;
     if !matches!(
         request_at(
@@ -630,7 +639,7 @@ fn apply(path: &Path, outputs: &[BgInfo], animate: bool) -> Result<bool> {
     }
     let copy = lock_copy_allowed(image.color().has_alpha(), orientation, animated);
     let lock = lock_link();
-    if let Err(error) = update_lock(&lock, &path, &image, outputs, copy) {
+    if let Err(error) = update_lock(&lock, &path, dim, &image, outputs, copy) {
         eprintln!("Lock screen wallpaper copy failed: {error}");
         let _ = update_link(&lock, &path, |_| Ok(true));
     }
@@ -941,6 +950,14 @@ mod tests {
         assert_eq!(lock_size((6600, 3600), &[]), None);
     }
     #[test]
+    fn cover_resamples_large_sources_to_the_lock_size_only() {
+        let outputs = [output("eDP-1", (288, 180)), output("DP-3", (256, 144))];
+        let large = cover(DynamicImage::new_rgb8(660, 360), &outputs);
+        assert_eq!((large.width(), large.height()), (330, 180));
+        let small = cover(DynamicImage::new_rgb8(290, 181), &outputs);
+        assert_eq!((small.width(), small.height()), (290, 181));
+    }
+    #[test]
     fn lock_copy_follows_source_and_outputs() {
         let temp = tempfile::tempdir().unwrap();
         let lock = temp.path().join("state/lock_wallpaper");
@@ -954,12 +971,13 @@ mod tests {
             second.canonicalize().unwrap(),
         );
         let outputs = [output("eDP-1", (288, 180)), output("DP-3", (256, 144))];
-        update_lock(&lock, &first, &image, &outputs, true).unwrap();
+        let base = cover(image.clone(), &outputs);
+        update_lock(&lock, &first, (600, 360), &base, &outputs, true).unwrap();
         let copy = lock.canonicalize().unwrap();
         assert_eq!(copy.extension().unwrap(), "jpg");
         assert_eq!(image::image_dimensions(&copy).unwrap(), (300, 180));
         let written = fs::metadata(&copy).unwrap().modified().unwrap();
-        update_lock(&lock, &first, &image, &outputs, true).unwrap();
+        update_lock(&lock, &first, (600, 360), &image, &outputs, true).unwrap();
         assert_eq!(fs::metadata(&copy).unwrap().modified().unwrap(), written);
         assert!(restored_from_cache(&first, &outputs, &lock, |_| Some(
             first.to_str().unwrap().into()
@@ -971,14 +989,14 @@ mod tests {
         assert!(!restored_from_cache(&first, &wider, &lock, |_| Some(
             first.to_str().unwrap().into()
         )));
-        update_lock(&lock, &second, &image, &outputs, true).unwrap();
+        update_lock(&lock, &second, (600, 360), &image, &outputs, true).unwrap();
         let second_copy = lock.canonicalize().unwrap();
         assert!(copy.exists());
         assert_eq!(fs::read_dir(lock_cache(&lock)).unwrap().count(), 2);
-        update_lock(&lock, &second, &image, &outputs, false).unwrap();
+        update_lock(&lock, &second, (600, 360), &image, &outputs, false).unwrap();
         assert_eq!(fs::read_link(&lock).unwrap(), second);
         assert!(!copy.exists() && second_copy.exists());
-        update_lock(&lock, &first, &image, &outputs, false).unwrap();
+        update_lock(&lock, &first, (600, 360), &image, &outputs, false).unwrap();
         assert_eq!(fs::read_dir(lock_cache(&lock)).unwrap().count(), 0);
         assert_eq!(fs::read_dir(lock.parent().unwrap()).unwrap().count(), 2);
     }
@@ -997,16 +1015,16 @@ mod tests {
         };
         let opaque = DynamicImage::new_rgb8(600, 360);
         let plain = save("plain.png", &opaque);
-        update_lock(&lock, &plain, &opaque, &outputs, true).unwrap();
+        update_lock(&lock, &plain, (600, 360), &opaque, &outputs, true).unwrap();
         assert!(skip(&plain));
         let quoted = save("Monet's garden.png", &opaque);
-        update_lock(&lock, &quoted, &opaque, &outputs, true).unwrap();
+        update_lock(&lock, &quoted, (600, 360), &opaque, &outputs, true).unwrap();
         assert!(!skip(&quoted));
         let translucent = DynamicImage::new_rgba8(600, 360);
         let alpha = save("alpha.png", &translucent);
-        update_lock(&lock, &alpha, &translucent, &outputs, false).unwrap();
+        update_lock(&lock, &alpha, (600, 360), &translucent, &outputs, false).unwrap();
         assert!(skip(&alpha));
-        update_lock(&lock, &alpha, &translucent, &outputs, true).unwrap();
+        update_lock(&lock, &alpha, (600, 360), &translucent, &outputs, true).unwrap();
         assert!(!skip(&alpha));
         let rotated = temp.path().join("rotated.jpg");
         let mut encoder = JpegEncoder::new(fs::File::create(&rotated).unwrap());
@@ -1017,7 +1035,7 @@ mod tests {
         .unwrap();
         opaque.write_with_encoder(encoder).unwrap();
         let rotated = rotated.canonicalize().unwrap();
-        update_lock(&lock, &rotated, &opaque, &outputs, true).unwrap();
+        update_lock(&lock, &rotated, (600, 360), &opaque, &outputs, true).unwrap();
         assert!(!skip(&rotated));
     }
     #[test]
@@ -1045,7 +1063,15 @@ mod tests {
         update_link(&current, &first, |_| Ok(true)).unwrap();
         ensure_lock(&lock, &current, unknown).unwrap();
         assert_eq!(fs::read_link(&lock).unwrap(), first);
-        update_lock(&lock, &first, &image, &[output("DP-1", (300, 180))], true).unwrap();
+        update_lock(
+            &lock,
+            &first,
+            (600, 360),
+            &image,
+            &[output("DP-1", (300, 180))],
+            true,
+        )
+        .unwrap();
         let copy = fs::read_link(&lock).unwrap();
         ensure_lock(&lock, &current, unknown).unwrap();
         assert_eq!(fs::read_link(&lock).unwrap(), copy);
