@@ -263,7 +263,7 @@ impl Installer {
             }
         }
         if !official.is_empty() {
-            let mut args = vec!["pacman", "-S", "--needed", "--noconfirm"];
+            let mut args = [&["pacman", "-S", "--needed"][..], self.noconfirm()].concat();
             args.extend(official);
             if let Err(failure) = self.runner.run_logged("sudo", &args, log.path()) {
                 return Err(self.package_failure(
@@ -679,7 +679,7 @@ mod tests {
         assert!(
             calls
                 .iter()
-                .any(|c| c == "sudo pacman -S --needed --noconfirm official")
+                .any(|c| c == "sudo pacman -S --needed official")
         );
         assert!(calls.iter().any(|c| c == "yay -Si --aur aur/missing"));
         assert!(
@@ -706,7 +706,7 @@ mod tests {
         assert!(
             calls
                 .iter()
-                .any(|c| c == "sudo pacman -S --needed --noconfirm official")
+                .any(|c| c == "sudo pacman -S --needed official")
         );
         assert!(
             !calls
