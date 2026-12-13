@@ -1304,7 +1304,7 @@ impl Installer {
     }
 }
 
-fn cargo_jobs(meminfo: &str, cpus: usize, configured: Option<usize>) -> Option<usize> {
+pub(crate) fn cargo_jobs(meminfo: &str, cpus: usize, configured: Option<usize>) -> Option<usize> {
     meminfo
         .lines()
         .find_map(|line| line.strip_prefix("MemAvailable:"))
