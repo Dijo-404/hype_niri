@@ -180,16 +180,7 @@ fn label(path: &Path) -> String {
         .replace('\t', "\\t")
 }
 fn socket_path() -> PathBuf {
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", unsafe { libc::geteuid() })));
-    let wayland = std::env::var_os("WAYLAND_DISPLAY").unwrap_or_else(|| "wayland-0".into());
-    let mut name = Path::new(&wayland)
-        .file_name()
-        .unwrap_or(&wayland)
-        .to_os_string();
-    name.push("-awww-daemon.sock");
-    runtime.join(name)
+    std::ffi::OsStr::from_bytes(IpcSocket::path("").into_c_string().as_bytes()).into()
 }
 fn daemon_ready() -> Result<bool> {
     match request_at(&socket_path(), RequestSend::Ping, Duration::from_secs(5))? {
@@ -258,6 +249,21 @@ fn request_at(socket: &Path, request: RequestSend, timeout: Duration) -> Result<
     let millis = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
     if unsafe { libc::poll(&mut answer, 1, millis) } != 1 {
         return Err(err("awww did not answer in time"));
+    }
+    let mut header = [0u8; 16];
+    let peeked = unsafe {
+        libc::recv(
+            answer.fd,
+            header.as_mut_ptr().cast(),
+            header.len(),
+            libc::MSG_PEEK | libc::MSG_WAITALL,
+        )
+    };
+    let code = u64::from_ne_bytes(header[..8].try_into()?);
+    let len = u64::from_ne_bytes(header[8..].try_into()?);
+    // awww panics unless the answer is ResOk 5 to ResInfo 8, and ResInfo needs shared memory.
+    if peeked != 16 || !(5..=8).contains(&code) || (code == 8 && len == 0) {
+        return Err(err("awww closed the connection without a valid answer"));
     }
     Ok(Answer::receive(
         socket.recv().map_err(|e| err(e.to_string()))?,
@@ -928,6 +934,33 @@ mod tests {
         });
         assert!(request_at(&path, RequestSend::Query, Duration::from_millis(50)).is_err());
         done.send(()).unwrap();
+        server.join().unwrap();
+    }
+    #[test]
+    fn closed_or_malformed_answers_are_errors_not_panics() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("awww.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let info_without_memory = [8u64.to_ne_bytes(), [0; 8]].concat();
+        let replies = [vec![], vec![5, 0, 0], vec![0; 16], info_without_memory];
+        let count = replies.len();
+        let server = std::thread::spawn(move || {
+            for reply in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0; 16];
+                std::io::Read::read_exact(&mut stream, &mut request).unwrap();
+                std::io::Write::write_all(&mut stream, &reply).unwrap();
+            }
+        });
+        for _ in 0..count {
+            let Err(error) = request_at(&path, RequestSend::Query, Duration::from_secs(5)) else {
+                panic!("accepted a malformed answer");
+            };
+            assert!(
+                error.to_string().contains("without a valid answer"),
+                "{error}"
+            );
+        }
         server.join().unwrap();
     }
     fn output(name: &str, dim: (u32, u32)) -> BgInfo {
