@@ -499,7 +499,7 @@ impl Controller {
         let selected = players
             .values()
             .filter_map(|proxy| {
-                crate::mpris::priority(|key| proxy.cached_property(key), "PlayPause")
+                hype_desktop::media::mpris::priority(|key| proxy.cached_property(key), "PlayPause")
                     .map(|rank| (rank, proxy))
             })
             .min_by_key(|(rank, _)| *rank)
@@ -686,11 +686,14 @@ impl Controller {
     pub fn toggle(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
-            let output = gio::spawn_blocking(crate::services::focused_output)
-                .await
-                .ok()
-                .and_then(|result| result.ok())
-                .flatten();
+            let output = gio::spawn_blocking(|| {
+                hype_desktop::ipc::request("FocusedOutput".into()).ok()?["FocusedOutput"]["name"]
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .await
+            .ok()
+            .flatten();
             let Some(this) = weak.upgrade() else {
                 return;
             };

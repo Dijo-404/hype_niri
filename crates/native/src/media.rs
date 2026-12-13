@@ -4,7 +4,7 @@ use gtk::{glib, prelude::*};
 use std::collections::HashMap;
 
 #[path = "mpris.rs"]
-mod mpris;
+pub mod mpris;
 
 const PLAYER: &str = "org.mpris.MediaPlayer2.Player";
 const PATH: &str = "/org/mpris/MediaPlayer2";
