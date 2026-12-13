@@ -46,17 +46,23 @@ fn lock_link() -> PathBuf {
 fn lock_cache(lock: &Path) -> PathBuf {
     lock.with_file_name("lock_cache")
 }
-fn collect_images(dir: &Path, images: &mut Vec<PathBuf>) -> Result<()> {
-    if !dir.is_dir() {
-        return Ok(());
-    }
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let kind = entry.file_type()?;
+fn collect_images(dir: &Path, images: &mut Vec<PathBuf>) {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            eprintln!("Skipping wallpaper directory {}: {error}", dir.display());
+            return;
+        }
+    };
+    for entry in entries.flatten() {
         let path = entry.path();
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
         if kind.is_dir() {
-            collect_images(&path, images)?;
-        } else if kind.is_file()
+            collect_images(&path, images);
+        } else if path.is_file()
+            && path.to_str().is_some()
             && path.extension().is_some_and(|s| {
                 [b"png".as_slice(), b"jpg", b"jpeg", b"webp"]
                     .iter()
@@ -66,19 +72,17 @@ fn collect_images(dir: &Path, images: &mut Vec<PathBuf>) -> Result<()> {
             images.push(path);
         }
     }
-    Ok(())
 }
-fn images(dir: &Path) -> Result<Vec<PathBuf>> {
+fn images(dir: &Path) -> Vec<PathBuf> {
     let mut images = Vec::new();
-    collect_images(dir, &mut images)?;
+    if dir.is_dir() {
+        collect_images(dir, &mut images);
+    }
     images.sort();
-    Ok(images)
+    images
 }
 pub(crate) fn configured() -> bool {
-    current_link().is_file()
-        || wallpaper_dir()
-            .and_then(|dir| images(&dir))
-            .is_ok_and(|images| !images.is_empty())
+    current_link().is_file() || wallpaper_dir().is_ok_and(|dir| !images(&dir).is_empty())
 }
 fn update_link(
     link: &Path,
@@ -107,7 +111,7 @@ fn ensure(link: &Path, dir: &Path) -> Result<()> {
     if link.is_file() {
         return Ok(());
     }
-    let Some(first) = images(dir)?.into_iter().next() else {
+    let Some(first) = images(dir).into_iter().next() else {
         return Ok(());
     };
     update_link(link, &first, |_| Ok(true))
@@ -651,16 +655,15 @@ fn apply(path: &Path, outputs: &[BgInfo], animate: bool) -> Result<bool> {
     }
     Ok(true)
 }
-pub async fn run(command: &str, args: &[String]) -> Result<()> {
-    if command != "wallpaper" {
-        return Err(err(format!("Unknown wallpaper command: {command}")));
-    }
-    let Some(guard) = runtime::lock("hype-wallpaper.lock", Duration::from_secs(2))? else {
+pub async fn run(_command: &str, args: &[String]) -> Result<()> {
+    let action = args.first().map(String::as_str).unwrap_or("");
+    // The sleep locker calls `ensure` in-process and must not wait behind a wallpaper change.
+    let wait = Duration::from_secs(if action == "ensure" { 0 } else { 2 });
+    let Some(guard) = runtime::lock("hype-wallpaper.lock", wait)? else {
         return Ok(());
     };
     let dir = wallpaper_dir()?;
     let current = current_link();
-    let action = args.first().map(String::as_str).unwrap_or("");
     match action {
         "ensure" => {
             ensure(&current, &dir)?;
@@ -668,7 +671,7 @@ pub async fn run(command: &str, args: &[String]) -> Result<()> {
                 outputs(Duration::from_millis(200)).ok()
             })?;
         }
-        "init" | "current" | "restore" | "sync" => {
+        "init" | "current" | "sync" => {
             if current.is_file() {
                 let (started, outputs) = daemon().await?;
                 let restored = action == "init"
@@ -679,13 +682,16 @@ pub async fn run(command: &str, args: &[String]) -> Result<()> {
                 if !restored {
                     apply(&current, &outputs, false)?;
                 }
-            } else if let Some(first) = images(&dir)?.into_iter().next() {
+            } else if let Some(first) = images(&dir).into_iter().next() {
                 let (_, outputs) = daemon().await?;
                 update_link(&current, &first, |path| apply(path, &outputs, false))?;
             }
         }
         "random" => {
-            let images = images(&dir)?;
+            let mut images = images(&dir);
+            if images.len() > 1 {
+                images.retain(|image| !points_to(&current, image));
+            }
             if !images.is_empty() {
                 let image = &images[rand::rng().random_range(0..images.len())];
                 let (_, outputs) = daemon().await?;
@@ -693,7 +699,7 @@ pub async fn run(command: &str, args: &[String]) -> Result<()> {
             }
         }
         "select" => {
-            let images = images(&dir)?;
+            let images = images(&dir);
             if images.is_empty() {
                 return Ok(());
             }
@@ -720,9 +726,8 @@ pub async fn run(command: &str, args: &[String]) -> Result<()> {
             let image = images
                 .get(index)
                 .ok_or_else(|| err("Invalid wallpaper selection"))?;
-            let Some(_guard) = runtime::lock("hype-wallpaper.lock", Duration::from_secs(2))? else {
-                return Ok(());
-            };
+            let _guard = runtime::lock("hype-wallpaper.lock", Duration::from_secs(2))?
+                .ok_or_else(|| err("Another wallpaper change is still running"))?;
             if image.is_file() {
                 let (_, outputs) = daemon().await?;
                 update_link(&current, image, |path| apply(path, &outputs, true))?;
@@ -732,7 +737,7 @@ pub async fn run(command: &str, args: &[String]) -> Result<()> {
             let image = Path::new(path);
             if !image.is_file() {
                 return Err(err(
-                    "Usage: hype-control wallpaper {ensure|init|current|restore|sync|random|select|<path>}",
+                    "Usage: hype-control wallpaper {ensure|init|current|sync|random|select|<path>}",
                 ));
             }
             let (_, outputs) = daemon().await?;
@@ -781,7 +786,7 @@ mod tests {
         assert_eq!(fs::read_link(&link).unwrap(), new);
     }
     #[test]
-    fn discovery_recurses_without_following_symlink_directories() {
+    fn discovery_skips_unreadable_and_non_utf8_entries_and_symlink_directories() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
         fs::create_dir(dir.join("nested")).unwrap();
@@ -789,7 +794,21 @@ mod tests {
         fs::write(dir.join("2.webp"), []).unwrap();
         fs::write(dir.join("ignored.txt"), []).unwrap();
         symlink(dir, dir.join("nested/loop")).unwrap();
-        assert_eq!(images(dir).unwrap().len(), 2);
+        symlink(dir.join("2.webp"), dir.join("linked.png")).unwrap();
+        fs::write(dir.join(std::ffi::OsStr::from_bytes(b"latin\xff.png")), []).unwrap();
+        let locked = dir.join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+        let found = images(dir);
+        fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        assert_eq!(
+            found,
+            [
+                dir.join("2.webp"),
+                dir.join("linked.png"),
+                dir.join("nested/1.jpg")
+            ]
+        );
     }
     #[test]
     fn thumbnail_cache_changes_with_source_and_limits_dimensions() {
