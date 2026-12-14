@@ -137,6 +137,7 @@
   },
   "image#stealth": {
     "exec": "~/.config/scripts/hype-status stealth-indicator",
+    "interval": 300,
     "signal": 18,
     "size": 15
   },
