@@ -1,7 +1,7 @@
 use crate::{
     model::{FocusTimer, Stopwatch, Weather, WriteQueue},
     services::{Audio, Backlight, Media},
-    shelf::{CachedFile, Shelf},
+    shelf::{CachedFile, MAX_ITEMS, Shelf},
     ui::{State, View},
 };
 use gtk::{gio, glib, prelude::*};
@@ -11,7 +11,7 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     rc::Rc,
-    time::{Duration, Instant},
+    time::{Duration, SystemTime},
 };
 
 #[derive(Clone, Debug)]
@@ -163,9 +163,12 @@ impl Controller {
     pub fn shelf_files(&self) -> Vec<Rc<CachedFile>> {
         self.shelf.borrow().files()
     }
+    pub fn shelf_room(&self) -> usize {
+        MAX_ITEMS.saturating_sub(self.shelf_files().len())
+    }
     pub fn store_files(self: &Rc<Self>, files: Vec<CachedFile>) {
         if !files.is_empty() {
-            self.shelf.borrow_mut().add(files, Instant::now());
+            self.shelf.borrow_mut().add(files, SystemTime::now());
             self.sync_shelf();
         }
     }
@@ -179,14 +182,13 @@ impl Controller {
         self.sync_shelf();
     }
     pub fn keep_shelf(&self) {
-        std::mem::forget(self.shelf.take());
+        self.shelf.take().keep();
     }
     fn sync_shelf(self: &Rc<Self>) {
         if let Some(source) = self.shelf_source.take() {
             source.remove();
         }
-        let now = Instant::now();
-        self.shelf.borrow_mut().expire(now);
+        self.shelf.borrow_mut().expire(SystemTime::now());
         let files = self.shelf_files();
         for view in self.views.borrow().iter() {
             view.refresh_shelf(&files);
@@ -194,7 +196,8 @@ impl Controller {
         if let Some(expires) = self.shelf.borrow().next_expiry() {
             let weak = Rc::downgrade(self);
             let delay = expires
-                .saturating_duration_since(Instant::now())
+                .duration_since(SystemTime::now())
+                .unwrap_or_default()
                 .max(Duration::from_millis(1));
             *self.shelf_source.borrow_mut() =
                 Some(glib::timeout_add_local_once(delay, move || {
@@ -759,16 +762,15 @@ fn prune_shelf(controller: &Rc<Controller>) {
     let weak = Rc::downgrade(controller);
     glib::spawn_future_local(async move {
         let result = gio::spawn_blocking(|| {
-            crate::shelf::prune(&crate::shelf::cache_dir(), std::time::SystemTime::now())
+            crate::shelf::prune(&crate::shelf::cache_dir(), SystemTime::now())
         })
         .await;
         match result {
             Ok(Ok(mut files)) if !files.is_empty() => {
                 if let Some(this) = weak.upgrade() {
-                    let now = Instant::now();
-                    files.sort_by_key(|(_, left)| *left);
-                    for (file, left) in files {
-                        this.shelf.borrow_mut().restore(file, now + left);
+                    files.sort_by_key(|(_, expires)| *expires);
+                    for (file, expires) in files {
+                        this.shelf.borrow_mut().restore(file, expires);
                     }
                     this.sync_shelf();
                 }

@@ -550,7 +550,9 @@ fn gtk4_parity_and_native_dbus() {
     assert!(cached.iter().all(|path| !path.exists()));
     assert!(fixture.path().join("shot 2.txt").exists());
     let clipboard = view.window.clipboard();
-    let png = glib::Bytes::from_static(b"\x89PNG\r\n\x1a\nstreamed as offered");
+    let png = glib::Bytes::from_static(
+        b"\x89PNG\r\n\x1a\nstreamed as offered\0\0\0\0IEND\xae\x42\x60\x82",
+    );
     clipboard
         .set_content(Some(&gdk::ContentProvider::for_bytes("image/png", &png)))
         .unwrap();
@@ -577,7 +579,7 @@ fn gtk4_parity_and_native_dbus() {
     view.paste_to_shelf();
     until(|| shared.shelf_files().len() == 1);
     let pasted = std::fs::read(shared.shelf_files()[0].path()).unwrap();
-    assert!(pasted.starts_with(PNG_SIGNATURE));
+    assert!(crate::shelf::is_png(&pasted));
     shared.clear_files();
     view.open_shelf();
     clipboard

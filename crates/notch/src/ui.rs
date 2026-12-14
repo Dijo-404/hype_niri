@@ -3,7 +3,7 @@ use crate::{
     model::{FocusTimer, Stopwatch, stopwatch_text},
     morph::Morph,
     services::{Backlight, Media},
-    shelf::{CachedFile, PNG_SIGNATURE, cache_dir, thumbnail},
+    shelf::{CachedFile, MAX_ITEMS, cache_dir, is_png, thumbnail},
     surface::rounded_region,
 };
 use gtk::{cairo, gdk, gio, glib, prelude::*};
@@ -949,7 +949,7 @@ impl View {
                 return false;
             };
             let files = files.files();
-            let paths: Vec<_> = files
+            let mut paths: Vec<_> = files
                 .iter()
                 .filter(|file| file.is_native())
                 .filter_map(gio::File::path)
@@ -958,6 +958,12 @@ impl View {
                 this.show_shelf_message("Drop a local file");
                 return false;
             }
+            let room = this
+                .shared
+                .upgrade()
+                .map_or(0, |shared| shared.shelf_room());
+            let full = paths.len() > room;
+            paths.truncate(room);
             let weak = Rc::downgrade(&this);
             let shared = this.shared.clone();
             let root = cache_dir();
@@ -975,8 +981,12 @@ impl View {
                 if let Some(shared) = shared.upgrade() {
                     shared.store_files(result);
                 }
-                if failed && let Some(this) = weak.upgrade() {
-                    this.show_shelf_message("Some files could not be stored");
+                if let Some(this) = weak.upgrade() {
+                    if full {
+                        this.show_shelf_message(&shelf_full());
+                    } else if failed {
+                        this.show_shelf_message("Some files could not be stored");
+                    }
                 }
                 trim_heap();
             });
@@ -996,11 +1006,18 @@ impl View {
         let weak = Rc::downgrade(self);
         let shared = self.shared.clone();
         let root = cache_dir();
+        if self
+            .shared
+            .upgrade()
+            .is_some_and(|shared| shared.shelf_room() == 0)
+        {
+            self.open_shelf();
+            self.show_shelf_message(&shelf_full());
+            return;
+        }
         glib::spawn_future_local(async move {
             let png = if clipboard.formats().contain_mime_type("image/png") {
-                read_png(&clipboard)
-                    .await
-                    .filter(|png| png.starts_with(PNG_SIGNATURE))
+                read_png(&clipboard).await.filter(|png| is_png(png))
             } else {
                 None
             };
@@ -1887,6 +1904,9 @@ async fn read_png(clipboard: &gdk::Clipboard) -> Option<glib::Bytes> {
     .await
     .ok()?;
     Some(png.steal_as_bytes())
+}
+fn shelf_full() -> String {
+    format!("The shelf holds up to {MAX_ITEMS} files")
 }
 fn trim_heap() {
     #[cfg(target_env = "gnu")]
