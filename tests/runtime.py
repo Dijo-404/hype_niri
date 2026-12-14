@@ -26,9 +26,7 @@ class RuntimeTests(RuntimeFixture):
             if separator and key.strip() in hooks:
                 hooks[key.strip()].append(value.strip())
         self.assertEqual(hooks["after_sleep_cmd"], [])
-        self.assertEqual(
-            hooks["on-resume"], ["~/.config/scripts/hype-control monitors on"]
-        )
+        self.assertEqual(hooks["on-resume"], ["niri msg action power-on-monitors"])
 
     def test_fullscreen_toggle_does_not_hide_bars_on_other_outputs(self):
         self.control("fullscreen-toggle")

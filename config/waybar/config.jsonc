@@ -42,7 +42,7 @@
     "return-type": "json",
     "interval": "once",
     "format": "{}",
-    "on-click": "~/.config/scripts/hype-control caffeine toggle",
+    "on-click": "~/.config/scripts/hype-status caffeine toggle",
     "signal": 15
   },
   "custom/power-profile": {

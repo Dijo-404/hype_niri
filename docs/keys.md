@@ -16,7 +16,7 @@ These are the primary default keybindings for the Hype Niri environment.
 | `Super + Delete`                     | `quit`                         | Exit Niri completely                                                                       |
 | `Super + W`                          | `toggle-column-tabbed-display` | Toggle tabbed column view                                                                  |
 | `Super + Shift + S`                  | `opacity-toggle`               | Toggle window transparency (95%/90% or fully opaque)                                       |
-| `Super + Shift + F`                  | `fullscreen-toggle`            | Toggle fullscreen for the focused window                                                   |
+| `Super + Shift + F`                  | `fullscreen-window`            | Toggle fullscreen for the focused window                                                   |
 | `Super + F`                          | `maximize-column`              | Maximize the current column                                                                |
 | `Super + O`                          | `toggle-overview`              | Toggle window overview                                                                     |
 | `Super + Space`                      | `toggle-window-floating`       | Toggle floating mode for a window                                                          |
