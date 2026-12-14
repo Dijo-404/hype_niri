@@ -26,11 +26,11 @@ These are the primary default keybindings for the Hype Niri environment.
 
 ## Focus & Navigation
 
-| Keybinding        | Action              | Description                          |
-| :---------------- | :------------------ | :----------------------------------- |
-| `Super + ←` / `→` | `focus-column`      | Focus left/right column              |
-| `Super + ↑` / `↓` | `focus-window`      | Focus up/down window within a column |
-| `Alt + Tab`       | `focus-window-down` | Cycle focus down                     |
+| Keybinding        | Action         | Description                                            |
+| :---------------- | :------------- | :----------------------------------------------------- |
+| `Super + ←` / `→` | `focus-column` | Focus left/right column                                |
+| `Super + ↑` / `↓` | `focus-window` | Focus up/down window within a column                   |
+| `Alt + Tab`       | `next-window`  | Switch to a recently used window; add Shift to go back |
 
 ## Resize
 
@@ -126,7 +126,7 @@ With xkeyboard-config 2.49, the F23 key's base symbol is `XF86TouchpadOff` and S
 
 | Keybinding              | Action                   | Description                                                  |
 | :---------------------- | :----------------------- | :----------------------------------------------------------- |
-| `Super + Alt + ←` / `→` | `wallpaper random`       | Cycle random wallpaper next/prev                             |
+| `Super + Alt + ←` / `→` | `wallpaper random`       | Switch to a random wallpaper                                 |
 | `Super + Shift + W`     | `wallpaper select`       | Toggle wallpaper selector with image previews                |
 | `Super + Shift + H`     | `hotspot menu`           | Toggle hotspot controls, credentials, password, and settings |
 | `Super + N`             | `hype-notch --toggle`    | Pin or close the notch (search, weather, media, timers)      |

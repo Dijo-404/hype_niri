@@ -1,7 +1,6 @@
 include "outputs.kdl"
 
 environment {
-    XDG_SESSION_TYPE "wayland"
     DE "generic"
 }
 
@@ -193,14 +192,6 @@ window-rule {
 }
 
 window-rule {
-    match app-id="^hype-hotspot-credentials$"
-    open-floating true
-    open-focused true
-    default-column-width { fixed 325; }
-    default-window-height { fixed 460; }
-}
-
-window-rule {
     match app-id="^dev[.]hype_niri[.]Control$"
     open-floating true
     open-focused true
@@ -233,7 +224,7 @@ binds {
     Mod+Shift+F { spawn "~/.config/scripts/hype-control" "fullscreen-toggle"; }
     Mod+F { maximize-column; }
     Mod+O repeat=false { toggle-overview; }
-    Mod+L { spawn "~/.config/scripts/hype-control" "lock-dim"; }
+    Mod+L repeat=false { spawn "~/.config/scripts/hype-control" "lock-dim"; }
 
     Mod+Space { toggle-window-floating; }
     Mod+Shift+Space { switch-focus-between-floating-and-tiling; }
@@ -242,7 +233,6 @@ binds {
     Mod+Right { focus-column-right; }
     Mod+Up    { focus-window-up; }
     Mod+Down  { focus-window-down; }
-    Alt+Tab   { focus-window-down; }
 
     Mod+Ctrl+Left  { set-column-width "-30"; }
     Mod+Ctrl+Right { set-column-width "+30"; }
@@ -261,16 +251,16 @@ binds {
     Mod+T hotkey-overlay-title="Terminal: alacritty" { spawn "alacritty"; }
     Mod+E { spawn "nautilus" "-w"; }
     Mod+Shift+D repeat=false hotkey-overlay-title="Display Refresh Rate" { spawn "~/.config/scripts/hype-control" "monitor-refresh"; }
-    Mod+U { spawn "~/.config/scripts/hype-control" "open-drives"; }
-    Mod+C { spawn "~/.config/scripts/hype-control" "launch-default" "neovim"; }
+    Mod+U repeat=false { spawn "~/.config/scripts/hype-control" "open-drives"; }
+    Mod+C repeat=false { spawn "~/.config/scripts/hype-control" "launch-default" "neovim"; }
     Mod+Shift+F23 repeat=false allow-when-locked=true hotkey-overlay-title="Copilot: VS Code / double press: lock displays or show password prompt" { spawn "~/.config/scripts/hype-control" "copilot-shortcut"; }
     Mod+Shift+XF86TouchpadOff repeat=false allow-when-locked=true { spawn "~/.config/scripts/hype-control" "copilot-shortcut"; }
     Mod+Shift+XF86Assistant repeat=false allow-when-locked=true { spawn "~/.config/scripts/hype-control" "copilot-shortcut"; }
     Mod+F23 repeat=false allow-when-locked=true { spawn "~/.config/scripts/hype-control" "copilot-shortcut"; }
     Mod+XF86Assistant repeat=false allow-when-locked=true { spawn "~/.config/scripts/hype-control" "copilot-shortcut"; }
     XF86Assistant repeat=false allow-when-locked=true { spawn "~/.config/scripts/hype-control" "copilot-shortcut"; }
-    Mod+B hotkey-overlay-title="Browser: Brave" { spawn "~/.config/scripts/hype-control" "launch-default" "brave"; }
-    Ctrl+Shift+Escape { spawn "~/.config/scripts/hype-control" "launch-default" "htop"; }
+    Mod+B repeat=false hotkey-overlay-title="Browser: Brave" { spawn "~/.config/scripts/hype-control" "launch-default" "brave"; }
+    Ctrl+Shift+Escape repeat=false { spawn "~/.config/scripts/hype-control" "launch-default" "htop"; }
 
     Mod+A repeat=false hotkey-overlay-title="Application Launcher" { spawn "~/.config/scripts/hype-control" "app-launcher"; }
     Mod+N repeat=false hotkey-overlay-title="Toggle Niri Notch" { spawn "~/.config/scripts/hype-notch" "--toggle"; }
@@ -307,15 +297,15 @@ binds {
     Print { screenshot; }
     Ctrl+Print { screenshot-screen; }
     Alt+Print { screenshot-window; }
-    Mod+Shift+P { spawn "~/.config/scripts/hype-control" "launch-default" "color-picker"; }
+    Mod+Shift+P repeat=false { spawn "~/.config/scripts/hype-control" "launch-default" "color-picker"; }
 
-    Mod+Alt+Right { spawn "~/.config/scripts/hype-control" "wallpaper" "random"; }
-    Mod+Alt+Left { spawn "~/.config/scripts/hype-control" "wallpaper" "random"; }
+    Mod+Alt+Right repeat=false { spawn "~/.config/scripts/hype-control" "wallpaper" "random"; }
+    Mod+Alt+Left repeat=false { spawn "~/.config/scripts/hype-control" "wallpaper" "random"; }
     Mod+Shift+W repeat=false { spawn "~/.config/scripts/hype-control" "wallpaper" "select"; }
     Mod+Shift+H repeat=false hotkey-overlay-title="Hotspot controls" { spawn "~/.config/scripts/hype-control" "hotspot" "menu"; }
 
-    Mod+Alt+Up { spawn "~/.config/scripts/hype-control" "start-waybar" "--restart"; }
-    Mod+Alt+Down { spawn "~/.config/scripts/hype-control" "stop-waybar"; }
+    Mod+Alt+Up repeat=false { spawn "~/.config/scripts/hype-control" "start-waybar" "--restart"; }
+    Mod+Alt+Down repeat=false { spawn "~/.config/scripts/hype-control" "stop-waybar"; }
     Mod+Alt+R repeat=false hotkey-overlay-title="Reload the desktop" { spawn "~/.config/scripts/hype-control" "reload-desktop"; }
 
     Mod+1 { focus-workspace 1; }
