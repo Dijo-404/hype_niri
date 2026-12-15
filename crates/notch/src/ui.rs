@@ -1229,7 +1229,11 @@ impl View {
         source.connect_prepare(move |_, _, _| {
             let files: Vec<_> = files()
                 .iter()
-                .map(|file| gio::File::for_path(file.path()))
+                .map(|file| {
+                    gio::File::for_path(
+                        std::fs::read_link(file.path()).unwrap_or_else(|_| file.path().into()),
+                    )
+                })
                 .collect();
             (!files.is_empty()).then(|| {
                 gdk::ContentProvider::for_value(&gdk::FileList::from_array(&files).to_value())

@@ -69,7 +69,8 @@ fn copy_or_link(from: &Path, to: &Path) -> io::Result<()> {
         return target.set_permissions(source.metadata()?.permissions());
     }
     fs::remove_file(to)?;
-    std::os::unix::fs::symlink(from, to)
+    let from = fs::canonicalize(from)?;
+    fs::hard_link(&from, to).or_else(|_| std::os::unix::fs::symlink(from, to))
 }
 
 fn open_directory(path: &Path) -> io::Result<fs::File> {
@@ -516,6 +517,39 @@ mod tests {
         assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
     }
 
+    fn large(directory: &Path) -> PathBuf {
+        let path = directory.join("large.iso");
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(MAX_COPY + 1).unwrap();
+        file.set_permissions(fs::Permissions::from_mode(0o640))
+            .unwrap();
+        path
+    }
+
+    #[test]
+    fn large_files_on_the_same_filesystem_survive_deleting_the_original() {
+        let exe = std::env::current_exe().unwrap();
+        for fixture in [
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir_in(exe.parent().unwrap()).unwrap(),
+        ] {
+            let root = fixture.path().join("cache");
+            let source = large(fixture.path());
+            let alias = fixture.path().join("alias.iso");
+            std::os::unix::fs::symlink("large.iso", &alias).unwrap();
+            let files = [source.clone(), alias].map(|path| CachedFile::copy(&root, path).unwrap());
+            fs::remove_file(&source).unwrap();
+            for file in &files {
+                let metadata = fs::symlink_metadata(file.path()).unwrap();
+                assert!(metadata.is_file());
+                assert_eq!(metadata.len(), MAX_COPY + 1);
+                assert_eq!(metadata.permissions().mode() & 0o777, 0o640);
+            }
+            drop(files);
+            assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        }
+    }
+
     #[test]
     fn large_files_from_another_filesystem_are_linked_instead_of_copied() {
         let fixture = tempfile::tempdir().unwrap();
@@ -523,14 +557,13 @@ mod tests {
         let other = tempfile::tempdir_in("/dev/shm").unwrap();
         let small = other.path().join("small.txt");
         fs::write(&small, "copied").unwrap();
-        let large = other.path().join("large.iso");
-        fs::File::create(&large)
-            .unwrap()
-            .set_len(MAX_COPY + 1)
-            .unwrap();
+        fs::set_permissions(&small, fs::Permissions::from_mode(0o640)).unwrap();
+        let large = large(other.path());
         let copied = CachedFile::copy(&root, small.clone()).unwrap();
         let linked = CachedFile::copy(&root, large.clone()).unwrap();
-        assert!(fs::symlink_metadata(copied.path()).unwrap().is_file());
+        let metadata = fs::symlink_metadata(copied.path()).unwrap();
+        assert!(metadata.is_file());
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o640);
         assert_eq!(fs::read_link(linked.path()).unwrap(), large);
         assert_eq!(fs::metadata(linked.path()).unwrap().len(), MAX_COPY + 1);
         let path = linked.path().to_path_buf();
