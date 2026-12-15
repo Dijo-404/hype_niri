@@ -31,6 +31,8 @@ const NM_DEVICE_STATE_UNAVAILABLE: u32 = 20;
 const NM_DEVICE_STATE_DISCONNECTED: u32 = 30;
 const NM_DEVICE_STATE_ACTIVATED: u32 = 100;
 const NFT_CTX_OUTPUT_JSON: u32 = 1 << 4;
+const NM_RELOAD_CONF: u32 = 1;
+const NM_DEFAULTS: &str = "/run/NetworkManager/conf.d/stealth.conf";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Link {
@@ -627,6 +629,15 @@ fn clone_settings(settings: &mut Settings, state: &State) {
         ip.insert("dhcp-send-hostname".into(), false.to_variant());
         ip.insert("dhcp-send-hostname-v2".into(), 0_i32.to_variant());
     }
+    settings
+        .entry("ipv4".into())
+        .or_default()
+        .insert("dhcp-client-id".into(), "mac".to_variant());
+}
+fn nm_defaults(interface: &str) -> String {
+    format!(
+        "[connection-stealth]\nmatch-device=interface-name:{interface}\nwifi.cloned-mac-address=random\nipv4.dhcp-send-hostname=0\n"
+    )
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -646,6 +657,7 @@ trait Platform {
     async fn mac(&mut self, interface: &str) -> Result<String>;
     async fn wifi_clone(&mut self, state: &State) -> Result<Settings>;
     async fn add_clone(&mut self, settings: &Settings) -> Result<()>;
+    async fn anonymize(&mut self, interface: Option<&str>) -> Result<()>;
     async fn disconnect(&mut self, interface: &str) -> Result<()>;
     async fn activate(&mut self, interface: &str, uuid: &str) -> Result<()>;
     async fn wait_network(&mut self, interface: &str, uuid: &str) -> Result<()>;
@@ -803,6 +815,23 @@ impl Platform for Native {
     }
     async fn add_clone(&mut self, settings: &Settings) -> Result<()> {
         self.manager.add(settings, true).await?;
+        Ok(())
+    }
+    async fn anonymize(&mut self, interface: Option<&str>) -> Result<()> {
+        match interface {
+            Some(interface) => {
+                runtime::atomic_write(Path::new(NM_DEFAULTS), nm_defaults(interface).as_bytes())?
+            }
+            None => remove_if_exists(Path::new(NM_DEFAULTS))?,
+        }
+        self.manager
+            .call(
+                network::ROOT,
+                network::NM,
+                "Reload",
+                Some(&(NM_RELOAD_CONF,).to_variant()),
+            )
+            .await?;
         Ok(())
     }
     async fn disconnect(&mut self, interface: &str) -> Result<()> {
@@ -1089,7 +1118,8 @@ impl<P: Platform> Engine<P> {
             self.platform.install_firewall(&state.interface).await?;self.checkpoint()?;
             if let Some(clone)=&clone{
                 self.platform.add_clone(clone).await?;self.checkpoint()?;
-                mac_attempted=true;self.platform.disconnect(&state.interface).await?;self.checkpoint()?;
+                mac_attempted=true;self.platform.anonymize(Some(&state.interface)).await?;
+                self.platform.disconnect(&state.interface).await?;self.checkpoint()?;
                 self.platform.activate(&state.interface,&state.clone_uuid).await?;self.checkpoint()?;
                 self.platform.wait_network(&state.interface,&state.clone_uuid).await?;
             }else{self.platform.wait_network(&state.interface,&state.connection).await?;}
@@ -1111,10 +1141,17 @@ impl<P: Platform> Engine<P> {
             let _ = remove_if_exists(&self.paths.active());
             self.paths
                 .log("Start failed; attempting to restore the network and Tor state.");
-            if mac_attempted && let Err(error) = self.platform.restore(&state, true).await {
-                self.paths.log(&format!(
-                    "MAC restoration failed; manual recovery is required: {error}"
-                ));
+            if mac_attempted {
+                if let Err(error) = self.platform.anonymize(None).await {
+                    self.paths.log(&format!(
+                        "NetworkManager defaults could not be restored: {error}"
+                    ));
+                }
+                if let Err(error) = self.platform.restore(&state, true).await {
+                    self.paths.log(&format!(
+                        "MAC restoration failed; manual recovery is required: {error}"
+                    ));
+                }
             }
             if tor_started && let Err(error) = self.platform.unit_change("tor.service", false).await
             {
@@ -1155,6 +1192,7 @@ impl<P: Platform> Engine<P> {
             ))
         })?;
         let restored = if state.link == Link::Wifi {
+            self.platform.anonymize(None).await?;
             self.paths.log(&format!(
                 "Restoring {} to its saved MAC {}.",
                 state.interface, state.original_mac
@@ -1484,7 +1522,12 @@ mod tests {
             .entry("ipv4".into())
             .or_default()
             .insert("dhcp-send-hostname".into(), true.to_variant());
+        settings
+            .get_mut("ipv4")
+            .unwrap()
+            .insert("dhcp-client-id".into(), "duid".to_variant());
         clone_settings(&mut settings, &state(Link::Wifi));
+        assert_eq!(settings["ipv4"]["dhcp-client-id"].str(), Some("mac"));
         for family in ["ipv4", "ipv6"] {
             assert_eq!(
                 settings[family]["dhcp-send-hostname"].get::<bool>(),
@@ -1736,6 +1779,7 @@ mod tests {
         firewall: bool,
         tor: bool,
         clone: bool,
+        anonymized: bool,
         mac: String,
         pending_mac: String,
         events: Vec<String>,
@@ -1751,6 +1795,7 @@ mod tests {
                 firewall: false,
                 tor: false,
                 clone: false,
+                anonymized: false,
                 mac: ORIGINAL.into(),
                 pending_mac: String::new(),
                 events: Vec::new(),
@@ -1811,6 +1856,15 @@ mod tests {
         async fn add_clone(&mut self, _: &Settings) -> Result<()> {
             self.event("clone")?;
             self.clone = true;
+            Ok(())
+        }
+        async fn anonymize(&mut self, interface: Option<&str>) -> Result<()> {
+            self.event(if interface.is_some() {
+                "anonymize"
+            } else {
+                "deanonymize"
+            })?;
+            self.anonymized = interface.is_some();
             Ok(())
         }
         async fn disconnect(&mut self, _: &str) -> Result<()> {
@@ -1889,23 +1943,32 @@ mod tests {
             assert!(engine.paths.active().is_file());
             assert_eq!(engine.paths.read_state().unwrap().link, Link::Wifi);
             assert_eq!(
-                &engine.platform.events[..5],
+                &engine.platform.events[..6],
                 [
                     "prepare-clone",
                     "firewall-install",
                     "clone",
+                    "anonymize",
                     "disconnect",
                     "activate"
                 ]
             );
+            assert!(engine.platform.anonymized);
             engine.stop().await.unwrap();
             assert!(!engine.paths.state().exists());
             assert!(!engine.platform.firewall);
             assert!(!engine.platform.clone);
             assert_eq!(engine.platform.mac, ORIGINAL);
+            assert!(!engine.platform.anonymized);
             assert_eq!(
-                &engine.platform.events[engine.platform.events.len() - 4..],
-                ["restore", "delete-clone", "tor-stop", "firewall-remove"]
+                &engine.platform.events[engine.platform.events.len() - 5..],
+                [
+                    "deanonymize",
+                    "restore",
+                    "delete-clone",
+                    "tor-stop",
+                    "firewall-remove"
+                ]
             );
         });
     }
@@ -1917,6 +1980,7 @@ mod tests {
             assert!(engine.start().await.is_err());
             assert!(engine.platform.firewall);
             assert!(engine.platform.clone);
+            assert!(!engine.platform.anonymized);
             assert!(engine.paths.state().is_file());
             assert!(!engine.paths.active().exists());
             assert_eq!(engine.platform.mac, ORIGINAL);
@@ -1972,7 +2036,7 @@ mod tests {
     #[test]
     fn failed_restore_or_clone_deletion_never_removes_firewall() {
         run(async {
-            for failure in ["restore", "delete-clone", "tor-stop"] {
+            for failure in ["deanonymize", "restore", "delete-clone", "tor-stop"] {
                 let (_root, mut engine) = fixture(Link::Wifi);
                 engine.start().await.unwrap();
                 engine.platform.fail = Some(failure);
