@@ -1,6 +1,7 @@
 use crate::{Result, dialog, err, runtime};
 use sha2::{Digest, Sha256};
 use std::{
+    borrow::Cow,
     collections::HashSet,
     ffi::OsStr,
     fs::{self, File, OpenOptions},
@@ -36,31 +37,71 @@ const OWNER_TOKEN_PREFIX: &str = "application/x-hype-clipboard-";
 const LEGACY_MAGIC: &[u8] = b"HYPECLIP1";
 const MAGIC: &[u8] = b"HYPECLIP2";
 const BLOB_BYTES: usize = 64 * 1024;
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Entry {
     mime: String,
-    data: Vec<u8>,
+    data: Data,
+}
+#[derive(Clone, Debug)]
+enum Data {
+    Inline(Vec<u8>),
+    Blob {
+        name: String,
+        len: usize,
+        unsaved: Option<Vec<u8>>,
+    },
+}
+impl PartialEq for Data {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Inline(a), Self::Inline(b)) => a == b,
+            (Self::Blob { name: a, .. }, Self::Blob { name: b, .. }) => a == b,
+            _ => false,
+        }
+    }
+}
+impl Eq for Data {}
+impl Data {
+    fn new(bytes: Vec<u8>) -> Self {
+        if bytes.len() <= BLOB_BYTES {
+            return Self::Inline(bytes);
+        }
+        Self::Blob {
+            name: blob_name(&bytes),
+            len: bytes.len(),
+            unsaved: Some(bytes),
+        }
+    }
+    fn len(&self) -> usize {
+        match self {
+            Self::Inline(bytes) => bytes.len(),
+            Self::Blob { len, .. } => *len,
+        }
+    }
 }
 impl Entry {
     fn validate(&self) -> Result<()> {
-        if !supported_mime(&self.mime) || self.data.is_empty() || self.data.len() > MAX_ENTRY_BYTES
+        if !supported_mime(&self.mime) || self.data.len() == 0 || self.data.len() > MAX_ENTRY_BYTES
         {
             return Err(err("Invalid clipboard entry or size limit exceeded"));
         }
         Ok(())
     }
-    fn write_to(&self, mut writer: impl Write, blob: Option<&str>) -> Result<()> {
+    fn write_to(&self, mut writer: impl Write) -> Result<()> {
         self.validate()?;
         writer.write_all(&(self.mime.len() as u16).to_le_bytes())?;
         writer.write_all(&(self.data.len() as u32).to_le_bytes())?;
         writer.write_all(self.mime.as_bytes())?;
-        writer.write_all(blob.map_or(&self.data[..], str::as_bytes))?;
+        writer.write_all(match &self.data {
+            Data::Inline(bytes) => bytes,
+            Data::Blob { name, .. } => name.as_bytes(),
+        })?;
         Ok(())
     }
     fn read_from(
         mut reader: impl Read,
         budget: usize,
-        blobs: Option<(&Path, &mut HashSet<String>)>,
+        blobs: Option<&Path>,
     ) -> Result<Option<Self>> {
         let mut mime_length = [0; 2];
         let mut data_length = [0; 4];
@@ -78,54 +119,79 @@ impl Entry {
             return Err(err("Invalid clipboard entry"));
         }
         let data = match blobs {
-            Some((blobs, verified)) if data_length > BLOB_BYTES => {
-                let mut name = [0; 64];
+            Some(blobs) if data_length > BLOB_BYTES => {
+                let mut name = vec![0; 64];
                 reader.read_exact(&mut name)?;
-                let name = std::str::from_utf8(&name)?;
-                let Ok(data) = read_blob(blobs, name, data_length) else {
-                    return Ok(None);
-                };
-                verified.insert(name.to_owned());
-                data
+                let name = String::from_utf8(name)?;
+                if !is_blob_name(&name) {
+                    return Err(err("Invalid clipboard blob reference"));
+                }
+                // Blobs are hashed only when their bytes are used, so loading stays cheap.
+                match fs::symlink_metadata(blobs.join(&name)) {
+                    Ok(blob) if blob.len() == data_length as u64 => (),
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => (),
+                    _ => {
+                        eprintln!("Clipboard history dropped missing or truncated blob {name}");
+                        return Ok(None);
+                    }
+                }
+                Data::Blob {
+                    name,
+                    len: data_length,
+                    unsaved: None,
+                }
             }
             _ => {
                 let mut data = vec![0; data_length];
                 reader.read_exact(&mut data)?;
-                data
+                Data::new(data)
             }
         };
         Ok(Some(Self { mime, data }))
     }
-    fn id(&self) -> String {
-        let mut hash = Sha256::new();
-        hash.update(self.mime.as_bytes());
-        hash.update([0]);
-        hash.update(&self.data);
-        format!("{:x}", hash.finalize())
-    }
-    fn label(&self) -> String {
-        if self.mime.starts_with("image/") {
-            return format!("[{} · {} KiB]", self.mime, self.data.len().div_ceil(1024));
+    fn bytes(&self, blobs: &Path) -> Result<Cow<'_, [u8]>> {
+        match &self.data {
+            Data::Inline(bytes)
+            | Data::Blob {
+                unsaved: Some(bytes),
+                ..
+            } => Ok(Cow::Borrowed(bytes)),
+            Data::Blob { name, len, .. } => read_blob(blobs, name, *len).map(Cow::Owned),
         }
-        String::from_utf8_lossy(&self.data)
-            .chars()
-            .take(160)
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .collect()
+    }
+    fn id(&self) -> String {
+        match &self.data {
+            Data::Inline(bytes) => blob_name(bytes),
+            Data::Blob { name, .. } => name.clone(),
+        }
+    }
+    fn label(&self, blobs: &Path) -> String {
+        if !self.mime.starts_with("image/")
+            && let Ok(bytes) = self.bytes(blobs)
+        {
+            return String::from_utf8_lossy(&bytes)
+                .chars()
+                .take(160)
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+        }
+        format!("[{} · {} KiB]", self.mime, self.data.len().div_ceil(1024))
     }
 }
 #[derive(Default)]
 struct History {
     entries: Vec<Entry>,
-    verified: HashSet<String>,
 }
 impl History {
+    fn bytes(&self) -> usize {
+        self.entries.iter().map(|entry| entry.data.len()).sum()
+    }
     fn insert(&mut self, entry: Entry) -> Result<bool> {
         entry.validate()?;
         if self.entries.first() == Some(&entry) {
             return Ok(false);
         }
-        self.entries.retain(|old| old != &entry);
+        self.entries.retain(|old| old.data != entry.data);
         self.entries.insert(0, entry);
         let mut bytes = 0;
         self.entries.truncate(MAX_ENTRIES);
@@ -135,24 +201,15 @@ impl History {
         });
         Ok(true)
     }
-    fn append_legacy(&mut self, entries: Vec<Entry>) -> usize {
+    fn append_legacy(&mut self, entries: impl IntoIterator<Item = Entry>) -> usize {
         let original = self.entries.len();
-        let mut bytes = self
-            .entries
-            .iter()
-            .map(|entry| entry.data.len())
-            .sum::<usize>();
-        let mut seen: HashSet<_> = self
-            .entries
-            .iter()
-            .map(|entry| Sha256::digest(&entry.data))
-            .collect();
+        let mut bytes = self.bytes();
         for entry in entries {
             if self.entries.len() == MAX_ENTRIES {
                 break;
             }
             if entry.data.len() <= MAX_TOTAL_BYTES - bytes
-                && seen.insert(Sha256::digest(&entry.data))
+                && !self.entries.iter().any(|old| old.data == entry.data)
             {
                 bytes += entry.data.len();
                 self.entries.push(entry);
@@ -160,20 +217,11 @@ impl History {
         }
         self.entries.len() - original
     }
-    fn blob_names(&self) -> Vec<Option<String>> {
-        self.entries
-            .iter()
-            .map(|entry| (entry.data.len() > BLOB_BYTES).then(|| blob_name(&entry.data)))
-            .collect()
-    }
-    fn write_to(&self, mut writer: impl Write, blobs: &[Option<String>]) -> Result<()> {
-        if blobs.len() != self.entries.len() {
-            return Err(err("Clipboard blob names do not match the history"));
-        }
+    fn write_to(&self, mut writer: impl Write) -> Result<()> {
         writer.write_all(MAGIC)?;
         writer.write_all(&(self.entries.len() as u32).to_le_bytes())?;
-        for (entry, blob) in self.entries.iter().zip(blobs) {
-            entry.write_to(&mut writer, blob.as_deref())?;
+        for entry in &self.entries {
+            entry.write_to(&mut writer)?;
         }
         Ok(())
     }
@@ -192,24 +240,18 @@ impl History {
             return Err(err("Clipboard history entry limit exceeded"));
         }
         let mut entries = Vec::with_capacity(count);
-        let mut verified = HashSet::new();
         let mut budget = MAX_TOTAL_BYTES;
         for _ in 0..count {
-            let Some(entry) =
-                Entry::read_from(&mut reader, budget, blobs.map(|dir| (dir, &mut verified)))?
-            else {
+            let Some(entry) = Entry::read_from(&mut reader, budget, blobs)? else {
                 continue;
             };
             budget -= entry.data.len();
             entries.push(entry);
         }
-        if entries.iter().collect::<HashSet<_>>().len() != entries.len() {
-            return Err(err("Duplicate clipboard history entry"));
-        }
         if reader.read(&mut [0])? != 0 {
             return Err(err("Trailing clipboard history data"));
         }
-        Ok(Self { entries, verified })
+        Ok(Self { entries })
     }
 }
 fn supported_mime(mime: &str) -> bool {
@@ -346,11 +388,29 @@ fn update(entry: Option<Entry>) -> Result<()> {
         mark_imported(&path)?;
         return save(&path, &History::default());
     };
-    let mut history = load(&path)?;
+    let mut history = load_or_reset(&path)?;
     if !history.insert(entry)? {
         return Ok(());
     }
     save(&path, &history)
+}
+fn load_or_reset(path: &Path) -> Result<History> {
+    let Some(file) = private_file(path, MAX_FILE_BYTES as u64)? else {
+        return Ok(History::default());
+    };
+    History::read_from(BufReader::new(file), &blob_dir(path)?).or_else(|error| {
+        // The save after a reset deletes every blob, so only a malformed index may be reset.
+        if error
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::raw_os_error)
+            .is_some()
+        {
+            return Err(error);
+        }
+        eprintln!("Clipboard history was malformed and moved aside: {error}");
+        fs::rename(path, path.with_extension("bin.corrupt"))?;
+        Ok(History::default())
+    })
 }
 fn save(path: &Path, history: &History) -> Result<()> {
     let directory = path
@@ -358,22 +418,21 @@ fn save(path: &Path, history: &History) -> Result<()> {
         .ok_or_else(|| err("Missing clipboard directory"))?;
     let blobs = blob_dir(path)?;
     private_dir(&blobs)?;
-    let names = history.blob_names();
     let mut kept = HashSet::new();
-    for (entry, name) in history.entries.iter().zip(&names) {
-        let Some(name) = name else {
+    for entry in &history.entries {
+        let Data::Blob { name, unsaved, .. } = &entry.data else {
             continue;
         };
-        let target = blobs.join(name);
-        // load() hashed the verified blobs under the history lock this save still holds.
-        if !history.verified.contains(name) && read_blob(&blobs, name, entry.data.len()).is_err() {
+        if let Some(bytes) = unsaved
+            && read_blob(&blobs, name, bytes.len()).is_err()
+        {
             let mut staged = tempfile::NamedTempFile::new_in(&blobs)?;
             staged
                 .as_file()
                 .set_permissions(fs::Permissions::from_mode(0o600))?;
-            staged.write_all(&entry.data)?;
+            staged.write_all(bytes)?;
             staged.as_file().sync_all()?;
-            staged.persist(&target)?;
+            staged.persist(blobs.join(name))?;
         }
         kept.insert(name.as_str());
     }
@@ -383,25 +442,19 @@ fn save(path: &Path, history: &History) -> Result<()> {
         .set_permissions(fs::Permissions::from_mode(0o600))?;
     {
         let mut writer = BufWriter::new(staged.as_file_mut());
-        history.write_to(&mut writer, &names)?;
+        history.write_to(&mut writer)?;
         writer.flush()?;
     }
-    let mut orphans = Vec::new();
+    staged.as_file().sync_all()?;
+    staged.persist(path)?;
     for file in fs::read_dir(&blobs)? {
         let name = file?.file_name();
         if let Some(name) = name.to_str()
             && is_blob_name(name)
             && !kept.contains(name)
         {
-            orphans.push(blobs.join(name));
+            fs::remove_file(blobs.join(name))?;
         }
-    }
-    if !orphans.is_empty() {
-        staged.as_file().sync_all()?;
-    }
-    staged.persist(path)?;
-    for orphan in orphans {
-        fs::remove_file(orphan)?;
     }
     Ok(())
 }
@@ -411,9 +464,10 @@ fn import_marker(history: &Path) -> PathBuf {
 fn mark_imported(history: &Path) -> Result<()> {
     runtime::atomic_write(&import_marker(history), b"1\n")
 }
-fn snapshot() -> Result<History> {
+fn snapshot() -> Result<(History, PathBuf)> {
     let _lock = runtime::lock_blocking("clipboard-history.lock")?;
-    load(&state_path()?)
+    let path = state_path()?;
+    Ok((load(&path)?, blob_dir(&path)?))
 }
 fn bounded_read(
     mut reader: impl Read + AsRawFd,
@@ -555,9 +609,38 @@ fn legacy_entry(data: Vec<u8>) -> Option<Entry> {
     };
     let entry = Entry {
         mime: mime.into(),
-        data,
+        data: Data::new(data),
     };
     entry.validate().ok().map(|()| entry)
+}
+fn read_legacy(
+    mut history: History,
+    list: &[u8],
+    deadline: Instant,
+    mut decode: impl FnMut(&str, usize) -> Result<Vec<u8>>,
+) -> Vec<Entry> {
+    let original = history.entries.len();
+    for id in legacy_ids(list).take(MAX_ENTRIES) {
+        let room = MAX_TOTAL_BYTES - history.bytes();
+        if history.entries.len() == MAX_ENTRIES || room == 0 {
+            break;
+        }
+        if Instant::now() >= deadline {
+            eprintln!("cliphist import timed out; keeping the entries read so far");
+            break;
+        }
+        match decode(id, room.min(MAX_ENTRY_BYTES)) {
+            Ok(data) => {
+                history.append_legacy(legacy_entry(data));
+            }
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::InvalidData) => {}
+            Err(error) => eprintln!("cliphist entry {id} was not imported: {error}"),
+        }
+    }
+    history.entries.split_off(original)
 }
 fn import_legacy(explicit: bool, source: Option<&Path>) -> Result<Option<usize>> {
     let Some(_importing) = runtime::lock("cliphist-import.lock", Duration::ZERO)? else {
@@ -625,47 +708,9 @@ fn import_legacy(explicit: bool, source: Option<&Path>) -> Result<Option<usize>>
         .ok_or_else(|| err("Install cliphist to import its old database"))
     };
     let list = run(&["list"], IMPORT_LIST_BYTES)?;
-    let (remaining, mut bytes, mut seen) = {
-        let history = snapshot()?;
-        let bytes = history
-            .entries
-            .iter()
-            .map(|entry| entry.data.len())
-            .sum::<usize>();
-        let seen = history
-            .entries
-            .iter()
-            .map(|entry| Sha256::digest(&entry.data))
-            .collect::<HashSet<_>>();
-        (MAX_ENTRIES - history.entries.len(), bytes, seen)
-    };
-    let mut entries = Vec::new();
-    for id in legacy_ids(&list).take(MAX_ENTRIES) {
-        if entries.len() == remaining || bytes == MAX_TOTAL_BYTES {
-            break;
-        }
-        if Instant::now() >= deadline {
-            return Err(err("cliphist import timed out"));
-        }
-        let data = match run(&["decode", id], MAX_ENTRY_BYTES) {
-            Ok(data) => data,
-            Err(error)
-                if error
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|error| error.kind() == std::io::ErrorKind::InvalidData) =>
-            {
-                continue;
-            }
-            Err(error) => return Err(error),
-        };
-        if let Some(entry) = legacy_entry(data)
-            && entry.data.len() <= MAX_TOTAL_BYTES - bytes
-            && seen.insert(Sha256::digest(&entry.data))
-        {
-            bytes += entry.data.len();
-            entries.push(entry);
-        }
-    }
+    let entries = read_legacy(snapshot()?.0, &list, deadline, |id, limit| {
+        run(&["decode", id], limit)
+    });
     let _lock = runtime::lock_blocking("clipboard-history.lock")?;
     if !explicit && import_marker(&history_path).exists() {
         return Ok(None);
@@ -713,7 +758,10 @@ pub async fn watch() -> Result<()> {
             let saved = (|| -> Result<()> {
                 let data = bounded_read(offer.receive(&mime)?, MAX_ENTRY_BYTES, READ_TIMEOUT)?;
                 if !data.is_empty() {
-                    update(Some(Entry { mime, data }))?;
+                    update(Some(Entry {
+                        mime,
+                        data: Data::new(data),
+                    }))?;
                 }
                 Ok(())
             })();
@@ -758,7 +806,11 @@ pub async fn watch() -> Result<()> {
         .map_err(|_| err("Clipboard watcher panicked"))?
         .map_err(err)
 }
-fn start_owner(entry: &Entry) -> Result<()> {
+fn start_owner(entry: &Entry, blobs: &Path) -> Result<()> {
+    let entry = Entry {
+        mime: entry.mime.clone(),
+        data: Data::Inline(entry.bytes(blobs)?.into_owned()),
+    };
     let token = format!("{OWNER_TOKEN_PREFIX}{:032x}", rand::random::<u128>());
     let (mut parent, child_socket) = UnixStream::pair()?;
     parent.set_read_timeout(Some(OWNER_TIMEOUT))?;
@@ -770,7 +822,7 @@ fn start_owner(entry: &Entry) -> Result<()> {
         .stderr(Stdio::null())
         .spawn()?;
     let transfer = (|| -> Result<()> {
-        entry.write_to(&mut parent, None)?;
+        entry.write_to(&mut parent)?;
         parent.shutdown(Shutdown::Write)?;
         let mut ready = [0; 1];
         parent.read_exact(&mut ready)?;
@@ -813,6 +865,14 @@ fn owner(token: &str) -> Result<()> {
     if socket.read(&mut [0])? != 0 {
         return Err(err("Trailing clipboard owner data"));
     }
+    let (Data::Inline(data)
+    | Data::Blob {
+        unsaved: Some(data),
+        ..
+    }) = entry.data
+    else {
+        return Err(err("Invalid clipboard owner entry"));
+    };
     let mut watcher = Watcher::new(ClipboardType::Regular, paste::Seat::Unspecified)?;
     let cancel = watcher.cancel_handle();
     let token_seen = token.to_owned();
@@ -833,7 +893,7 @@ fn owner(token: &str) -> Result<()> {
     let result = options
         .prepare_copy_multi(vec![
             copy::MimeSource {
-                source: copy::Source::Bytes(entry.data.into_boxed_slice()),
+                source: copy::Source::Bytes(data.into_boxed_slice()),
                 mime_type: copy::MimeType::Specific(entry.mime),
             },
             copy::MimeSource {
@@ -857,29 +917,35 @@ pub async fn run(args: &[String]) -> Result<()> {
             Ok(())
         }
         "list" if args.len() == 1 => {
-            for entry in snapshot()?.entries {
-                println!("{}\t{}", entry.id(), entry.label());
+            let (history, blobs) = snapshot()?;
+            for entry in &history.entries {
+                println!("{}\t{}", entry.id(), entry.label(&blobs));
             }
             Ok(())
         }
         "owner" if args.len() == 2 => owner(&args[1]),
         "copy" if args.len() == 2 => {
-            let entry = snapshot()?
+            let (history, blobs) = snapshot()?;
+            let entry = history
                 .entries
-                .into_iter()
+                .iter()
                 .find(|entry| entry.id() == args[1])
                 .ok_or_else(|| err("Clipboard entry no longer exists"))?;
-            start_owner(&entry)
+            start_owner(entry, &blobs)
         }
         "pick" if args.len() <= 1 => {
-            let entries = snapshot()?.entries;
+            let (history, blobs) = snapshot()?;
             if let Some(index) = dialog::choose(
                 "Clipboard history",
-                &entries.iter().map(Entry::label).collect::<Vec<_>>(),
+                &history
+                    .entries
+                    .iter()
+                    .map(|entry| entry.label(&blobs))
+                    .collect::<Vec<_>>(),
             )
             .await?
             {
-                start_owner(&entries[index])?;
+                start_owner(&history.entries[index], &blobs)?;
             }
             Ok(())
         }
@@ -893,13 +959,13 @@ mod tests {
     use super::*;
     fn encode(history: &History) -> Vec<u8> {
         let mut bytes = Vec::new();
-        history.write_to(&mut bytes, &history.blob_names()).unwrap();
+        history.write_to(&mut bytes).unwrap();
         bytes
     }
     fn entry(mime: &str, data: &[u8]) -> Entry {
         Entry {
             mime: mime.into(),
-            data: data.into(),
+            data: Data::new(data.into()),
         }
     }
     #[test]
@@ -919,7 +985,10 @@ mod tests {
                 .sum::<usize>(),
             MAX_TOTAL_BYTES
         );
-        assert_eq!(history.entries.last().unwrap().data[0], 2);
+        assert_eq!(
+            history.entries.last(),
+            Some(&entry("image/png", &vec![2; MAX_ENTRY_BYTES]))
+        );
     }
     #[test]
     fn stalled_and_oversized_transfers_terminate_with_bounded_memory() {
@@ -993,59 +1062,113 @@ mod tests {
         assert!(Entry::read_from(&fixture[13..], 5, None).is_err());
     }
     #[test]
-    fn large_payloads_use_blobs_and_legacy_inline_history_still_loads() {
+    fn large_payloads_use_blobs_that_are_read_only_when_used() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("history.bin");
         let blobs = temp.path().join("blobs");
         let large = entry("image/png", &vec![7; BLOB_BYTES + 1]);
         let other = entry("image/png", &vec![8; BLOB_BYTES + 1]);
+        let blob = blobs.join(large.id());
         let mut legacy = LEGACY_MAGIC.to_vec();
         legacy.extend(1u32.to_le_bytes());
-        large.write_to(&mut legacy, None).unwrap();
+        Entry {
+            mime: large.mime.clone(),
+            data: Data::Inline(vec![7; BLOB_BYTES + 1]),
+        }
+        .write_to(&mut legacy)
+        .unwrap();
         runtime::atomic_write(&path, &legacy).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        assert_eq!(load(&path).unwrap().entries, std::slice::from_ref(&large));
+        let migrated = load(&path).unwrap();
+        assert_eq!(migrated.entries, std::slice::from_ref(&large));
+        save(&path, &migrated).unwrap();
+        assert_eq!(fs::read(&blob).unwrap(), vec![7; BLOB_BYTES + 1]);
         let mut history = History::default();
         history.insert(large.clone()).unwrap();
         history.insert(other.clone()).unwrap();
         history.insert(entry("text/plain", b"small")).unwrap();
         save(&path, &history).unwrap();
         assert!(fs::metadata(&path).unwrap().len() < 1024);
-        let blob = blobs.join(blob_name(&large.data));
         assert_eq!(fs::metadata(&blob).unwrap().mode() & 0o777, 0o600);
         let loaded = load(&path).unwrap();
         assert_eq!(loaded.entries, history.entries);
+        assert!(loaded.entries.iter().all(|entry| !matches!(
+            entry.data,
+            Data::Blob {
+                unsaved: Some(_),
+                ..
+            }
+        )));
+        fs::write(&blob, vec![9; BLOB_BYTES + 1]).unwrap();
+        let mut tampered = load(&path).unwrap();
+        assert_eq!(tampered.entries, history.entries);
+        assert!(tampered.entries[2].bytes(&blobs).is_err());
+        assert_eq!(tampered.entries[2].label(&blobs), "[image/png · 65 KiB]");
+        tampered.insert(large.clone()).unwrap();
+        save(&path, &tampered).unwrap();
         assert_eq!(
-            loaded.verified,
-            HashSet::from([blob_name(&large.data), blob_name(&other.data)])
+            load(&path).unwrap().entries[0].bytes(&blobs).unwrap(),
+            vec![7; BLOB_BYTES + 1]
         );
         fs::write(blobs.join("unrelated"), b"kept").unwrap();
         history.entries.retain(|entry| entry != &large);
         save(&path, &history).unwrap();
         assert!(!blob.exists());
-        assert!(blobs.join(blob_name(&other.data)).exists());
+        assert!(blobs.join(other.id()).exists());
         save(&path, &History::default()).unwrap();
-        assert!(!blobs.join(blob_name(&other.data)).exists());
+        assert!(!blobs.join(other.id()).exists());
         assert!(blobs.join("unrelated").exists());
-        fs::write(&blob, b"tampered").unwrap();
-        history.entries = vec![large.clone()];
-        save(&path, &history).unwrap();
-        assert_eq!(load(&path).unwrap().entries, std::slice::from_ref(&large));
-        let mut same_length = vec![9; BLOB_BYTES + 1];
-        same_length[0] = 7;
-        fs::write(&blob, &same_length).unwrap();
-        fs::set_permissions(&blob, fs::Permissions::from_mode(0o644)).unwrap();
-        let dropped = load(&path).unwrap();
-        assert!(dropped.entries.is_empty() && dropped.verified.is_empty());
-        save(&path, &history).unwrap();
-        assert_eq!(load(&path).unwrap().entries, [large]);
-        history.entries.insert(0, entry("text/plain", b"small"));
+        history.entries = vec![entry("text/plain", b"small"), large.clone()];
         save(&path, &history).unwrap();
         fs::remove_file(&blob).unwrap();
         assert_eq!(
             load(&path).unwrap().entries,
             [entry("text/plain", b"small")]
         );
+        save(&path, &history).unwrap();
+        fs::set_permissions(&blob, fs::Permissions::from_mode(0o644)).unwrap();
+        let unreadable = load(&path).unwrap();
+        assert_eq!(unreadable.entries, history.entries);
+        assert!(unreadable.entries[1].bytes(&blobs).is_err());
+        save(&path, &unreadable).unwrap();
+        assert!(blob.exists());
+        fs::set_permissions(&blobs, fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = load(&path);
+        fs::set_permissions(&blobs, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(unreadable.unwrap().entries, history.entries);
+    }
+    #[test]
+    fn unreadable_history_is_moved_aside_and_recording_resumes() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("history.bin");
+        runtime::atomic_write(&path, b"malformed").unwrap();
+        assert!(load_or_reset(&path).unwrap().entries.is_empty());
+        assert!(!path.exists());
+        assert_eq!(
+            fs::read(temp.path().join("history.bin.corrupt")).unwrap(),
+            b"malformed"
+        );
+        let image = entry("image/png", &[7; BLOB_BYTES + 1]);
+        let blob = blob_dir(&path).unwrap().join(image.id());
+        save(
+            &path,
+            &History {
+                entries: vec![image],
+            },
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(load_or_reset(&path).is_err());
+        assert!(path.exists() && blob.exists());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let length = fs::metadata(&path).unwrap().len();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(length - 1)
+            .unwrap();
+        assert!(load_or_reset(&path).unwrap().entries.is_empty());
+        assert!(!path.exists());
     }
     #[test]
     fn duplicate_moves_to_front_and_retention_is_bounded() {
@@ -1055,7 +1178,10 @@ mod tests {
         assert!(history.insert(entry("text/plain", b"old")).unwrap());
         assert!(!history.insert(entry("text/plain", b"old")).unwrap());
         assert_eq!(history.entries.len(), 2);
-        assert_eq!(history.entries[0].data, b"old");
+        assert_eq!(history.entries[0], entry("text/plain", b"old"));
+        assert!(history.insert(entry("UTF8_STRING", b"old")).unwrap());
+        assert_eq!(history.entries.len(), 2);
+        assert_eq!(history.entries[0], entry("UTF8_STRING", b"old"));
         for value in 0..MAX_ENTRIES + 10 {
             history
                 .insert(entry("text/plain", value.to_string().as_bytes()))
@@ -1063,8 +1189,8 @@ mod tests {
         }
         assert_eq!(history.entries.len(), MAX_ENTRIES);
         assert_eq!(
-            history.entries[0].data,
-            (MAX_ENTRIES + 9).to_string().as_bytes()
+            history.entries[0],
+            entry("text/plain", (MAX_ENTRIES + 9).to_string().as_bytes())
         );
     }
     #[test]
@@ -1087,18 +1213,122 @@ mod tests {
             [b"already saved".as_slice(), b"recent", b"older"]
                 .into_iter()
                 .map(|bytes| legacy_entry(bytes.to_vec()).unwrap())
-                .collect()
         };
         assert_eq!(history.append_legacy(legacy()), 2);
         assert_eq!(history.append_legacy(legacy()), 0);
         assert_eq!(
-            history
-                .entries
-                .iter()
-                .map(|entry| entry.data.as_slice())
-                .collect::<Vec<_>>(),
-            [b"already saved".as_slice(), b"recent", b"older"]
+            history.entries.iter().map(Entry::id).collect::<Vec<_>>(),
+            [b"already saved".as_slice(), b"recent", b"older"].map(blob_name)
         );
+    }
+    #[test]
+    fn cliphist_import_keeps_entries_read_before_failures_and_the_deadline() {
+        let list = b"4\td\n3\tc\n2\tb\n1\ta\n";
+        let mut history = History::default();
+        history.insert(entry("UTF8_STRING", b"c")).unwrap();
+        let imported = read_legacy(
+            history,
+            list,
+            Instant::now() + Duration::from_secs(5),
+            |id, limit| {
+                assert_eq!(limit, MAX_ENTRY_BYTES);
+                match id {
+                    "4" => Ok(b"d".to_vec()),
+                    "3" => Ok(b"c".to_vec()),
+                    "2" => Err(err("cliphist exit status: 1")),
+                    _ => Ok(vec![0xff]),
+                }
+            },
+        );
+        assert_eq!(imported, [entry("text/plain;charset=utf-8", b"d")]);
+        let imported = read_legacy(
+            History::default(),
+            list,
+            Instant::now() + Duration::from_millis(50),
+            |id, _| {
+                std::thread::sleep(Duration::from_millis(60));
+                Ok(id.into())
+            },
+        );
+        assert_eq!(imported, [entry("text/plain;charset=utf-8", b"4")]);
+        let full = History {
+            entries: (0..4)
+                .map(|n| Entry {
+                    mime: "image/png".into(),
+                    data: Data::Blob {
+                        name: n.to_string().repeat(64),
+                        len: MAX_ENTRY_BYTES - usize::from(n == 3) * 10,
+                        unsaved: None,
+                    },
+                })
+                .collect(),
+        };
+        let mut calls = 0;
+        let imported = read_legacy(
+            full,
+            list,
+            Instant::now() + Duration::from_secs(5),
+            |_, limit| {
+                calls += 1;
+                assert_eq!(limit, 10);
+                Ok(b"0123456789".to_vec())
+            },
+        );
+        assert_eq!((calls, imported.len()), (1, 1));
+    }
+    #[test]
+    fn cliphist_commands_are_bounded_and_their_process_group_is_killed() {
+        let temp = tempfile::tempdir().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let sh = |script: &str| {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]);
+            command
+        };
+        assert_eq!(
+            legacy_output(&mut sh("printf out; printf err >&2"), 16, deadline, false).unwrap(),
+            Some(b"out".to_vec())
+        );
+        assert_eq!(
+            legacy_output(&mut sh("printf out; printf err >&2"), 16, deadline, true).unwrap(),
+            Some(b"err".to_vec())
+        );
+        assert!(
+            legacy_output(&mut sh("exit 3"), 16, deadline, false)
+                .unwrap_err()
+                .to_string()
+                .contains("cliphist")
+        );
+        assert!(
+            legacy_output(
+                &mut Command::new("/nonexistent/cliphist"),
+                16,
+                deadline,
+                false
+            )
+            .unwrap()
+            .is_none()
+        );
+        let pid = temp.path().join("pid");
+        let began = Instant::now();
+        assert!(
+            legacy_output(
+                &mut sh(&format!("sleep 30 & echo $! > '{}'; wait", pid.display())),
+                16,
+                Instant::now() + Duration::from_millis(500),
+                false,
+            )
+            .is_err()
+        );
+        assert!(began.elapsed() < Duration::from_secs(5));
+        let pid = fs::read_to_string(pid).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fs::read_to_string(format!("/proc/{}/stat", pid.trim()))
+            .is_ok_and(|stat| !stat.contains(") Z "))
+        {
+            assert!(Instant::now() < deadline, "cliphist grandchild survived");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
     #[test]
     fn sensitive_hints_and_unsupported_mimes_are_never_saved() {
@@ -1213,9 +1443,10 @@ mod protocol_tests {
         until(|| {
             snapshot()
                 .unwrap()
+                .0
                 .entries
                 .first()
-                .is_some_and(|entry| entry.data == text)
+                .is_some_and(|entry| entry.data == Data::Inline(text.to_vec()))
         });
         assert!(
             Command::new(&binary)
@@ -1227,13 +1458,11 @@ mod protocol_tests {
         let image = b"\x89PNG\r\n\x1a\n\0\xffopaque binary fixture";
         offer("image/png", image, false);
         until(|| {
-            snapshot()
-                .unwrap()
-                .entries
-                .first()
-                .is_some_and(|entry| entry.mime == "image/png" && entry.data == image)
+            snapshot().unwrap().0.entries.first().is_some_and(|entry| {
+                entry.mime == "image/png" && entry.data == Data::Inline(image.to_vec())
+            })
         });
-        let saved_image = snapshot().unwrap().entries[0].clone();
+        let saved_image = snapshot().unwrap().0.entries[0].clone();
         offer("text/plain", b"sensitive fixture never retained", true);
         assert_eq!(contents("text/plain"), b"sensitive fixture never retained");
         offer(
@@ -1244,16 +1473,18 @@ mod protocol_tests {
         until(|| {
             snapshot()
                 .unwrap()
+                .0
                 .entries
                 .first()
-                .is_some_and(|entry| entry.data == b"after sensitive fixture")
+                .is_some_and(|entry| entry.data == Data::Inline(b"after sensitive fixture".into()))
         });
         assert!(
             !snapshot()
                 .unwrap()
+                .0
                 .entries
                 .iter()
-                .any(|entry| entry.data == b"sensitive fixture never retained")
+                .any(|entry| entry.data == Data::Inline(b"sensitive fixture never retained".into()))
         );
         let mut selected = Command::new(&binary)
             .args(["clipboard", "copy", &saved_image.id()])
@@ -1283,10 +1514,11 @@ mod protocol_tests {
         assert_eq!(contents("image/png"), image);
         // The selecting process has exited; the retained owner must still serve multiple requests.
         assert_eq!(contents("image/png"), image);
-        until(|| snapshot().unwrap().entries[0] == saved_image);
+        until(|| snapshot().unwrap().0.entries[0] == saved_image);
         assert_eq!(
             snapshot()
                 .unwrap()
+                .0
                 .entries
                 .iter()
                 .filter(|entry| **entry == saved_image)
