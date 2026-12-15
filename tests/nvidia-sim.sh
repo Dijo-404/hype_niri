@@ -51,21 +51,27 @@ phase='hype-install --source /src --phase nvidia; code=$?; echo "phase exit=$cod
 report='echo "--- packages:"; pacman -Qq | grep -E "^(nvidia|libva-nvidia|linux|dkms)" ; echo "--- dkms:"; dkms status 2>&1; echo "--- initramfs:"; ls -l /boot 2>&1 | tail -n +2'
 case $scenario in
     fake-pascal) setup='git clone -q --depth 1 https://aur.archlinux.org/yay-bin.git /tmp/yay && (cd /tmp/yay && makepkg -si --noconfirm >/dev/null 2>&1) && echo yay ready;' ;;
-    rerun-skip) setup="$phase; echo '=== second run';" ;;
+    rerun-skip) setup="$phase; first=\$code; log=\$(wc -l < /var/log/pacman.log); echo '=== second run';" ;;
     tostop-rollback) setup='stty tostop; sudo mkdir -p /usr/lib/modules/9.9.9-arch1-1 && echo linux | sudo tee /usr/lib/modules/9.9.9-arch1-1/pkgbase >/dev/null;' ;;
     missing-kernel-rollback) setup='sudo mkdir -p /usr/lib/modules/9.9.9-arch1-1 && echo linux | sudo tee /usr/lib/modules/9.9.9-arch1-1/pkgbase >/dev/null;' ;;
     *) setup='' ;;
 esac
 built='dkms status | grep -q ": installed"'
+none="! pacman -Qq | grep -q '^nvidia'"
+exited='[[ $code == 0 ]]'
 case $scenario in
-    fake-turing | rerun-skip) expect="pacman -Q nvidia-open-dkms >/dev/null && $built" ;;
+    fake-turing) expect="pacman -Q nvidia-open-dkms >/dev/null && $built" ;;
+    rerun-skip) expect="[[ \$first == 0 && \$(wc -l < /var/log/pacman.log) == \$log ]] && pacman -Q nvidia-open-dkms >/dev/null && $built" ;;
     fake-pascal) expect="pacman -Q nvidia-580xx-dkms >/dev/null && $built" ;;
-    fake-kepler | missing-kernel-rollback | tostop-rollback) expect="! pacman -Qq | grep -q '^nvidia'" ;;
-    *) expect="! pacman -Qq | grep -q '^nvidia' || $built" ;;
+    fake-kepler) expect=$none ;;
+    missing-kernel-rollback | tostop-rollback) expect="$none && grep -q 'removed nvidia-open-dkms ' /var/log/pacman.log" ;;
+    ctrl-c-rollback) exited='[[ $code == 130 ]]'; expect="$none || $built" ;;
+    hangup-during-build) exited=true; expect="$none || $built" ;;
+    *) expect="$none || $built" ;;
 esac
-check="if $expect; then echo '=== PASS'; else echo '=== FAIL: unexpected driver state'; exit 1; fi"
+check="if $exited && { $expect; }; then echo '=== PASS'; else echo \"=== FAIL: exit \${code-unknown} or driver state\"; exit 1; fi"
 if [[ $scenario == ctrl-c-rollback ]]; then
-    cmd="set -m; { $phase; exit \$code; } & job=\$!; until pgrep -x cc1 >/dev/null || ! kill -0 \$job 2>/dev/null; do sleep 1; done; sleep 3; echo '>>> Ctrl+C sent'; sudo pkill -INT -g \$job; sleep 2; echo '>>> Ctrl+C sent again'; sudo pkill -INT -g \$job; wait \$job; $report; $check"
+    cmd="set -m; { $phase; exit \$code; } & job=\$!; until pgrep -x cc1 >/dev/null || ! kill -0 \$job 2>/dev/null; do sleep 1; done; sleep 3; echo '>>> Ctrl+C sent'; sudo pkill -INT -g \$job; sleep 2; echo '>>> Ctrl+C sent again'; sudo pkill -INT -g \$job; wait \$job; code=\$?; $report; $check"
 elif [[ $scenario == hangup-during-build ]]; then
     cmd="script -qfc 'hype-install --source /src --phase nvidia' /tmp/term.log & term=\$!; until pgrep -x cc1 >/dev/null || ! kill -0 \$term 2>/dev/null; do sleep 1; done; sleep 3; echo '>>> terminal closed'; kill -9 \$term; sleep 1; while pgrep -x hype-install >/dev/null; do sleep 2; done; echo '>>> installer exited'; $report; $check"
 else
