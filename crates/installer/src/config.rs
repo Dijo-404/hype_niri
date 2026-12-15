@@ -510,7 +510,7 @@ impl Installer {
                         Some(0o644),
                         true,
                     )?;
-                    // Keep the old before-sleep hook until the new watcher has acquired its inhibitor.
+                    // Waybar compatibility links, plus the old before-sleep hook until the new watcher holds its inhibitor.
                     for name in WAYBAR_COMPATIBILITY.iter().chain(&["prepare-sleep"]) {
                         symlink("hype-control", staged.join(format!("{name}.sh")))?;
                     }
@@ -521,8 +521,17 @@ impl Installer {
                     )?;
                     let retired: Vec<_> = LEGACY_CONTROLS
                         .iter()
-                        .chain(&["notch"])
+                        .chain(&["notch", "niri-outputs", "runtime-dir", "warp-indicator"])
                         .map(|name| format!("{name}.sh"))
+                        .chain(
+                            [
+                                "auto-power-profile.py",
+                                "blueman-manager.py",
+                                "notch.c",
+                                "notch.css",
+                            ]
+                            .map(String::from),
+                        )
                         .collect();
                     keep_user_entries(&config.join(dir), &staged, &retired)?;
                 }

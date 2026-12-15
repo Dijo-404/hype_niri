@@ -557,6 +557,10 @@ fn binaries_are_executable_and_legacy_links_retire_after_publish() {
         "legacy script",
     );
     symlink("hype-notch", installer.user(".config/scripts/notch.sh")).unwrap();
+    write(
+        installer.user(".config/scripts/notch.css"),
+        "old notch style",
+    );
     write(installer.user(".config/scripts/hype-control"), "old binary");
     write(installer.user(".config/scripts/backup.sh"), "user script");
     write(
@@ -583,6 +587,7 @@ fn binaries_are_executable_and_legacy_links_retire_after_publish() {
         0
     );
     assert!(!scripts.join("notch.sh").is_symlink());
+    assert!(!scripts.join("notch.css").exists());
     assert!(!scripts.join("fullscreen-toggle.sh").exists());
     assert_eq!(
         fs::read_to_string(scripts.join("hype-control")).unwrap(),
