@@ -127,7 +127,6 @@ impl Entry {
                 if !is_blob_name(&name) {
                     return Err(err("Invalid clipboard blob reference"));
                 }
-                // Blobs are hashed only when their bytes are used, so loading stays cheap.
                 match fs::symlink_metadata(blobs.join(&name)) {
                     Ok(blob) if blob.len() == data_length as u64 => (),
                     Err(error) if error.kind() != std::io::ErrorKind::NotFound => (),
@@ -891,8 +890,7 @@ pub fn owner(token: &str) -> Result<()> {
             }
         }
     });
-    // wl-clipboard-rs writes each paste synchronously, so one reader that never drains its
-    // pipe would block every later paste from this selection.
+    // wl-clipboard-rs writes pastes synchronously, so a reader that never drains blocks all later ones.
     let serving = unsafe { libc::gettid() };
     std::thread::spawn(move || {
         let mut writing = false;
