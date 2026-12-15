@@ -25,6 +25,12 @@ const ACTIVE: &str = "org.freedesktop.NetworkManager.Connection.Active";
 const CONNECTION: &str = "org.freedesktop.NetworkManager.Settings.Connection";
 const WIFI: &str = "802-11-wireless";
 const CHECK_URL: &str = "https://check.torproject.org/api/ip";
+const NM_DEVICE_TYPE_ETHERNET: u32 = 1;
+const NM_DEVICE_TYPE_WIFI: u32 = 2;
+const NM_DEVICE_STATE_UNAVAILABLE: u32 = 20;
+const NM_DEVICE_STATE_DISCONNECTED: u32 = 30;
+const NM_DEVICE_STATE_ACTIVATED: u32 = 100;
+const NFT_CTX_OUTPUT_JSON: u32 = 1 << 4;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Link {
@@ -79,28 +85,23 @@ fn valid_uuid(value: &str) -> bool {
             }
         })
 }
-fn random_bytes<const N: usize>() -> Result<[u8; N]> {
-    let mut bytes = [0; N];
-    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    Ok(bytes)
-}
-fn random_uuid() -> Result<String> {
-    let mut b = random_bytes::<16>()?;
+fn random_uuid() -> String {
+    let mut b = rand::random::<[u8; 16]>();
     b[6] = (b[6] & 15) | 64;
     b[8] = (b[8] & 63) | 128;
     let hex = b.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    Ok(format!(
+    format!(
         "{}-{}-{}-{}-{}",
         &hex[..8],
         &hex[8..12],
         &hex[12..16],
         &hex[16..20],
         &hex[20..]
-    ))
+    )
 }
 fn random_mac(original: &str) -> Result<String> {
     for _ in 0..8 {
-        let mut b = random_bytes::<6>()?;
+        let mut b = rand::random::<[u8; 6]>();
         b[0] = (b[0] | 2) & 254;
         if Some(b) != mac_bytes(original) {
             return Ok(mac_text(&b));
@@ -342,7 +343,7 @@ impl Nft {
             {
                 return Err(err("Could not buffer nftables output"));
             }
-            (self.flags)(context.pointer, 1 << 4);
+            (self.flags)(context.pointer, NFT_CTX_OUTPUT_JSON);
             let status = (self.run)(context.pointer, command.as_ptr());
             let output = if status == 0 {
                 (self.output)(context.pointer)
@@ -762,11 +763,12 @@ impl Platform for Native {
             .property::<u32>(device.as_str(), DEVICE, "DeviceType")
             .await?;
         let link = match kind {
-            1 => Link::Ethernet,
-            2 if Path::new("/sys/class/net")
-                .join(interface)
-                .join("wireless")
-                .is_dir() =>
+            NM_DEVICE_TYPE_ETHERNET => Link::Ethernet,
+            NM_DEVICE_TYPE_WIFI
+                if Path::new("/sys/class/net")
+                    .join(interface)
+                    .join("wireless")
+                    .is_dir() =>
             {
                 Link::Wifi
             }
@@ -809,7 +811,7 @@ impl Platform for Native {
                 self.manager
                     .property::<u32>(device.as_str(), DEVICE, "State")
                     .await,
-                Ok(20 | 30)
+                Ok(NM_DEVICE_STATE_UNAVAILABLE | NM_DEVICE_STATE_DISCONNECTED)
             )
         {
             return Err(error);
@@ -819,7 +821,7 @@ impl Platform for Native {
             self.manager
                 .property::<u32>(device.as_str(), DEVICE, "State")
                 .await?,
-            20 | 30
+            NM_DEVICE_STATE_UNAVAILABLE | NM_DEVICE_STATE_DISCONNECTED
         ) {
             if Instant::now() >= deadline {
                 return Err(err("Wi-Fi disconnect timed out"));
@@ -847,7 +849,7 @@ impl Platform for Native {
                     .manager
                     .property::<u32>(device.as_str(), DEVICE, "State")
                     .await?
-                    != 100
+                    != NM_DEVICE_STATE_ACTIVATED
                 {
                     return Ok(false);
                 }
@@ -1054,12 +1056,12 @@ impl<P: Platform> Engine<P> {
             tor_preexisting: self.platform.unit_state("tor.service").await? == "active",
             connection,
             clone_uuid: if link == Link::Wifi {
-                random_uuid()?
+                random_uuid()
             } else {
                 String::new()
             },
             clone_name: if link == Link::Wifi {
-                format!("stealth-{}", random_uuid()?)
+                format!("stealth-{}", random_uuid())
             } else {
                 String::new()
             },
@@ -1440,7 +1442,7 @@ mod tests {
             let mac = random_mac(ORIGINAL).unwrap();
             assert_eq!(mac_bytes(&mac).unwrap()[0] & 3, 2);
             assert_ne!(mac, ORIGINAL);
-            let uuid = random_uuid().unwrap();
+            let uuid = random_uuid();
             assert!(valid_uuid(&uuid));
             assert_eq!(&uuid[14..15], "4");
         }
