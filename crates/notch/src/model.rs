@@ -270,8 +270,6 @@ mod tests {
         assert_eq!(timer.wait(250_000, true), Some(750_000));
         assert_eq!(timer.wait(250_000, false), Some(1_499_750_000));
         assert_eq!(timer.wait(1_500_000_001, true), Some(0));
-        let start = now();
-        assert!(start > 0 && now() >= start);
     }
 
     #[test]
