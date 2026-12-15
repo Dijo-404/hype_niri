@@ -22,6 +22,17 @@ const PAPIRUS_FOLDERS: &str = "umask 022 && exec papirus-folders \"$@\"";
 const REPOSITORY: &str = "https://github.com/Dijo-404/hype_niri.git";
 const CACHE_LOCK: &str = "hype-install.lock";
 
+pub(crate) const TRAY_ICONS: &[&str] = &[
+    "blueman-tray",
+    "blueman-disabled",
+    "blueman-active",
+    "nm-signal-00",
+    "nm-signal-25",
+    "nm-signal-50",
+    "nm-signal-75",
+    "nm-signal-100",
+    "nm-no-connection",
+];
 const DESKTOP_DIRS: &[&str] = &[
     "scripts",
     "niri",
@@ -71,7 +82,7 @@ const XDG_USER_DIRS: &[(&str, &str, &str)] = &[
     ("VIDEOS", "videos", "Videos"),
     ("PROJECTS", "projects", "Projects"),
 ];
-const BRAVE_DEFAULTS: &[&str] = &[
+const BROWSER_MIME_TYPES: &[&str] = &[
     "text/html",
     "application/xhtml+xml",
     "x-scheme-handler/http",
@@ -79,13 +90,10 @@ const BRAVE_DEFAULTS: &[&str] = &[
     "x-scheme-handler/about",
     "x-scheme-handler/unknown",
 ];
-const GTK_SETTINGS: &[u8] = b"[Settings]\n\
-gtk-theme-name=Adwaita-dark\n\
-gtk-icon-theme-name=Papirus-Dark\n\
-gtk-cursor-theme-name=Bibata-Modern-Ice\n\
-gtk-cursor-theme-size=24\n\
-gtk-font-name=JetBrains Mono 10\n\
-gtk-application-prefer-dark-theme=true\n";
+const GTK_THEME: &str = "Adwaita-dark";
+const ICON_THEME: &str = "Papirus-Dark";
+const CURSOR_SIZE: &str = "24";
+const FONT: &str = "JetBrains Mono 10";
 
 // Old user units execute this through Bash until their replacement has been reloaded.
 const AUTO_POWER_TRANSITION: &[u8] =
@@ -361,9 +369,15 @@ impl Installer {
             "--target-dir",
             path_arg(&target)?,
         ]);
+        let needs = if binaries == ["hype-install"] {
+            "rust"
+        } else {
+            "rust, gtk4, gtk4-layer-shell and libpulse"
+        };
         self.command("cargo", &args).map_err(|err| {
             error(format!(
-                "Could not build native desktop programs: {err}. Check rust, gtk4, gtk4-layer-shell and libpulse."
+                "Could not build {}: {err}. Check {needs}.",
+                binaries.join(", ")
             ))
         })?;
         let release = target.join(host).join("release");
@@ -391,17 +405,26 @@ impl Installer {
         {
             return Err(error("Unsafe Cargo build cache directory"));
         }
+        let lock = target.join(CACHE_LOCK);
         let lease = fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(target.join(CACHE_LOCK))?;
+            .open(&lock)?;
         if !lease.metadata()?.is_file() {
             return Err(error("Unsafe Cargo build cache lock"));
         }
-        lease.lock()?;
+        loop {
+            match lease.try_lock() {
+                Err(fs::TryLockError::WouldBlock) => {
+                    self.note(format_args!("Waiting for another Hype build to finish"));
+                    self.command("flock", &[path_arg(&lock)?, "true"])?;
+                }
+                result => break result?,
+            }
+        }
         if let Ok(rustc) = self.output("rustc", &["-vV"])
             && rustc.success()
             && rustc.stdout.starts_with("rustc ")
@@ -480,23 +503,32 @@ impl Installer {
                         Some(0o644),
                         true,
                     )?;
-                    // Keep the previous Niri binding usable until its configuration is replaced.
-                    for (name, program) in LEGACY_CONTROLS
-                        .iter()
-                        .copied()
-                        .map(|name| (name, "hype-control"))
-                        .chain([("notch", "hype-notch")])
-                    {
-                        let path = staged.join(format!("{name}.sh"));
-                        remove_file(&path)?;
-                        symlink(program, path)?;
+                    // Waybar compatibility links, plus the old before-sleep hook until the new watcher holds its inhibitor.
+                    for name in WAYBAR_COMPATIBILITY.iter().chain(&["prepare-sleep"]) {
+                        symlink("hype-control", staged.join(format!("{name}.sh")))?;
                     }
                     write_file(
                         &staged.join("auto-power-profile.sh"),
                         AUTO_POWER_TRANSITION,
                         0o755,
                     )?;
+                    let retired: Vec<_> = LEGACY_CONTROLS
+                        .iter()
+                        .chain(&["notch", "niri-outputs", "runtime-dir", "warp-indicator"])
+                        .map(|name| format!("{name}.sh"))
+                        .chain(
+                            [
+                                "auto-power-profile.py",
+                                "blueman-manager.py",
+                                "notch.c",
+                                "notch.css",
+                            ]
+                            .map(String::from),
+                        )
+                        .collect();
+                    keep_user_entries(&config.join(dir), &staged, &retired)?;
                 }
+                "hypr" => keep_user_entries(&config.join(dir), &staged, &[])?,
                 "waybar" => {
                     let path = staged.join("config.jsonc");
                     let contents = fs::read_to_string(&path)?;
@@ -568,18 +600,19 @@ impl Installer {
         for dir in DESKTOP_DIRS {
             self.note(format_args!("Copied {dir} to ~/.config/{dir}"));
         }
-
-        for name in LEGACY_CONTROLS.iter().copied().chain(["notch"]) {
-            // Keep the old before-sleep hook until the new watcher has acquired its inhibitor.
-            if WAYBAR_COMPATIBILITY.contains(&name) || name == "prepare-sleep" {
-                continue;
-            }
-            remove_legacy_link(&config.join(format!("scripts/{name}.sh")))?;
-        }
         let control = config.join("scripts/hype-control");
-        let _ = self.output(path_arg(&control)?, &["display-scale", "--no-reload"]);
+        match self.output(path_arg(&control)?, &["display-scale", "--no-reload"]) {
+            Ok(scale) if scale.success() => {}
+            Ok(scale) => self.warn(format_args!(
+                "Could not set the display scale: {}",
+                scale.stderr.trim()
+            )),
+            Err(cause) => self.warn(format_args!("Could not set the display scale: {cause}")),
+        }
+        self.save_optional_groups()
+    }
 
-        self.setup_user_dirs()?;
+    fn adopt_user_media(&self) -> Result<()> {
         if fs::symlink_metadata(self.user("Drives")).is_ok_and(|metadata| metadata.is_dir()) {
             adopt_lowercase_dir(self, &self.user("Drives"), &self.user("drives"))?;
         }
@@ -619,15 +652,6 @@ impl Installer {
             && let Ok(target) = fs::read_link(&pointer)
         {
             write_symlink(&target, &lock)?;
-        }
-        self.save_optional_groups()?;
-        let autostart = self.prepare_user_directory(".config/autostart")?;
-        for entry in ["blueman.desktop", "nm-applet.desktop"] {
-            write_file(
-                &autostart.join(entry),
-                b"[Desktop Entry]\nType=Application\nHidden=true\n",
-                0o644,
-            )?;
         }
         Ok(())
     }
@@ -678,7 +702,7 @@ impl Installer {
                 "xdg-user-dirs-update not found; created lowercase directories"
             ));
         }
-        Ok(())
+        self.adopt_user_media()
     }
 
     pub fn setup_lazyvim(&mut self) -> Result<()> {
@@ -751,22 +775,31 @@ impl Installer {
                 true,
             )?;
         }
-        let shell = std::env::var_os("SHELL").unwrap_or_default();
-        if Path::new(&shell)
+        let uid = unsafe { libc::getuid() }.to_string();
+        let account = self.output("getent", &["passwd", &uid])?;
+        let fields: Vec<_> = account.stdout.trim_end().split(':').collect();
+        let (true, &[name, .., shell]) = (account.success(), &fields[..]) else {
+            return Err(error("Could not read the login shell"));
+        };
+        let declined = self
+            .prepare_user_directory(".config/hype-niri")?
+            .join("zsh-declined");
+        if Path::new(shell)
             .file_name()
             .is_some_and(|name| name == "zsh")
         {
             self.note(format_args!("Zsh is already the default shell"));
-        } else if self.confirm("Change default shell to zsh?")? {
-            let user = self.output("id", &["-un"])?;
-            let name = user.stdout.trim();
-            if !user.success() || name.is_empty() {
-                return Err(error("Could not determine the current user for chsh"));
-            }
+        } else if metadata(&declined)?.is_some() {
+            self.note(format_args!(
+                "Kept the {shell} login shell. Run chsh -s /usr/bin/zsh to switch."
+            ));
+        } else if self.confirm_explicit("Change default shell to zsh?")? {
             self.command("sudo", &["chsh", "-s", "/usr/bin/zsh", name])?;
             self.note(format_args!(
                 "Default shell changed to zsh. Log out and back in for this to take effect."
             ));
+        } else {
+            write_file(&declined, b"", 0o600)?;
         }
         Ok(())
     }
@@ -778,8 +811,15 @@ impl Installer {
         } else {
             "Adwaita"
         };
-        let settings_contents =
-            String::from_utf8_lossy(GTK_SETTINGS).replace("Bibata-Modern-Ice", cursor);
+        let settings_contents = format!(
+            "[Settings]\n\
+             gtk-theme-name={GTK_THEME}\n\
+             gtk-icon-theme-name={ICON_THEME}\n\
+             gtk-cursor-theme-name={cursor}\n\
+             gtk-cursor-theme-size={CURSOR_SIZE}\n\
+             gtk-font-name={FONT}\n\
+             gtk-application-prefer-dark-theme=true\n"
+        );
         for dir in [".config/gtk-3.0", ".config/gtk-4.0"] {
             let settings = self.prepare_user_directory(dir)?.join("settings.ini");
             write_file(&settings, settings_contents.as_bytes(), 0o644)?;
@@ -860,13 +900,13 @@ impl Installer {
         }
         for (key, value) in [
             ("color-scheme", "prefer-dark"),
-            ("gtk-theme", "Adwaita-dark"),
-            ("icon-theme", "Papirus-Dark"),
+            ("gtk-theme", GTK_THEME),
+            ("icon-theme", ICON_THEME),
             ("cursor-theme", cursor),
-            ("cursor-size", "24"),
-            ("font-name", "JetBrains Mono 10"),
-            ("monospace-font-name", "JetBrains Mono 10"),
-            ("document-font-name", "JetBrains Mono 10"),
+            ("cursor-size", CURSOR_SIZE),
+            ("font-name", FONT),
+            ("monospace-font-name", FONT),
+            ("document-font-name", FONT),
         ] {
             let output = if dconf {
                 let value = if key == "cursor-size" {
@@ -901,13 +941,9 @@ impl Installer {
     pub fn setup_tray_icons(&self) -> Result<()> {
         let theme = self.prepare_user_directory(".local/share/icons/Papirus-Dark")?;
         let index = theme.join("index.theme");
-        if !index.is_file() {
-            copy_regular(
-                &self.system("/usr/share/icons/Papirus-Dark/index.theme"),
-                &index,
-                None,
-                true,
-            )?;
+        let upstream = self.system("/usr/share/icons/Papirus-Dark/index.theme");
+        if fs::read(&index).ok() != Some(fs::read(&upstream)?) {
+            copy_regular(&upstream, &index, None, true)?;
         }
         let base = theme.join("16x16");
         prepare_generated_directory(&base)?;
@@ -923,17 +959,7 @@ impl Installer {
             prepare_generated_directory(&size_dir)?;
             let panel = size_dir.join("panel");
             prepare_generated_directory(&panel)?;
-            for icon in [
-                "blueman-tray",
-                "blueman-disabled",
-                "blueman-active",
-                "nm-signal-00",
-                "nm-signal-25",
-                "nm-signal-50",
-                "nm-signal-75",
-                "nm-signal-100",
-                "nm-no-connection",
-            ] {
+            for icon in TRAY_ICONS {
                 let icon = format!("{icon}.svg");
                 let source = self
                     .source
@@ -977,6 +1003,14 @@ impl Installer {
             Path::new("../hype-auto-power-profile.service"),
             &wants.join("hype-auto-power-profile.service"),
         )?;
+        let autostart = self.prepare_user_directory(".config/autostart")?;
+        for entry in ["blueman.desktop", "nm-applet.desktop"] {
+            write_file(
+                &autostart.join(entry),
+                b"[Desktop Entry]\nType=Application\nHidden=true\n",
+                0o644,
+            )?;
+        }
         let indexer = self.user(".config/systemd/user/localsearch-3.service");
         let masked = self
             .prepare_user_directory(".config/hype-niri")?
@@ -1091,18 +1125,28 @@ impl Installer {
 
     fn configure_blueman_wrapper(&self) -> Result<()> {
         const OLD_WRAPPER: &str = "/.config/scripts/blueman-manager.py";
+        let applet_module = format!("Environment=GTK3_MODULES=%h/.config/scripts/{BLUEMAN_KEYS}");
         let entry = self.user(".local/share/applications/blueman-manager.desktop");
-        let dir = ".config/systemd/user/blueman-manager.service.d";
-        let dropin = self.user(dir);
-        let override_path = dropin.join("hype-niri.conf");
+        let dropins = [
+            (
+                ".config/systemd/user/blueman-manager.service.d",
+                "[Service]\nExecStart=\nExecStart=%h/.config/scripts/hype-control blueman-manager\n"
+                    .to_owned(),
+            ),
+            (
+                ".config/systemd/user/blueman-applet.service.d",
+                format!("[Service]\n{applet_module}\n"),
+            ),
+        ];
         let owns = |path: &Path| {
             fs::symlink_metadata(path).is_ok_and(|entry| entry.is_file())
                 && fs::read_to_string(path).is_ok_and(|contents| {
                     contents.lines().any(|line| {
-                        (line.starts_with("Exec=") || line.starts_with("ExecStart="))
-                            && (line.contains(OLD_WRAPPER)
-                                || (line.contains("/.config/scripts/hype-control")
-                                    && line.ends_with(" blueman-manager")))
+                        line == applet_module
+                            || ((line.starts_with("Exec=") || line.starts_with("ExecStart="))
+                                && (line.contains(OLD_WRAPPER)
+                                    || (line.contains("/.config/scripts/hype-control")
+                                        && line.ends_with(" blueman-manager"))))
                     })
                 })
         };
@@ -1113,9 +1157,10 @@ impl Installer {
                 self.prepare_user_directory(".local/share/applications")?;
                 remove_file(&entry)?;
             }
-            if owns(&override_path) {
-                self.prepare_user_directory(dir)?;
-                remove_file(&override_path)?;
+            for (dir, _) in &dropins {
+                if owns(&self.user(dir).join("hype-niri.conf")) {
+                    remove_file(&self.prepare_user_directory(dir)?.join("hype-niri.conf"))?;
+                }
             }
             return Ok(());
         }
@@ -1153,11 +1198,13 @@ impl Installer {
                 write_file(&entry, result.as_bytes(), 0o644)?;
             }
         }
-        if owns(&override_path) || metadata(&override_path)?.is_none() {
-            self.prepare_user_directory(dir)?;
-            let contents = b"[Service]\nExecStart=\nExecStart=%h/.config/scripts/hype-control blueman-manager\n";
-            if !fs::read(&override_path).is_ok_and(|current| current == contents) {
-                write_file(&override_path, contents, 0o644)?;
+        for (dir, contents) in &dropins {
+            let override_path = self.user(dir).join("hype-niri.conf");
+            if owns(&override_path) || metadata(&override_path)?.is_none() {
+                self.prepare_user_directory(dir)?;
+                if !fs::read_to_string(&override_path).is_ok_and(|current| current == *contents) {
+                    write_file(&override_path, contents.as_bytes(), 0o644)?;
+                }
             }
         }
         Ok(())
@@ -1199,7 +1246,7 @@ impl Installer {
             } else if in_defaults
                 && trimmed
                     .split_once('=')
-                    .is_some_and(|(key, _)| BRAVE_DEFAULTS.contains(&key.trim()))
+                    .is_some_and(|(key, _)| BROWSER_MIME_TYPES.contains(&key.trim()))
             {
                 continue;
             }
@@ -1393,7 +1440,13 @@ fn prepare_generated_directory(directory: &Path) -> io::Result<()> {
     let staged = stage.path().join("directory");
     fs::create_dir(&staged)?;
     match fs::metadata(directory) {
-        Ok(metadata) if metadata.is_dir() => copy_contents(directory, &staged, false)?,
+        Ok(metadata) if metadata.is_dir() => {
+            let target = fs::canonicalize(directory)?;
+            for entry in fs::read_dir(&target)? {
+                let name = entry?.file_name();
+                symlink(target.join(&name), staged.join(name))?;
+            }
+        }
         Ok(_) => {
             return Err(io::Error::other(format!(
                 "Expected a configuration directory: {}",
@@ -1458,6 +1511,21 @@ fn publish_config_dirs(stage: tempfile::TempDir, config: &Path, dirs: &[&str]) -
             return Err(cause.into());
         }
         published.push((staged, installed));
+    }
+    Ok(())
+}
+
+fn keep_user_entries(live: &Path, staged: &Path, retired: &[String]) -> io::Result<()> {
+    let entries = match fs::read_dir(live) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        entries => entries?,
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        if !retired.iter().any(|retired| name == retired.as_str()) {
+            copy_entry(&entry.path(), &staged.join(name), true)?;
+        }
     }
     Ok(())
 }
@@ -1640,7 +1708,7 @@ fn first_wallpaper(directory: &Path) -> io::Result<Option<PathBuf>> {
 }
 
 fn append_browser_defaults(destination: &mut String, browser: &str) {
-    for mime in BRAVE_DEFAULTS {
+    for mime in BROWSER_MIME_TYPES {
         destination.push_str(mime);
         destination.push('=');
         destination.push_str(browser);

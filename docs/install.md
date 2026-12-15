@@ -15,8 +15,6 @@ The installer builds the native Rust desktop controls and GTK4 notch before repl
 
 The Bash bootstrap downloads `main` into `~/hype-niri/source`, builds `hype-install` without GTK dependencies, and registers `~/bin/hype`. If Git, Rust or compilation tools are missing, it asks before installing them with a full Arch upgrade. Local builds may take several minutes on the first run. Use `--setup-cli` to register the command by itself.
 
-If you already installed Hype Niri, run the bootstrap with `--setup-cli` to move the installer into your home directory. Existing Hype launchers keep working.
-
 For a local checkout, run:
 
 ```bash
@@ -29,7 +27,7 @@ Run the installer as your regular user with sudo access. Installer confirmations
 
 In the extras checklist, Space toggles a group, `a` selects all, and `n` selects none. Press Enter to review and start the countdown. Use Page Up and Page Down to browse activity. The installer asks for your sudo password in a popup, then `pacman`, `yay` and `makepkg` run in the window with their default answers. With `--plain`, they prompt in the terminal.
 
-Run `~/bin/hype update` from any directory to choose a package update or a package and desktop update. Add `--plain` for line prompts. Hype Niri's Zsh configuration adds `~/bin` to `PATH`, which lets you run `hype update`. Run `./install.sh` from a checkout to open the action menu.
+Run `~/bin/hype update` from any directory to choose a package update or a package and desktop update. Add `--plain` for line prompts. Hype Niri's Zsh configuration adds `~/bin` to `PATH`, which lets you run `hype update`. Run `./install.sh` from a checkout to open the action menu. A completed install from the menu also registers `~/bin/hype`.
 
 > [!TIP]
 > Powerlevel10k is pre-configured when `shell-extras` is selected. Run `p10k configure` if you want to customize it.
@@ -56,7 +54,7 @@ sudo cp /etc/pacman.d/mirrorlist /etc/pacman.d/mirrorlist.hype-niri.bak
 sudo reflector --protocol https --latest 30 --sort rate --save /etc/pacman.d/mirrorlist
 ```
 
-If `reflector` is not installed yet, the automated installer can download a fresh HTTPS mirrorlist directly from Arch's mirror status service before package installation.
+If `reflector` is not installed yet, the automated installer can download a fresh HTTPS mirrorlist directly from Arch's mirror status service before package installation. The installer saves the original list once as `/etc/pacman.d/mirrorlist.hype-niri.bak`. If Hype Niri or `reflector` ranked the current list in the last 7 days, the installer offers to keep it. When archlinux.org cannot be reached, it warns, keeps the current mirrors and continues.
 
 Then update the keyring and complete the full system upgrade before installing new packages:
 
@@ -104,7 +102,6 @@ cargo build --release --locked -p hype-notch --bin hype-notch -p hype-desktop --
 
 mkdir -p ~/.config
 ./target/release/hype-install --source "$PWD" --phase user-dirs
-mkdir -p ~/pictures/screenshots ~/pictures/wallpapers
 
 cp -r config/niri config/waybar config/alacritty config/mako config/fastfetch config/hypr ~/.config/
 mkdir -p ~/.config/scripts
@@ -115,8 +112,6 @@ cp system/systemd/user/hype-*.service ~/.config/systemd/user/
 systemctl --user daemon-reload
 touch ~/.config/niri/outputs.kdl
 
-[ -d wallpapers ] && cp -an wallpapers/. ~/pictures/wallpapers/
-
 cp config/zsh/.zshrc ~/
 cp config/zsh/.p10k.zsh ~/
 
@@ -124,6 +119,8 @@ cp config/zsh/.p10k.zsh ~/
 # Optional: explicitly install/configure the LazyVim starter
 # ./target/release/hype-install --source "$PWD" --phase lazyvim
 ```
+
+The `user-dirs` phase also creates `~/pictures/screenshots` and `~/pictures/wallpapers`, and copies the repository wallpapers without replacing existing files.
 
 The Niri configuration sets `DE=generic`, so `xdg-open` and `xdg-settings` skip their X11 `xprop` checks and do not start Xwayland.
 
@@ -164,11 +161,13 @@ dconf write /org/gnome/desktop/interface/document-font-name  "'JetBrains Mono 10
 mkdir -p ~/.config/fontconfig/conf.d
 cp config/fontconfig/60-hype-niri-fonts.conf ~/.config/fontconfig/conf.d/
 
-papirus-folders -C grey --theme /usr/share/icons/Papirus-Dark
+(umask 022 && papirus-folders -C grey --theme /usr/share/icons/Papirus-Dark)
 
 # Apply matching Wi-Fi and Bluetooth outline icons in the user theme.
 ./target/release/hype-install --source "$PWD" --phase tray-icons
 ```
+
+`papirus-folders` rebuilds the icon caches with your umask, so the subshell sets `022`. If GTK apps load slowly after an earlier run with a stricter umask, run `sudo chmod 0644 /usr/share/icons/Papirus*/icon-theme.cache`.
 
 ### 5. System-Wide Setup
 
@@ -329,7 +328,7 @@ To undo, restore the `.bak` copy, run the same rebuild command and reboot. For t
 
 ### 6. Shell Setup
 
-`fzf-tab` is installed from `packages/core.txt`; no manual plugin clone is needed.
+`fzf-tab` comes from the `shell-extras` group in `packages/extras.txt`; no manual plugin clone is needed. The installer asks once to make Zsh your login shell and waits for your answer; the default is No. If you decline, later runs keep your current shell.
 
 ```bash
 chsh -s /usr/bin/zsh
@@ -470,13 +469,13 @@ To update from any directory, run:
 hype update
 ```
 
-Before it opens, `hype` pulls `~/hype-niri/source` and rebuilds itself, so every run uses the latest installer. If your installed `hype` predates this, run `./install.sh --setup-cli` from an up-to-date checkout once.
+Before it opens, `hype` pulls `~/hype-niri/source` and rebuilds itself, so every run uses the latest installer.
 
-Installations made before the repository layout change must refresh the `hype` command once before a desktop update. Run `curl -fsSL https://raw.githubusercontent.com/Dijo-404/hype_niri/main/install.sh | bash -s -- --setup-cli`, then `hype update`. Package-only updates are not affected.
+Installations made before the repository layout change must refresh the `hype` command once before a desktop update. Run `curl -fsSL https://raw.githubusercontent.com/Dijo-404/hype_niri/main/install.sh | bash -s -- --setup-cli`, then `hype update`. Existing Hype launchers keep working. Package-only updates are not affected.
 
 Choose **Update packages only** for a full Arch and AUR upgrade. Press Enter to review and Enter to start. Enter your sudo password in the popup; `pacman` and `yay` then run in the installer window with their default answers.
 
-Choose **Update packages and Hype Niri** to refresh the GitHub `main` checkout, review your saved extras, and apply the desktop files. The installer requires a backup before replacing existing user configurations and validates staged Niri files before publishing them. A completed desktop update also refreshes the installed `hype` command. Package installation uses `--needed` to avoid reinstalling current versions. Existing wallpapers are preserved.
+Choose **Update packages and Hype Niri** to refresh the GitHub `main` checkout, review your saved extras, and apply the desktop files. The installer requires a backup before replacing existing user configurations and validates staged Niri files before publishing them. It replaces `~/.config/niri`, `waybar`, `alacritty`, `mako` and `fastfetch` with the repository versions, keeping only the saved Niri `outputs.kdl` and `opacity.kdl`. Files you added to `~/.config/hypr` or `~/.config/scripts` stay in place. Other files you added to the replaced directories remain only in the backup. The installer keeps the oldest backup and the two newest, so copy anything you need out of a backup before it is removed. A completed install or desktop update also refreshes the installed `hype` command. If that refresh fails, the installer shows a warning and the desktop changes stay applied. Package installation uses `--needed` to avoid reinstalling current versions. Existing wallpapers are preserved.
 
 Choose **Update Hype Flow only** to build the latest Hype Flow from its GitHub `main` branch and run its setup again. Hype Flow must already be installed. This option does not ask for a password and does not change packages or desktop configs. If Hype Flow was running, log out and back in to start the new version. The TUI menu offers this option; `--plain` does not.
 

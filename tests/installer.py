@@ -290,6 +290,8 @@ case "$*" in
     "-n -v")
         [[ -e $ticket ]] || exit 1 ;;
     "-S -p [hype-niri password] -v")
+        printf 'Place your finger on the reader\\n'
+        /usr/bin/sleep 1
         for attempt in 1 2 3; do
             printf '[hype-niri password]' >&2
             IFS= read -r password || exit 1
@@ -317,6 +319,7 @@ esac
         self.expect("Review install")
         self.assertFalse(self.calls.exists())
         self.send(b"\r")
+        self.expect("Place your finger on the reader")
         self.expect("sudo needs your password.")
         self.send(b"wrong\r")
         self.expect("Sorry, try again.")
@@ -373,6 +376,44 @@ esac
         self.send(b"q")
         self.assertEqual(process.wait(timeout=5), 1)
         self.assertFalse(self.calls.exists())
+
+    def test_flow_update_builds_without_asking_for_sudo(self):
+        flow = self.home / ".local/bin/hype-flow"
+        flow.parent.mkdir(parents=True)
+        flow.touch()
+        self.tool(
+            "sudo",
+            'printf "sudo %s\\n" "$*" >> "$HYPE_TEST_CALLS"\n[[ $* != "-n -v" ]]',
+        )
+        for name in ["env", "niri"]:
+            self.tool(name, f'printf "{name} %s\\n" "$*" >> "$HYPE_TEST_CALLS"')
+        process, _, _ = self.start("update", source=None)
+        self.expect("Update Hype Flow only")
+        self.send(b"\x1b[A\r")
+        self.expect("Review Hype Flow update")
+        self.send(b"\r")
+        found = self.expect(
+            "Hype Flow update complete",
+            "Hype Flow update failed",
+            "sudo needs your password",
+        )
+        self.assertEqual(found, "Hype Flow update complete")
+        self.send(b"q")
+        self.assertEqual(process.wait(timeout=5), 0)
+        calls = self.calls.read_text()
+        self.assertIn("/tools/install.sh", calls)
+        self.assertNotIn("sudo", calls)
+
+    def test_running_installation_stops_before_the_menu(self):
+        lock = os.open(
+            self.root / "runtime/hype-niri-install.lock", os.O_CREAT | os.O_RDWR, 0o600
+        )
+        self.addCleanup(os.close, lock)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        process, _, _ = self.start()
+        self.expect("Another Hype Niri installation is already running")
+        self.assertEqual(process.wait(timeout=5), 1)
+        self.assertNotIn("Install Hype Niri", self.output.decode(errors="ignore"))
 
     def test_plain_package_update_defaults_to_yes(self):
         self.tool("sudo", 'printf "sudo %s\\n" "$*" >> "$HYPE_TEST_CALLS"')

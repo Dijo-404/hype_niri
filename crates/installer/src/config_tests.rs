@@ -23,6 +23,8 @@ struct Fake {
     tracker_list: String,
     blueman_plugins: String,
     rustc: &'static str,
+    login_shell: &'static str,
+    messages: RefCell<Vec<String>>,
 }
 
 impl Fake {
@@ -75,6 +77,10 @@ impl Runner for Rc<Fake> {
             {
                 success(self.blueman_plugins.clone())
             }
+            ("getent", ["passwd", _]) if !self.login_shell.is_empty() => success(format!(
+                "user:x:1000:1000::/home/user:{}\n",
+                self.login_shell
+            )),
             _ => Ok(CommandOutput {
                 code: 1,
                 ..Default::default()
@@ -110,6 +116,7 @@ impl Runner for Rc<Fake> {
                 }
                 Ok(())
             }
+            ("flock", [path, "true"]) => Ok(fs::File::open(path)?.lock()?),
             ("git", _) if self.clone_fails => Err(error("git clone failed")),
             ("git", ["init", "--quiet", repo]) => Ok(fs::create_dir_all(repo)?),
             (
@@ -153,6 +160,10 @@ impl Runner for Rc<Fake> {
     fn confirm(&self, _: &str) -> Result<bool> {
         Ok(!self.decline)
     }
+    fn confirm_explicit(&self, prompt: &str) -> Result<bool> {
+        self.record("confirm_explicit", &[prompt]);
+        Ok(!self.decline)
+    }
     fn input(&self, _: &str) -> Result<String> {
         Err(error("unexpected input"))
     }
@@ -161,6 +172,9 @@ impl Runner for Rc<Fake> {
             program,
             "gsettings" | "xdg-user-dir" | "xdg-user-dirs-update" | "papirus-folders"
         )
+    }
+    fn message(&self, message: std::fmt::Arguments<'_>, _: bool) {
+        self.messages.borrow_mut().push(message.to_string());
     }
 }
 
@@ -237,17 +251,7 @@ fn fixture(fake: Fake) -> (TempDir, Installer, Rc<Fake>) {
         )
         .unwrap();
     }
-    for icon in [
-        "blueman-tray",
-        "blueman-disabled",
-        "blueman-active",
-        "nm-signal-00",
-        "nm-signal-25",
-        "nm-signal-50",
-        "nm-signal-75",
-        "nm-signal-100",
-        "nm-no-connection",
-    ] {
+    for icon in TRAY_ICONS {
         fs::write(
             installer
                 .source
@@ -552,6 +556,22 @@ fn binaries_are_executable_and_legacy_links_retire_after_publish() {
         installer.user(".config/scripts/fullscreen-toggle.sh"),
         "legacy script",
     );
+    symlink("hype-notch", installer.user(".config/scripts/notch.sh")).unwrap();
+    write(
+        installer.user(".config/scripts/notch.css"),
+        "old notch style",
+    );
+    write(installer.user(".config/scripts/hype-control"), "old binary");
+    write(installer.user(".config/scripts/backup.sh"), "user script");
+    write(
+        installer.user(".config/hypr/hyprland.conf"),
+        "Hyprland session",
+    );
+    write(installer.user(".config/hypr/hypridle.conf"), "old idle");
+    write(
+        installer.source.join("config/hypr/hypridle.conf"),
+        "new idle",
+    );
     installer.copy_configs().unwrap();
     let uid = unsafe { libc::getuid() }.to_string();
     assert!(fake.called("pkill", &["-USR2", "-x", "-U", &uid, "waybar"]));
@@ -567,15 +587,25 @@ fn binaries_are_executable_and_legacy_links_retire_after_publish() {
         0
     );
     assert!(!scripts.join("notch.sh").is_symlink());
+    assert!(!scripts.join("notch.css").exists());
     assert!(!scripts.join("fullscreen-toggle.sh").exists());
-    for entry in ["blueman.desktop", "nm-applet.desktop"] {
-        assert!(
-            fs::read_to_string(installer.user(".config/autostart").join(entry))
-                .unwrap()
-                .contains("\nHidden=true\n"),
-            "{entry}"
-        );
-    }
+    assert_eq!(
+        fs::read_to_string(scripts.join("hype-control")).unwrap(),
+        "staged executable"
+    );
+    assert_eq!(
+        fs::read_to_string(scripts.join("backup.sh")).unwrap(),
+        "user script"
+    );
+    let hypr = installer.user(".config/hypr");
+    assert_eq!(
+        fs::read_to_string(hypr.join("hyprland.conf")).unwrap(),
+        "Hyprland session"
+    );
+    assert_eq!(
+        fs::read_to_string(hypr.join("hypridle.conf")).unwrap(),
+        "new idle"
+    );
     for helper in WAYBAR_COMPATIBILITY
         .iter()
         .copied()
@@ -605,6 +635,14 @@ fn binaries_are_executable_and_legacy_links_retire_after_publish() {
     assert_eq!(output.stdout, b"auto-power-profile probe\n");
     installer.setup_desktop_integrations().unwrap();
     assert!(!scripts.join("auto-power-profile.sh").exists());
+    for entry in ["blueman.desktop", "nm-applet.desktop"] {
+        assert!(
+            fs::read_to_string(installer.user(".config/autostart").join(entry))
+                .unwrap()
+                .contains("\nHidden=true\n"),
+            "{entry}"
+        );
+    }
     installer.build_programs().unwrap();
     assert_eq!(
         fake.calls
@@ -631,6 +669,11 @@ fn reinstall_preserves_monitor_settings_and_moves_existing_drive_links() {
         symlink(&target, drives.join(name)).unwrap();
     }
     installer.copy_configs().unwrap();
+    assert!(
+        drives.exists(),
+        "the configs phase leaves user folders alone"
+    );
+    installer.setup_user_dirs().unwrap();
     assert_eq!(fs::read_to_string(saved).unwrap(), "output settings");
     assert_eq!(
         fs::read_to_string(installer.user(".config/niri/config.kdl")).unwrap(),
@@ -680,6 +723,7 @@ fn wallpaper_seed_handles_large_directories_and_keeps_existing_files_and_pointer
         "repository wallpaper",
     );
     installer.copy_configs().unwrap();
+    installer.setup_user_dirs().unwrap();
     let pointer = installer.user(".local/state/niri/current_wallpaper");
     assert_eq!(fs::read_to_string(first.clone()).unwrap(), "user wallpaper");
     assert_eq!(fs::read_link(&pointer).unwrap(), first);
@@ -689,7 +733,7 @@ fn wallpaper_seed_handles_large_directories_and_keeps_existing_files_and_pointer
     fs::remove_file(&pointer).unwrap();
     let chosen = wallpapers.join("00001 wallpaper.jpg");
     symlink(&chosen, &pointer).unwrap();
-    installer.copy_configs().unwrap();
+    installer.setup_user_dirs().unwrap();
     assert_eq!(fs::read_link(pointer).unwrap(), chosen);
     assert_eq!(fs::read_link(lock).unwrap(), first);
 }
@@ -708,6 +752,7 @@ fn user_data_symlinks_stay_linked_without_copying_unrelated_collections() {
         symlink(&external, installer.user(name)).unwrap();
     }
     installer.copy_configs().unwrap();
+    installer.setup_user_dirs().unwrap();
     for name in ["pictures", ".cache", ".local"] {
         assert!(
             installer.user(name).is_symlink(),
@@ -735,9 +780,16 @@ fn top_level_config_symlink_target_remains_untouched() {
     let external = temp.path().join("external-dotfiles");
     write(external.join("niri/config.kdl"), "external Niri");
     write(external.join("sentinel"), "unrelated settings");
+    write(external.join("browser/profile"), "large profile");
+    let fifo = CString::new(external.join("app.fifo").as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
     symlink(&external, installer.user(".config")).unwrap();
     installer.backup_configs().unwrap();
     installer.copy_configs().unwrap();
+    assert_eq!(
+        fs::read_link(installer.user(".config/browser")).unwrap(),
+        external.join("browser")
+    );
     assert_eq!(
         fs::read_to_string(external.join("niri/config.kdl")).unwrap(),
         "external Niri"
@@ -882,7 +934,7 @@ fn user_dirs_adopt_legacy_and_keep_nonempty_conflicts_and_external_paths() {
     assert!(!installer.user("Pictures").exists());
     assert!(!installer.user("Music").exists());
     assert_eq!(
-        fs::read_to_string(installer.user("pictures/Wallpapers/kept.jpg")).unwrap(),
+        fs::read_to_string(installer.user("pictures/wallpapers/kept.jpg")).unwrap(),
         "wallpaper"
     );
     assert!(installer.user("Videos/clip.mp4").exists());
@@ -1091,10 +1143,16 @@ fn blueman_cleanup_removes_old_wrappers_and_keeps_user_overrides() {
         dropin.join("hype-niri.conf"),
         "[Service]\nExecStart=\nExecStart=/usr/bin/python3 %h/.config/scripts/blueman-manager.py\n",
     );
+    let applet = installer.user(".config/systemd/user/blueman-applet.service.d/hype-niri.conf");
+    write(
+        applet.clone(),
+        "[Service]\nEnvironment=GTK3_MODULES=%h/.config/scripts/libhype_blueman_keys.so\n",
+    );
     installer.optional_groups = Some(Vec::new());
     installer.setup_desktop_integrations().unwrap();
     assert!(!entry.exists());
     assert!(!dropin.join("hype-niri.conf").exists());
+    assert!(!applet.exists());
     assert!(!fake.called(
         "gsettings",
         &["set", "org.blueman.general", "notification-daemon", "false"]
@@ -1142,6 +1200,11 @@ fn existing_blueman_gains_native_escape_when_extra_is_skipped() {
         fs::read_to_string(dropin)
             .unwrap()
             .contains("%h/.config/scripts/hype-control blueman-manager")
+    );
+    let applet = installer.user(".config/systemd/user/blueman-applet.service.d/hype-niri.conf");
+    assert_eq!(
+        fs::read_to_string(applet).unwrap(),
+        format!("[Service]\nEnvironment=GTK3_MODULES=%h/.config/scripts/{BLUEMAN_KEYS}\n")
     );
 }
 
@@ -1439,5 +1502,81 @@ fn optional_cursor_theme_is_applied_only_when_selected() {
         fs::read_to_string(installer.user(".config/niri/config.kdl"))
             .unwrap()
             .contains("xcursor-theme \"Adwaita\"")
+    );
+}
+
+#[test]
+fn user_icon_theme_index_follows_the_installed_papirus() {
+    let (_temp, installer, _) = fixture(Fake::default());
+    let index = installer.user(".local/share/icons/Papirus-Dark/index.theme");
+    installer.setup_tray_icons().unwrap();
+    assert_eq!(fs::read_to_string(&index).unwrap(), "Papirus Dark");
+    write(
+        installer.system("/usr/share/icons/Papirus-Dark/index.theme"),
+        "Papirus Dark with new directories",
+    );
+    installer.setup_tray_icons().unwrap();
+    assert_eq!(
+        fs::read_to_string(index).unwrap(),
+        "Papirus Dark with new directories"
+    );
+}
+
+#[test]
+fn login_shell_comes_from_passwd_and_a_decline_is_remembered() {
+    for (shell, decline, changed) in [
+        ("/usr/bin/zsh", false, false),
+        ("/bin/bash", false, true),
+        ("/bin/bash", true, false),
+    ] {
+        let (_temp, mut installer, fake) = fixture(Fake {
+            login_shell: shell,
+            decline,
+            ..Default::default()
+        });
+        installer.setup_shell().unwrap();
+        let chsh = ["chsh", "-s", "/usr/bin/zsh", "user"];
+        assert_eq!(fake.called("sudo", &chsh), changed, "{shell} {decline}");
+        let asked = fake.called("confirm_explicit", &["Change default shell to zsh?"]);
+        assert_eq!(asked, shell != "/usr/bin/zsh", "{shell} {decline}");
+        let marker = installer.user(".config/hype-niri/zsh-declined");
+        assert_eq!(marker.exists(), decline, "{shell} {decline}");
+    }
+    let (_temp, mut installer, fake) = fixture(Fake {
+        login_shell: "/bin/bash",
+        ..Default::default()
+    });
+    write(installer.user(".config/hype-niri/zsh-declined"), "");
+    installer.setup_shell().unwrap();
+    assert!(!fake.calls.borrow().iter().any(|call| call[0] == "sudo"));
+}
+
+#[test]
+fn busy_cargo_cache_waits_through_the_runner() {
+    let (_temp, installer, fake) = fixture(Fake::default());
+    let (target, lease) = installer
+        .cargo_cache(".cache/hype-niri/cargo-target")
+        .unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        drop(lease);
+    });
+    installer
+        .cargo_cache(".cache/hype-niri/cargo-target")
+        .unwrap();
+    release.join().unwrap();
+    let lock = target.join(CACHE_LOCK);
+    assert!(fake.called("flock", &[lock.to_str().unwrap(), "true"]));
+}
+
+#[test]
+fn failed_display_scale_is_reported() {
+    let (_temp, mut installer, fake) = fixture(Fake::default());
+    installer.copy_configs().unwrap();
+    assert!(
+        fake.messages
+            .borrow()
+            .iter()
+            .any(|message| message.starts_with("Could not set the display scale"))
     );
 }
