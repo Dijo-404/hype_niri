@@ -25,7 +25,6 @@ const DEVICE: &str = "org.freedesktop.UPower.Device";
 const PROFILES: &str = "org.freedesktop.UPower.PowerProfiles";
 const PROFILES_PATH: &str = "/org/freedesktop/UPower/PowerProfiles";
 const PROFILE_NAMES: [&str; 3] = ["power-saver", "balanced", "performance"];
-const POWER_PROFILE_SIGNAL: i32 = 16;
 
 fn brightness_target(current: u32, maximum: u32, up: bool) -> u32 {
     let step = ((u64::from(maximum) + 50) / 100).max(1) as u32;
@@ -318,7 +317,7 @@ async fn apply_profile(
             }
         }
     }
-    let _ = runtime::signal_waybar(POWER_PROFILE_SIGNAL);
+    let _ = runtime::signal_waybar(runtime::WAYBAR_POWER_PROFILE);
     Ok(())
 }
 
@@ -429,7 +428,7 @@ impl AutoPolicy {
         if state.active != self.last_active {
             self.last_active = state.active.clone();
             if !state.active.is_empty() {
-                let _ = runtime::signal_waybar(POWER_PROFILE_SIGNAL);
+                let _ = runtime::signal_waybar(runtime::WAYBAR_POWER_PROFILE);
             }
         }
     }
@@ -685,15 +684,6 @@ mod tests {
                 None
             );
         });
-    }
-    #[test]
-    fn waybar_refreshes_the_power_profile_module_on_its_signal() {
-        let config: serde_json::Value =
-            serde_json::from_str(include_str!("../../../config/waybar/config.jsonc")).unwrap();
-        assert_eq!(
-            config["custom/power-profile"]["signal"],
-            POWER_PROFILE_SIGNAL
-        );
     }
     #[test]
     fn volume_changes_one_percent_and_preserves_mute_notifications() {

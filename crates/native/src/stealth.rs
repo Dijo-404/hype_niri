@@ -32,7 +32,6 @@ const NM_DEVICE_STATE_ACTIVATED: u32 = 100;
 const NFT_CTX_OUTPUT_JSON: u32 = 1 << 4;
 const NM_RELOAD_CONF: u32 = 1;
 const NM_DEFAULTS: &str = "/run/NetworkManager/conf.d/stealth.conf";
-const STEALTH_SIGNAL: i32 = 18;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Link {
@@ -1435,7 +1434,7 @@ pub async fn run(args: &[String]) -> Result<()> {
         return Ok(());
     }
     if action == "refresh-waybar" {
-        runtime::signal_user_waybars(STEALTH_SIGNAL);
+        runtime::signal_user_waybars(runtime::WAYBAR_STEALTH);
         return Ok(());
     }
     if !matches!(
@@ -1511,7 +1510,7 @@ async fn execute(action: &str, check_tor: bool) -> Result<()> {
         signal.remove();
     }
     if action != "status" {
-        runtime::signal_user_waybars(STEALTH_SIGNAL);
+        runtime::signal_user_waybars(runtime::WAYBAR_STEALTH);
     }
     result
 }
@@ -1937,12 +1936,6 @@ mod tests {
             );
             assert_eq!(changes(), ["StartUnit stealth.service"]);
         });
-    }
-    #[test]
-    fn waybar_refreshes_the_stealth_module_on_its_signal() {
-        let config: serde_json::Value =
-            serde_json::from_str(include_str!("../../../config/waybar/config.jsonc")).unwrap();
-        assert_eq!(config["image#stealth"]["signal"], STEALTH_SIGNAL);
     }
     #[test]
     fn listeners_require_ipv4_loopback_and_correct_socket_state() {
