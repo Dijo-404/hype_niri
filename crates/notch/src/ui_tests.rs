@@ -190,14 +190,14 @@ fn gtk4_parity_and_native_dbus() {
     let peek = view.morph.compute_bounds(&view.window).unwrap();
     assert!(peek.y() + peek.height() <= small as f32);
     assert_eq!(view.morph.width(), 400);
-    assert!(!view.shelf.is_visible());
+    assert!(!view.shelf.panel.is_visible());
     assert!(!view.body.is_child_visible());
     assert!(view.morph.height() < 160);
     assert_eq!(view.window.keyboard_mode(), KeyboardMode::Exclusive);
     view.hover();
     settle();
     assert_eq!(view.state.get(), State::Open);
-    assert!(!view.shelf.is_visible());
+    assert!(!view.shelf.panel.is_visible());
     assert!(view.body.is_child_visible());
     assert!(view.morph.height() > 200);
     let bounds = view.morph.compute_bounds(&view.window).unwrap();
@@ -222,18 +222,18 @@ fn gtk4_parity_and_native_dbus() {
     assert_eq!(view.state.get(), State::Open);
     for other in shared.views.borrow().iter() {
         assert_eq!(
-            other.shelf_all.tooltip_text().as_deref(),
+            other.shelf.all.tooltip_text().as_deref(),
             Some("Drag all 5 files out of the shelf")
         );
-        assert!(other.shelf_clear.property::<bool>("visible"));
-        assert_eq!(other.shelf_items.observe_children().n_items(), 5);
+        assert!(other.shelf.clear.property::<bool>("visible"));
+        assert_eq!(other.shelf.items.observe_children().n_items(), 5);
     }
     let cached = shared.shelf_files()[0].path().to_path_buf();
-    assert!(view.shelf_open.is_visible());
-    view.shelf_open.emit_clicked();
+    assert!(view.search.shelf_open.is_visible());
+    view.search.shelf_open.emit_clicked();
     settle();
     assert_eq!(view.state.get(), State::Shelf);
-    let tile = view.shelf_items.first_child().unwrap();
+    let tile = view.shelf.items.first_child().unwrap();
     let remove = tile
         .last_child()
         .unwrap()
@@ -246,13 +246,14 @@ fn gtk4_parity_and_native_dbus() {
     assert_eq!(shared.shelf_files().len(), 4);
     assert!(!cached.exists());
     assert!(fixture.path().join("shot 1.txt").exists());
-    view.shelf_controls.emit_clicked();
+    view.shelf.controls.emit_clicked();
     settle();
     assert_eq!(view.state.get(), State::Open);
     assert!(view.pinned.get());
     assert!(
-        gtk::prelude::RootExt::focus(&view.window)
-            .is_some_and(|focus| focus == view.search || focus.is_ancestor(&view.search))
+        gtk::prelude::RootExt::focus(&view.window).is_some_and(
+            |focus| focus == view.search.entry || focus.is_ancestor(&view.search.entry)
+        )
     );
     if let Ok(path) = std::env::var("HYPE_NOTCH_SCREENSHOT") {
         let snapshot = gtk::Snapshot::new();
@@ -266,67 +267,67 @@ fn gtk4_parity_and_native_dbus() {
             .save_to_png(path)
             .unwrap();
     }
-    view.search.set_text("unmatchable-app-fixture-71941");
+    view.search.entry.set_text("unmatchable-app-fixture-71941");
     settle();
     assert_eq!(view.search_apps.borrow().len(), 1);
-    assert_eq!(view.results.row_at_index(0).unwrap().index(), 0);
+    assert_eq!(view.search.results.row_at_index(0).unwrap().index(), 0);
     view.leave();
     settle();
     assert_eq!(view.state.get(), State::Open);
     view.collapse();
     settle();
     assert_eq!(view.window.keyboard_mode(), KeyboardMode::OnDemand);
-    view.timer_button.emit_clicked();
+    view.timers.start.emit_clicked();
     settle();
     assert!(shared.timer.borrow().running());
     for other in shared.views.borrow().iter() {
-        assert_eq!(other.countdown.text(), view.countdown.text());
+        assert_eq!(other.timers.countdown.text(), view.timers.countdown.text());
     }
-    view.timer_button.emit_clicked();
+    view.timers.start.emit_clicked();
     assert!(!shared.timer.borrow().running());
-    view.watch_button.emit_clicked();
+    view.timers.watch_start.emit_clicked();
     settle();
-    view.watch_button.emit_clicked();
-    assert_eq!(view.watch_state.text(), "Paused");
-    assert!(view.compact.property::<bool>("visible"));
+    view.timers.watch_start.emit_clicked();
+    assert_eq!(view.timers.watch_state.text(), "Paused");
+    assert!(view.header.compact.property::<bool>("visible"));
     *shared.timer.borrow_mut() = FocusTimer::default();
     *shared.stopwatch.borrow_mut() = Stopwatch::default();
     shared.sync_clocks();
-    assert!(!view.compact.property::<bool>("visible"));
+    assert!(!view.header.compact.property::<bool>("visible"));
     *shared.weather.borrow_mut() =
         crate::model::Weather::parse("Smoky haze|+26°C|+28°C|77%|Chennai, Tamil Nadu, IN");
     view.refresh_weather();
-    assert_eq!(view.forecast_place.text(), "Chennai");
-    assert_eq!(view.weather_temp.text(), "26°C");
-    assert_eq!(view.forecast_detail.text(), "Feels 28°C · 77% humidity");
+    assert_eq!(view.weather.place.text(), "Chennai");
+    assert_eq!(view.header.weather_temp.text(), "26°C");
+    assert_eq!(view.weather.detail.text(), "Feels 28°C · 77% humidity");
     // A completed old read must not overwrite a newer drag after its write finishes.
-    view.volume.sync(15.0);
+    view.levels.volume.sync(15.0);
     let stale_read = shared.volume_writes.borrow().revision();
     shared.volume_writes.borrow_mut().request((15.0, None));
-    view.volume.scale.set_value(77.0);
+    view.levels.volume.scale.set_value(77.0);
     shared.volume_writes.borrow_mut().finish();
     shared.volume_writes.borrow_mut().finish();
     view.volume_read_done(stale_read, Some((40.0, false)));
-    assert_eq!(view.volume.scale.value(), 77.0);
+    assert_eq!(view.levels.volume.scale.value(), 77.0);
     let current = shared.volume_writes.borrow().revision();
     view.volume_read_done(current, Some((30.0, true)));
     assert_eq!(
-        view.volume.icon.icon_name().as_deref(),
+        view.levels.volume.icon.icon_name().as_deref(),
         Some("audio-volume-muted-symbolic")
     );
     view.volume_read_done(current, Some((30.0, false)));
     assert_eq!(
-        view.volume.icon.icon_name().as_deref(),
+        view.levels.volume.icon.icon_name().as_deref(),
         Some("audio-volume-high-symbolic")
     );
     // Exercise the write queue without touching real backlight hardware.
-    view.brightness.device.take();
-    view.brightness.scale.set_value(20.0);
-    view.brightness.scale.set_value(60.0);
-    view.brightness.scale.set_value(85.0);
+    view.levels.brightness.device.take();
+    view.levels.brightness.scale.set_value(20.0);
+    view.levels.brightness.scale.set_value(60.0);
+    view.levels.brightness.scale.set_value(85.0);
     settle();
     assert!(!shared.brightness_writes.borrow().busy());
-    assert_eq!(view.brightness.value.text(), "85%");
+    assert_eq!(view.levels.brightness.value.text(), "85%");
     view.pin(false);
     view.show_message("Audio service unavailable");
     assert!(view.message.property::<bool>("visible"));
@@ -404,19 +405,19 @@ fn gtk4_parity_and_native_dbus() {
         |_, _| {},
         |_, _| {},
     );
-    until(|| view.title.text() == "<b>Test & track</b>");
-    assert!(!view.title.uses_markup());
-    assert!(!view.previous.is_sensitive());
-    assert!(view.play.is_sensitive());
-    assert!(view.header_wave.property::<bool>("visible"));
-    view.play.emit_clicked();
-    until(|| !view.header_wave.property::<bool>("visible"));
-    assert_eq!(view.play.tooltip_text().as_deref(), Some("Play"));
-    view.next.emit_clicked();
-    until(|| view.title.text() == "Next test track");
+    until(|| view.media.title.text() == "<b>Test & track</b>");
+    assert!(!view.media.title.uses_markup());
+    assert!(!view.media.previous.is_sensitive());
+    assert!(view.media.play.is_sensitive());
+    assert!(view.header.wave.property::<bool>("visible"));
+    view.media.play.emit_clicked();
+    until(|| !view.header.wave.property::<bool>("visible"));
+    assert_eq!(view.media.play.tooltip_text().as_deref(), Some("Play"));
+    view.media.next.emit_clicked();
+    until(|| view.media.title.text() == "Next test track");
     gio::bus_unown_name(owner);
-    until(|| !view.media_card.property::<bool>("visible"));
-    assert_eq!(view.summary.text(), "No media playing");
+    until(|| !view.media.card.property::<bool>("visible"));
+    assert_eq!(view.header.summary.text(), "No media playing");
     bus.unregister_object(registration).unwrap();
     let xml = r#"<node><interface name="org.freedesktop.Notifications">
     <method name="Notify"><arg type="s" direction="in"/><arg type="u" direction="in"/><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="as" direction="in"/><arg type="a{sv}" direction="in"/><arg type="i" direction="in"/><arg type="u" direction="out"/></method>
@@ -584,15 +585,15 @@ fn gtk4_parity_and_native_dbus() {
     view.pin(true);
     assert_eq!(view.window.keyboard_mode(), KeyboardMode::Exclusive);
     status.set_state(&("recording", "Listening", 0.7_f64, 3.0_f64, true).to_variant());
-    until(|| view.flow.reveals_child());
+    until(|| view.capsule.revealer.reveals_child());
     settle();
-    assert!(view.flow_meter.is_visible());
-    assert_eq!(view.flow_status.text(), "Listening");
+    assert!(view.capsule.meter.is_visible());
+    assert_eq!(view.flow.status.text(), "Listening");
     assert_eq!(view.window.keyboard_mode(), KeyboardMode::None);
-    view.flow_status.set_text("");
+    view.flow.status.set_text("");
     status.set_state(&("recording", "Listening", 0.3_f64, 3.5_f64, true).to_variant());
     until(|| shared.flow_levels.borrow()[63] == 0.3);
-    assert_eq!(view.flow_status.text(), "");
+    assert_eq!(view.flow.status.text(), "");
     view.window.set_keyboard_mode(KeyboardMode::Exclusive);
     shared.update_flow(&("recording", "Listening", 0.4_f64, 3.6_f64, true).to_variant());
     assert_eq!(view.window.keyboard_mode(), KeyboardMode::None);
@@ -601,7 +602,7 @@ fn gtk4_parity_and_native_dbus() {
     assert_eq!(view.morph.height(), 0);
     until(|| view.window.height() < 820);
     let small = view.window.height();
-    let capsule = view.flow_button.compute_bounds(&view.window).unwrap();
+    let capsule = view.capsule.button.compute_bounds(&view.window).unwrap();
     assert!(capsule.y() + capsule.height() + 8.0 <= small as f32);
     view.hover();
     settle();
@@ -609,26 +610,26 @@ fn gtk4_parity_and_native_dbus() {
     assert!(peek.y() + peek.height() <= small as f32);
     view.collapse();
     settle();
-    view.flow_button.emit_clicked();
+    view.capsule.button.emit_clicked();
     until(|| toggles.get() == 1);
     status.set_state(&("done", "Copied to clipboard", 0.0_f64, 3.0_f64, true).to_variant());
-    until(|| view.flow_status.text() == "Copied to clipboard");
-    assert!(view.flow_toggle.is_sensitive());
-    assert!(!view.flow_cancel.is_sensitive());
-    assert_eq!(view.flow_label.text(), "Copied to clipboard");
+    until(|| view.flow.status.text() == "Copied to clipboard");
+    assert!(view.flow.toggle.is_sensitive());
+    assert!(!view.flow.cancel.is_sensitive());
+    assert_eq!(view.capsule.caption.text(), "Copied to clipboard");
     let quits = Rc::new(Cell::new(0));
     let quit = gio::SimpleAction::new("quit", None);
     let count = quits.clone();
     quit.connect_activate(move |_, _| count.set(count.get() + 1));
     group.add_action(&quit);
-    view.flow_switch.set_active(false);
+    view.flow.switch.set_active(false);
     until(|| quits.get() == 1);
-    assert_eq!(view.flow_status.text(), "Off");
-    assert!(!view.flow_toggle.is_visible());
+    assert_eq!(view.flow.status.text(), "Off");
+    assert!(!view.flow.toggle.is_visible());
     assert!(glib::user_config_dir().join("hype-niri/flow-off").exists());
 
     gio::bus_unown_name(owner);
-    until(|| !view.flow.reveals_child());
+    until(|| !view.capsule.revealer.reveals_child());
     settle();
     assert_eq!(view.morph.width(), 76);
     assert_eq!(view.window.keyboard_mode(), KeyboardMode::OnDemand);
@@ -649,9 +650,9 @@ fn gtk4_parity_and_native_dbus() {
     let weak = Rc::downgrade(&transient);
     transient.window.present();
     transient.set_state(State::Open);
-    transient.brightness.device.take();
-    transient.brightness.scale.set_value(25.0);
-    transient.brightness.scale.set_value(90.0);
+    transient.levels.brightness.device.take();
+    transient.levels.brightness.scale.set_value(25.0);
+    transient.levels.brightness.scale.set_value(90.0);
     transient.window.destroy();
     drop(transient);
     assert!(weak.upgrade().is_none());
@@ -668,12 +669,12 @@ fn gtk4_parity_and_native_dbus() {
     }
     settle();
     assert_eq!(shared.shelf_files().len(), 1);
-    assert!(view.shelf_clear.property::<bool>("visible"));
-    assert!(!view.shelf_all.property::<bool>("visible"));
-    view.shelf_clear.emit_clicked();
+    assert!(view.shelf.clear.property::<bool>("visible"));
+    assert!(!view.shelf.all.property::<bool>("visible"));
+    view.shelf.clear.emit_clicked();
     settle();
     assert!(shared.shelf_files().is_empty());
-    assert!(!view.shelf_clear.property::<bool>("visible"));
+    assert!(!view.shelf.clear.property::<bool>("visible"));
     assert!(cached.iter().all(|path| !path.exists()));
     assert!(fixture.path().join("shot 2.txt").exists());
     let clipboard = view.window.clipboard();
@@ -713,14 +714,15 @@ fn gtk4_parity_and_native_dbus() {
     view.show_shelf_message("probe");
     until(|| {
         shared.views.borrow().iter().all(|view| {
-            view.shelf_items
+            view.shelf
+                .items
                 .first_child()
                 .and_downcast::<gtk::Overlay>()
                 .and_then(|tile| tile.child()?.first_child())
                 .is_some_and(|preview| preview.is::<gtk::Picture>())
         })
     });
-    assert_eq!(view.shelf_message.text(), "probe");
+    assert_eq!(view.shelf.message.text(), "probe");
     shared.clear_files();
     view.open_shelf();
     clipboard
@@ -730,7 +732,7 @@ fn gtk4_parity_and_native_dbus() {
         )))
         .unwrap();
     view.paste_to_shelf();
-    until(|| view.shelf_message.text() == "Copy a screenshot first");
+    until(|| view.shelf.message.text() == "Copy a screenshot first");
     assert!(shared.shelf_files().is_empty());
     let full = (0..MAX_ITEMS)
         .map(|index| {
@@ -741,11 +743,11 @@ fn gtk4_parity_and_native_dbus() {
         .collect();
     shared.store_files(full);
     view.paste_to_shelf();
-    assert_eq!(view.shelf_message.text(), "The shelf holds up to 64 files");
-    assert!(view.shelf_message.property::<bool>("visible"));
+    assert_eq!(view.shelf.message.text(), "The shelf holds up to 64 files");
+    assert!(view.shelf.message.property::<bool>("visible"));
     assert_eq!(shared.shelf_files().len(), MAX_ITEMS);
     shared.remove_file(shared.shelf_files()[0].path());
-    assert!(!view.shelf_message.property::<bool>("visible"));
+    assert!(!view.shelf.message.property::<bool>("visible"));
     let dropped = (0..3)
         .map(|index| {
             let path = fixture.path().join(format!("drop {index}"));
@@ -754,7 +756,7 @@ fn gtk4_parity_and_native_dbus() {
         })
         .collect();
     view.store_paths(dropped, 3);
-    until(|| view.shelf_message.text() == "The shelf holds up to 64 files");
+    until(|| view.shelf.message.text() == "The shelf holds up to 64 files");
     let files = shared.shelf_files();
     assert_eq!(files.len(), MAX_ITEMS);
     assert!(files[MAX_ITEMS - 1].path().ends_with("drop 0"));
@@ -798,8 +800,8 @@ fn gtk4_parity_and_native_dbus() {
     view.store_paths(vec![kept], 1);
     until(|| shared.shelf_files().len() == 1);
     let cached = shared.shelf_files()[0].path().to_path_buf();
-    view.timer_button.emit_clicked();
-    view.watch_button.emit_clicked();
+    view.timers.start.emit_clicked();
+    view.timers.watch_start.emit_clicked();
     let state = Rc::new(RefCell::new(Some(shared.clone())));
     let signals = crate::quit_on_signals(&app, state.clone());
     assert_eq!(unsafe { libc::raise(libc::SIGUSR1) }, 0);
@@ -824,7 +826,7 @@ fn gtk4_parity_and_native_dbus() {
             .views
             .borrow()
             .iter()
-            .all(|view| view.shelf_items.observe_children().n_items() == 1)
+            .all(|view| view.shelf.items.observe_children().n_items() == 1)
     });
     shared.clear_files();
     assert!(!cached.exists());
