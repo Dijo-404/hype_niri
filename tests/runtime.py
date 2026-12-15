@@ -575,13 +575,22 @@ class RuntimeTests(RuntimeFixture):
                 extra_env=SESSION,
             )
 
-    def test_reload_reports_wallpaper_failed_while_its_lock_is_held(self):
+    def test_reload_replaces_a_wedged_daemon_within_the_deadline(self):
         failed = self.reload_wallpaper_while_its_lock_is_held(
-            "while :; do sleep 0.05; done",
+            "/usr/bin/python3 -c 'import os, socket, time\n"
+            "server = socket.socket(socket.AF_UNIX)\n"
+            'server.bind(os.environ["XDG_RUNTIME_DIR"] + "/" + os.environ["WAYLAND_DISPLAY"] + "-awww-daemon.sock")\n'
+            "server.listen()\n"
+            "time.sleep(60)'",
+            'wait_for "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY-awww-daemon.sock"\n'
+            "began=$EPOCHREALTIME\n"
             "if control reload-desktop wallpaper; then exit 3; fi\n"
-            '! kill -0 "$(cat "$FIXTURE_ROOT/awww.pid")"',
+            '! kill -0 "$(cat "$FIXTURE_ROOT/awww.pid")"\n'
+            # The Ping probe, stop and 2 s lock wait must fit the 10 s reload deadline.
+            'printf "%s" "$(( ${EPOCHREALTIME/./} - ${began/./} ))"',
         )
         self.assertIn("Wallpaper did not become ready", failed.stderr)
+        self.assertLess(int(failed.stdout), 5_000_000)
 
     def test_reload_keeps_a_daemon_that_answers_ping_while_its_lock_is_held(self):
         self.reload_wallpaper_while_its_lock_is_held(

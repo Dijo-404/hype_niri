@@ -191,11 +191,14 @@ fn socket_path() -> PathBuf {
     name.push("-awww-daemon.sock");
     runtime.join(name)
 }
-pub(crate) fn daemon_ready() -> Result<bool> {
+fn daemon_ready() -> Result<bool> {
     match request_at(&socket_path(), RequestSend::Ping, Duration::from_secs(5))? {
         Answer::Ping(ready) => Ok(ready),
         _ => Err(err("awww returned an invalid readiness response")),
     }
+}
+pub(crate) fn daemon_answers(timeout: Duration) -> bool {
+    request_at(&socket_path(), RequestSend::Ping, timeout).is_ok()
 }
 async fn ensure_daemon() -> Result<bool> {
     let mut child = match daemon_ready() {

@@ -18,6 +18,7 @@ pub(crate) const DEADLINE: Duration = Duration::from_secs(10);
 const SHOWN_WAIT: Duration = Duration::from_millis(1800);
 const SPLASH_LIMIT: Duration = Duration::from_secs(DEADLINE.as_secs() + 5);
 const STOP_WAIT: Duration = Duration::from_secs(2);
+const PING_WAIT: Duration = Duration::from_millis(500);
 const POLL: Duration = Duration::from_millis(75);
 const POLKIT: &str = "/usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1";
 
@@ -223,7 +224,7 @@ async fn restart(name: &str) -> Result<bool> {
             .await
         }
         "wallpaper" => {
-            if !wallpaper::daemon_ready().unwrap_or(false) {
+            if !wallpaper::daemon_answers(PING_WAIT) {
                 stop(Target::Name("awww-daemon"), libc::SIGTERM)?;
             }
             wallpaper::run("wallpaper", &["init".into()]).await?;
