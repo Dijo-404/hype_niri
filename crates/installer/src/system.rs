@@ -82,11 +82,11 @@ const GRUB_CONFIG: &str = "/boot/grub/grub.cfg";
 const LOADER_ENTRIES: &str = "/boot/loader/entries";
 const CRYPTTAB_INITRAMFS: &str = "/etc/crypttab.initramfs";
 type TrimEdit = (String, String, String, u32);
-const WARP_LOG_FILTER: (&str, &str) = (
+pub(crate) const WARP_LOG_FILTER: (&str, &str) = (
     "system/systemd/warp-svc.service.d/60-hype-niri.conf",
     "/etc/systemd/system/warp-svc.service.d/60-hype-niri.conf",
 );
-const LID_POLICY: (&str, &str) = (
+pub(crate) const LID_POLICY: (&str, &str) = (
     "system/logind.conf.d/10-hype-niri-lid.conf",
     "/etc/systemd/logind.conf.d/10-hype-niri-lid.conf",
 );
@@ -103,6 +103,7 @@ const STEALTH_BINARY: &str = "/usr/local/bin/stealth";
 const STEALTH_UNIT: &str = "/etc/systemd/system/stealth.service";
 const STEALTH_RULES: &str = "/etc/stealth.nft";
 const TORRC: &str = "/etc/tor/torrc";
+const STEALTH_SERVICES: [&str; 3] = ["stealth.service", "privacy-shield.service", "tor.service"];
 const TOR_DROPIN: &str = "/etc/tor/torrc.d/stealth.conf";
 const TOR_UNIT_DROPIN: &str = "/etc/systemd/system/tor.service.d/stealth.conf";
 const SUDOERS: &str = "/etc/sudoers.d/stealth";
@@ -776,7 +777,7 @@ impl Installer {
         for path in self.list_system(CMDLINE_DIR)? {
             uki |= edit(&path, cmdline_discards)?;
         }
-        if !uki || !self.boot_loader_interface() {
+        if !uki || (!self.boot_loader_interface() && self.read_system(GRUB_CONFIG)?.is_some()) {
             edit(GRUB_DEFAULTS, grub_discards)?;
         }
         for entry in self.list_system(LOADER_ENTRIES)? {
@@ -875,7 +876,7 @@ impl Installer {
             return Ok(());
         }
         if !self.confirm_explicit(
-            "Configure ufw with desktop defaults (deny incoming, allow outgoing, allow forwarding and DHCP/DNS for Wi-Fi hotspot sharing)?",
+            "Configure ufw (deny incoming, allow outgoing and forwarded traffic, open DHCP/DNS on Wi-Fi for hotspot sharing)?",
         )? {
             self.note(format_args!(
                 "Firewall setup skipped. You can run 'sudo ufw enable' later."
@@ -970,7 +971,7 @@ impl Installer {
             return Ok(());
         }
         if !self.confirm_explicit(
-            "Set up Cloudflare WARP and accept its terms of service (DNS-over-HTTPS by default, full VPN optional)?",
+            "Set up Cloudflare WARP and accept its terms of service (DNS-over-HTTPS or full VPN)?",
         )? {
             self.note(format_args!("Cloudflare WARP setup skipped"));
             return Ok(());
@@ -1592,6 +1593,15 @@ impl Installer {
             ));
             return Ok(());
         }
+        if let Some(unit) = STEALTH_SERVICES
+            .into_iter()
+            .find(|unit| self.succeeded("systemctl", &["is-active", "--quiet", unit]))
+        {
+            self.warn(format_args!(
+                "Warning: Stealth was not updated because {unit} is running; run 'hype-install --phase stealth' after stopping it"
+            ));
+            return Ok(());
+        }
         if !self.confirm("Install Stealth routing? It stays off until stealth-start and supports NetworkManager Wi-Fi or Ethernet.")? {
             self.note(format_args!("Stealth installation skipped"));
             return Ok(());
@@ -1652,7 +1662,7 @@ impl Installer {
             }
         }
         self.note(format_args!(
-            "Stealth service installed and inactive. Open a new terminal to use stealth-start, stealth-status, or stealth-stop."
+            "Stealth commands installed. Open a new terminal to use stealth-start, stealth-status, or stealth-stop."
         ));
         Ok(())
     }
@@ -1826,7 +1836,7 @@ impl Installer {
     }
 
     fn check_stealth_inactive(&self) -> Result<()> {
-        for service in ["stealth.service", "privacy-shield.service", "tor.service"] {
+        for service in STEALTH_SERVICES {
             if self.succeeded("systemctl", &["is-active", "--quiet", service]) {
                 return Err(error(format!("Stop {service} before installing Stealth.")));
             }

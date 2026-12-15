@@ -183,6 +183,7 @@ impl Installer {
                 .iter()
                 .chain(crate::system::MEMORY_FILES)
                 .chain(&crate::nvidia::FILES)
+                .chain(&[crate::system::LID_POLICY, crate::system::WARP_LOG_FILTER])
                 .map(|(source, _)| *source),
         ) {
             fs::File::open(self.source.join(file))

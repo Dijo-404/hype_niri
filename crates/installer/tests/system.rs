@@ -615,9 +615,15 @@ fn oomd_setup_moves_the_policy_to_app_slice_and_reloads_the_user_manager() {
 fn oomd_setup_reopens_drop_in_directories_a_root_run_hid_from_the_user_manager() {
     let mut f = Fixture::new();
     f.prepare_oom();
-    let hidden = f.installer.system("/etc/systemd/user/app.slice.d");
-    fs::create_dir_all(&hidden).unwrap();
-    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o700)).unwrap();
+    for (dir, mode) in [
+        ("/etc/systemd/user/app.slice.d", 0o700),
+        ("/etc/systemd/user/niri.service.d", 0o755),
+        ("/etc/systemd/user.conf.d", 0o755),
+    ] {
+        let path = f.installer.system(dir);
+        fs::create_dir_all(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+    }
     f.installer.setup_oomd().unwrap();
     let chmods: Vec<_> = f
         .log()
@@ -1311,6 +1317,24 @@ fn stealth_publishes_only_rust_payload_after_elevated_install_succeeds() {
 }
 
 #[test]
+fn stealth_is_left_alone_while_tor_runs() {
+    let mut f = Fixture::new();
+    f.override_call("systemctl is-active --quiet tor.service", &[(0, "")]);
+    f.installer.setup_stealth().unwrap();
+    assert!(
+        !f.log()
+            .iter()
+            .any(|call| call.starts_with("cargo") || call.starts_with("sudo"))
+    );
+    assert!(f.calls.borrow().prompts.is_empty());
+    assert!(
+        f.messages()
+            .iter()
+            .any(|line| line.contains("not updated because tor.service is running"))
+    );
+}
+
+#[test]
 fn stealth_without_its_packages_is_skipped_before_building() {
     let mut f = Fixture::new();
     f.calls.borrow_mut().unavailable.push("tor".into());
@@ -1521,6 +1545,34 @@ fn trim_edits_grub_too_when_grub_boots_beside_a_stale_kernel_cmdline() {
     let log = f.log();
     assert!(log.contains(&"sudo mkinitcpio -P".into()));
     assert!(log.contains(&"sudo grub-mkconfig -o /boot/grub/grub.cfg".into()));
+}
+
+#[test]
+fn trim_ignores_stale_grub_defaults_without_a_grub_config() {
+    let f = Fixture::new();
+    crypt_disk(&f, "CRYPT-LUKS2-abc-root", "0");
+    put(
+        &f.installer.system("/etc/kernel/cmdline"),
+        "cryptdevice=UUID=abc:root\n",
+    );
+    let grub = "GRUB_CMDLINE_LINUX=\"cryptdevice=UUID=abc:root\"\n";
+    put(&f.installer.system("/etc/default/grub"), grub);
+    f.installer.setup_trim().unwrap();
+    assert_eq!(
+        fs::read_to_string(f.installer.system("/etc/kernel/cmdline")).unwrap(),
+        "cryptdevice=UUID=abc:root:allow-discards\n"
+    );
+    assert_eq!(
+        fs::read_to_string(f.installer.system("/etc/default/grub")).unwrap(),
+        grub
+    );
+    assert!(f.log().contains(&"sudo mkinitcpio -P".into()));
+    assert!(!f.log().iter().any(|call| call.contains("grub-mkconfig")));
+    assert!(
+        !f.messages()
+            .iter()
+            .any(|line| line.contains("TRIM setup is incomplete"))
+    );
 }
 
 #[test]
