@@ -101,9 +101,11 @@ fn recent_choices(text: &str, limit: usize) -> Vec<Choice> {
         .collect()
 }
 fn remote_choices(url: &str) -> Result<Vec<Choice>> {
-    // Without -L curl follows no redirect, and --proto keeps the list on https.
+    // -q skips ~/.curlrc, which could add -L or -k; without -L no redirect is followed.
     let output = Command::new("curl")
         .args([
+            "-q",
+            "-g",
             "-fsS",
             "--proto",
             "=https",
@@ -328,6 +330,10 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("Protocol \"http\""), "{error}");
+        let error = remote_choices("https://127.0.0.1:9/[1-3].txt")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error.lines().count(), 1, "{error}");
     }
     #[test]
     fn bounded_history_reads_only_complete_recent_lines() {
