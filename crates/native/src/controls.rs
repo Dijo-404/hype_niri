@@ -22,6 +22,7 @@ const UPOWER: &str = "org.freedesktop.UPower";
 const UPOWER_PATH: &str = "/org/freedesktop/UPower";
 const BATTERY: &str = "/org/freedesktop/UPower/devices/DisplayDevice";
 const DEVICE: &str = "org.freedesktop.UPower.Device";
+const UPOWER_BATTERY: u32 = 2;
 const PROFILES: &str = "org.freedesktop.UPower.PowerProfiles";
 const PROFILES_PATH: &str = "/org/freedesktop/UPower/PowerProfiles";
 const PROFILE_NAMES: [&str; 3] = ["power-saver", "balanced", "performance"];
@@ -335,7 +336,7 @@ struct PowerState {
 
 impl PowerState {
     fn policy(&self) -> Option<&'static str> {
-        if !self.present || self.kind != 2 {
+        if !self.present || self.kind != UPOWER_BATTERY {
             return None;
         }
         match self.on_battery {
@@ -620,7 +621,7 @@ mod tests {
         PowerState {
             on_battery: Some(on_battery),
             present: true,
-            kind: 2,
+            kind: UPOWER_BATTERY,
             percentage: Some(percentage),
             active: "performance".into(),
             available: PROFILE_NAMES.map(str::to_owned).into(),

@@ -33,6 +33,10 @@ const TOR_TRANS_PORT: u16 = 9040;
 const TOR_DNS_PORT: u16 = 5353;
 const TCP_LISTEN: &str = "0A";
 const UDP_UNCONNECTED: &str = "07";
+const NLMSG_HEADER: usize = size_of::<libc::nlmsghdr>();
+const NLMSG_ERROR: usize = NLMSG_HEADER + size_of::<i32>();
+const ROUTE_HEADER: usize = NLMSG_HEADER + 12;
+const ROUTE_REQUEST: usize = ROUTE_HEADER + 8;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Link {
@@ -383,25 +387,26 @@ impl Nft {
 
 fn interface_for_route_reply(data: &[u8]) -> Result<u32> {
     let mut offset = 0;
-    while offset + 16 <= data.len() {
+    while offset + NLMSG_HEADER <= data.len() {
         let length = u32::from_ne_bytes(data[offset..offset + 4].try_into()?) as usize;
-        if length < 16 || offset + length > data.len() {
+        if length < NLMSG_HEADER || offset + length > data.len() {
             return Err(err("Truncated route response"));
         }
         let kind = u16::from_ne_bytes(data[offset + 4..offset + 6].try_into()?);
         if kind == libc::NLMSG_ERROR as u16 {
-            if length < 20 {
+            if length < NLMSG_ERROR {
                 return Err(err("Invalid route error"));
             }
-            let code = i32::from_ne_bytes(data[offset + 16..offset + 20].try_into()?);
+            let code =
+                i32::from_ne_bytes(data[offset + NLMSG_HEADER..offset + NLMSG_ERROR].try_into()?);
             if code != 0 {
                 return Err(std::io::Error::from_raw_os_error(-code).into());
             }
         } else if kind == libc::RTM_NEWROUTE {
-            if length < 28 || data[offset + 16] != libc::AF_INET as u8 {
+            if length < ROUTE_HEADER || data[offset + NLMSG_HEADER] != libc::AF_INET as u8 {
                 return Err(err("Invalid IPv4 route response"));
             }
-            let mut attr = offset + 28;
+            let mut attr = offset + ROUTE_HEADER;
             while attr + 4 <= offset + length {
                 let size = u16::from_ne_bytes(data[attr..attr + 2].try_into()?) as usize;
                 let kind = u16::from_ne_bytes(data[attr + 2..attr + 4].try_into()?);
@@ -446,16 +451,17 @@ fn default_interface() -> Result<String> {
     {
         return Err(std::io::Error::last_os_error().into());
     }
-    let mut message = [0_u8; 36];
-    message[..4].copy_from_slice(&36_u32.to_ne_bytes());
+    let mut message = [0_u8; ROUTE_REQUEST];
+    message[..4].copy_from_slice(&(ROUTE_REQUEST as u32).to_ne_bytes());
     message[4..6].copy_from_slice(&libc::RTM_GETROUTE.to_ne_bytes());
     message[6..8].copy_from_slice(&(libc::NLM_F_REQUEST as u16).to_ne_bytes());
     message[8..12].copy_from_slice(&1_u32.to_ne_bytes());
-    message[16] = libc::AF_INET as u8;
-    message[17] = 32;
-    message[28..30].copy_from_slice(&8_u16.to_ne_bytes());
-    message[30..32].copy_from_slice(&libc::RTA_DST.to_ne_bytes());
-    message[32..36].copy_from_slice(&[1, 1, 1, 1]);
+    message[NLMSG_HEADER] = libc::AF_INET as u8;
+    message[NLMSG_HEADER + 1] = 32;
+    message[ROUTE_HEADER..ROUTE_HEADER + 2]
+        .copy_from_slice(&((ROUTE_REQUEST - ROUTE_HEADER) as u16).to_ne_bytes());
+    message[ROUTE_HEADER + 2..ROUTE_HEADER + 4].copy_from_slice(&libc::RTA_DST.to_ne_bytes());
+    message[ROUTE_HEADER + 4..].copy_from_slice(&[1, 1, 1, 1]);
     let mut address: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
     address.nl_family = libc::AF_NETLINK as u16;
     if unsafe {

@@ -31,6 +31,8 @@ use std::{
 const MAX_ANIMATION_FRAMES: usize = 600;
 const MAX_ANIMATION_FRAME_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_ANIMATION_WORK_BYTES: u64 = 1024 * 1024 * 1024;
+const AWWW_RES_OK: u64 = 5;
+const AWWW_RES_INFO: u64 = 8;
 
 fn wallpaper_dir() -> Result<PathBuf> {
     Ok(std::env::var_os("WALLPAPER_DIR")
@@ -274,8 +276,11 @@ fn request_at(socket: &Path, request: RequestSend, timeout: Duration) -> Result<
     };
     let code = u64::from_ne_bytes(header[..8].try_into()?);
     let len = u64::from_ne_bytes(header[8..].try_into()?);
-    // awww panics unless the answer is ResOk 5 to ResInfo 8, and ResInfo needs shared memory.
-    if peeked != 16 || !(5..=8).contains(&code) || (code == 8 && len == 0) {
+    // awww panics unless the answer is ResOk to ResInfo, and ResInfo needs shared memory.
+    if peeked != header.len() as isize
+        || !(AWWW_RES_OK..=AWWW_RES_INFO).contains(&code)
+        || (code == AWWW_RES_INFO && len == 0)
+    {
         return Err(err("awww closed the connection without a valid answer"));
     }
     Ok(Answer::receive(
