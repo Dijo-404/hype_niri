@@ -41,6 +41,7 @@ window.hype-reload {
     inset 0 1px 0 rgba(255, 255, 255, 0.12),
     inset 0 0 0 1px rgba(255, 255, 255, 0.08),
     0 16px 40px rgba(0, 0, 0, 0.45);
+  margin: 0 16px;
   padding: 24px 26px 20px;
 }
 .hype-reload .mark {
@@ -136,6 +137,7 @@ fn ring(target: Rc<Cell<f64>>, animate: bool) -> gtk::DrawingArea {
 fn chip(label: &str) -> gtk::Box {
     let chip = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     chip.add_css_class("chip");
+    chip.set_halign(gtk::Align::Center);
     let dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     dot.add_css_class("dot");
     dot.set_valign(gtk::Align::Center);
