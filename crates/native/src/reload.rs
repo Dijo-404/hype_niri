@@ -12,9 +12,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-const DEADLINE: Duration = Duration::from_secs(10);
+pub(crate) const DEADLINE: Duration = Duration::from_secs(10);
 const SHOWN_WAIT: Duration = Duration::from_millis(1800);
-const SPLASH_LIMIT: Duration = Duration::from_secs(15);
+const SPLASH_LIMIT: Duration = Duration::from_secs(DEADLINE.as_secs() + 5);
 const STOP_WAIT: Duration = Duration::from_secs(2);
 const POLL: Duration = Duration::from_millis(75);
 const POLKIT: &str = "/usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1";
@@ -351,7 +351,7 @@ async fn reload() -> Result<()> {
     if let Err(error) = ipc::action(json!({"LoadConfigFile": {}})) {
         eprintln!("Could not reload the Niri configuration: {error}");
     }
-    let deadline = Instant::now() + DEADLINE;
+    let deadline = began + DEADLINE;
     let mut running: Vec<_> = components
         .iter()
         .map(|name| {

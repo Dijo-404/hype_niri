@@ -13,7 +13,7 @@ use std::{
 const FADE_IN: Duration = Duration::from_millis(180);
 const FADE_OUT: Duration = Duration::from_millis(280);
 const MIN_VISIBLE: Duration = Duration::from_millis(600);
-const WATCHDOG: Duration = Duration::from_secs(12);
+const WATCHDOG: Duration = Duration::from_secs(reload::DEADLINE.as_secs() + 2);
 
 const STYLE: &str = r#"
 window.hype-reload {

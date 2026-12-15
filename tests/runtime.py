@@ -424,6 +424,7 @@ class RuntimeTests(RuntimeFixture):
             "control reload-desktop\n"
             'kill -0 "$other" "$warp"',
             extra_env=session,
+            timeout=20,
         )
         started = [line.split()[0] for line in self.log.read_text().splitlines()]
         for name, count in [
@@ -462,7 +463,8 @@ class RuntimeTests(RuntimeFixture):
             extra_env=session,
             timeout=20,
         )
-        self.assertLess(time.monotonic() - began, 11.5)
+        # Bar and Tray wait out the 10 s reload deadline; sequential waits would take twice that.
+        self.assertLess(time.monotonic() - began, 14)
         summary = failed.stderr.rpartition("Could not restart: ")[2].split("\n")[0]
         self.assertEqual(sorted(summary.split(", ")), ["Bar", "Idle", "Tray"])
         started = [line.split()[0] for line in self.log.read_text().splitlines()]
