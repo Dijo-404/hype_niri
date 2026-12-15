@@ -50,6 +50,16 @@ fn only_a_settled_hidden_notch_uses_the_small_window() {
 #[test]
 #[ignore = "requires an isolated session bus and Wayland layer-shell compositor"]
 fn gtk4_parity_and_native_dbus() {
+    assert_eq!(
+        std::env::var("HYPE_NATIVE_PROTOCOL_TESTS").as_deref(),
+        Ok("1")
+    );
+    for private in [glib::user_config_dir(), glib::user_cache_dir()] {
+        assert!(
+            private.starts_with(std::env::temp_dir()),
+            "Refuse to test against the desktop configuration and shelf"
+        );
+    }
     gtk::init().expect("GTK4 display");
     assert!(gtk4_layer_shell::is_supported());
     crate::load_style().unwrap();
@@ -60,10 +70,12 @@ fn gtk4_parity_and_native_dbus() {
     app.register(None::<&gio::Cancellable>).unwrap();
     let shared = Controller::new(&app);
     assert!(
-        !shared.views.borrow().is_empty(),
-        "UI tests require an enabled output"
+        shared.views.borrow().len() >= 2,
+        "UI tests require two enabled outputs"
     );
     let view = shared.views.borrow()[0].clone();
+    // Hold the full-height window until it is checked, however slow startup is.
+    view.settle_source.take().unwrap().remove();
     settle();
     view.collapse();
     settle();
@@ -74,13 +86,21 @@ fn gtk4_parity_and_native_dbus() {
     assert!(!view.body.is_child_visible());
     assert_eq!(view.window.exclusive_zone(), -1);
     let overflow = Rc::new(Cell::new(0));
-    let stage = view.window.child().unwrap();
-    let seen = overflow.clone();
-    let overflow_tick = view.window.add_tick_callback(move |window, _| {
-        let wanted = stage.measure(gtk::Orientation::Vertical, 400).1;
-        seen.set(seen.get().max(wanted - window.height()));
-        glib::ControlFlow::Continue
-    });
+    let overflow_ticks: Vec<_> = shared
+        .views
+        .borrow()
+        .iter()
+        .map(|view| {
+            let stage = view.window.child().unwrap();
+            let seen = overflow.clone();
+            view.window.add_tick_callback(move |window, _| {
+                let wanted = stage.measure(gtk::Orientation::Vertical, 400).1;
+                seen.set(seen.get().max(wanted - window.height()));
+                glib::ControlFlow::Continue
+            })
+        })
+        .collect();
+    view.settle_later();
     until(|| view.window.height() < 820);
     let small = view.window.height();
     let pill = cairo::RectangleInt::new(0, 0, 0, 0);
@@ -652,7 +672,9 @@ fn gtk4_parity_and_native_dbus() {
     assert!(other.morph.height() > 200);
     other.collapse();
     drop(other);
-    overflow_tick.remove();
+    for tick in overflow_ticks {
+        tick.remove();
+    }
     assert!(
         overflow.get() <= 0,
         "notch clipped by {} px",
