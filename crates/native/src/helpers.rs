@@ -333,7 +333,7 @@ pub async fn stealth_indicator() -> Result<()> {
     Ok(())
 }
 
-pub async fn run(command: &str, args: &[OsString]) -> Result<i32> {
+pub async fn run(command: &str, args: &[OsString]) -> Result<Option<i32>> {
     match command {
         "fullscreen-toggle" if args.is_empty() => {
             ipc::action(json!({"FullscreenWindow": {"id": null}}))?;
@@ -343,8 +343,8 @@ pub async fn run(command: &str, args: &[OsString]) -> Result<i32> {
         "launch-default" if args.len() == 1 => {
             launcher::launch_default(&args[0].to_string_lossy()).await?;
         }
-        "menu-toggle" => return menu_toggle(args),
-        "password-prompt" => return password_prompt(args).await,
+        "menu-toggle" => return menu_toggle(args).map(Some),
+        "password-prompt" => return password_prompt(args).await.map(Some),
         "power-menu" if args.is_empty() => power_menu().await?,
         "power-menu-action" => {
             let action = match args {
@@ -388,7 +388,7 @@ pub async fn run(command: &str, args: &[OsString]) -> Result<i32> {
         "start-waybar" if args.is_empty() => start_waybar(false).await?,
         "start-waybar" if args == ["--restart"] => start_waybar(true).await?,
         "stealth-indicator" if args.is_empty() => stealth_indicator().await?,
-        _ => return Err(err(format!("Invalid arguments for {command}"))),
+        _ => return Ok(None),
     }
-    Ok(0)
+    Ok(Some(0))
 }
