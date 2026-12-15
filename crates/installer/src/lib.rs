@@ -241,7 +241,11 @@ impl Runner for ProcessRunner {
     fn run_logged(&self, program: &str, args: &[&str], log: &Path) -> Result<()> {
         use std::{
             fs::OpenOptions,
-            sync::{Arc, Mutex},
+            sync::{
+                Arc, Mutex,
+                mpsc::{RecvTimeoutError, channel},
+            },
+            time::{Duration, Instant},
         };
         let file = Arc::new(Mutex::new(
             OpenOptions::new().create(true).append(true).open(log)?,
@@ -258,14 +262,22 @@ impl Runner for ProcessRunner {
             .stderr
             .take()
             .ok_or_else(|| error("Missing command stderr"))?;
+        let (done, finished) = channel();
         let log_out = file.clone();
-        let out = std::thread::spawn(move || copy_output(stdout, io::stdout(), log_out));
-        let err = std::thread::spawn(move || copy_output(stderr, io::stderr(), file));
+        let done_out = done.clone();
+        std::thread::spawn(move || done_out.send(copy_output(stdout, io::stdout(), log_out)));
+        std::thread::spawn(move || done.send(copy_output(stderr, io::stderr(), file)));
         let status = child.wait()?;
-        for thread in [out, err] {
-            thread
-                .join()
-                .map_err(|_| error("Command log reader failed"))??;
+        // A daemon the command started may keep the pipes open long after it exits.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        for _ in 0..2 {
+            match finished.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(copied) => copied?,
+                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(error("Command log reader failed"));
+                }
+            }
         }
         if status.success() {
             Ok(())
@@ -469,6 +481,21 @@ mod tests {
         let output = vec![b'x'; 64 * 1024];
         copy_output(output.as_slice(), Gone, file).unwrap();
         assert_eq!(std::fs::read(log.path()).unwrap(), output);
+    }
+    #[test]
+    fn logged_command_returns_when_it_exits_even_if_a_daemon_keeps_its_output() {
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let pid = tempfile::NamedTempFile::new().unwrap();
+        let script = format!("sleep 30 & echo $! > {}; echo done", pid.path().display());
+        let started = std::time::Instant::now();
+        ProcessRunner
+            .run_logged("sh", &["-c", &script], log.path())
+            .unwrap();
+        let elapsed = started.elapsed();
+        let daemon = std::fs::read_to_string(pid.path()).unwrap();
+        unsafe { libc::kill(daemon.trim().parse().unwrap(), libc::SIGTERM) };
+        assert!(elapsed < std::time::Duration::from_secs(10), "{elapsed:?}");
+        assert_eq!(std::fs::read_to_string(log.path()).unwrap(), "done\n");
     }
     #[test]
     fn shielded_run_does_not_write_to_the_terminal_directly() {
