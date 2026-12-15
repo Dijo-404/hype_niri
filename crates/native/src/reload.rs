@@ -171,10 +171,6 @@ async fn name_owned(name: &str) -> Result<bool> {
     Ok(reply.get::<(bool,)>().is_some_and(|(owned,)| owned))
 }
 
-fn unit_active(unit: &str) -> bool {
-    watchers::systemctl(&["is-active", "--quiet", unit]).is_ok_and(|out| out.status.success())
-}
-
 fn healthy(child: &mut Child) -> Result<()> {
     match child.try_wait()? {
         Some(status) if !status.success() => Err(err(format!("Exited with {status}"))),
@@ -275,7 +271,7 @@ async fn restart(name: &str) -> Result<bool> {
             .await
         }
         "idle" => {
-            if unit_active("hypridle.service") {
+            if watchers::unit_active("hypridle.service") {
                 return Ok(watchers::systemctl(&["restart", "hypridle.service"])?
                     .status
                     .success());
@@ -288,7 +284,7 @@ async fn restart(name: &str) -> Result<bool> {
                 .stdin(Stdio::null())
                 .spawn()?;
             ready(deadline, async || {
-                if unit_active("hypridle.service") || running(Target::Name("hypridle")) {
+                if watchers::unit_active("hypridle.service") || running(Target::Name("hypridle")) {
                     return Ok(true);
                 }
                 healthy(&mut start)?;

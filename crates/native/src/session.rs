@@ -1,5 +1,5 @@
 use crate::{
-    Result,
+    Context, Result,
     bus::{self, LOGIN, LOGIN_MANAGER, LOGIN_PATH},
     caffeine, err, ipc, notify, runtime,
 };
@@ -135,7 +135,8 @@ async fn spawn_locker(sleep: bool) -> Result<Option<Locker>> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()?;
+        .spawn()
+        .context("hyprlock")?;
     Ok(Some(Locker {
         child: Some(child),
         lock: Some(lock),
@@ -286,7 +287,8 @@ async fn restore_outputs(backend: &impl DisplayBackend, saved: &[String]) -> Res
     Ok(())
 }
 fn snapshot(path: &Path) -> Result<Vec<String>> {
-    let names: Vec<String> = fs::read_to_string(path)?
+    let names: Vec<String> = fs::read_to_string(path)
+        .context(path.display())?
         .lines()
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
@@ -306,7 +308,7 @@ async fn display(backend: &impl DisplayBackend, state: &Path, resume: bool) -> R
         if state.exists() {
             let saved = snapshot(state)?;
             restore_outputs(backend, &saved).await?;
-            fs::remove_file(state)?;
+            fs::remove_file(state).context(state.display())?;
         } else {
             backend.confirm_locked().await?;
             backend.power_on()?;
@@ -340,7 +342,7 @@ async fn display(backend: &impl DisplayBackend, state: &Path, resume: bool) -> R
     if failed || wait_outputs(backend, &saved, false).await.is_err() {
         // Recovery never exposes the desktop before the password lock is confirmed.
         if restore_outputs(backend, &saved).await.is_ok() {
-            fs::remove_file(state)?;
+            fs::remove_file(state).context(state.display())?;
         }
         return Err(err(
             "Could not turn off every display; use Copilot again to retry",
@@ -353,12 +355,16 @@ async fn display(backend: &impl DisplayBackend, state: &Path, resume: bool) -> R
 }
 
 async fn copilot_display(mode: &str, token: Option<&str>) -> Result<()> {
-    let Some(_lock) = runtime::lock("hype-copilot-displays.lock", Duration::from_secs(20))? else {
+    let Some(_lock) =
+        runtime::lock_async("hype-copilot-displays.lock", Duration::from_secs(20)).await?
+    else {
         return Err(err("Display shortcut is busy"));
     };
     let dir = runtime::dir()?;
     {
-        let Some(_gesture) = runtime::lock("hype-copilot.lock", Duration::from_secs(2))? else {
+        let Some(_gesture) =
+            runtime::lock_async("hype-copilot.lock", Duration::from_secs(2)).await?
+        else {
             return Err(err("Copilot shortcut is busy"));
         };
         let path = dir.join("hype-copilot.state");
@@ -439,7 +445,7 @@ async fn copilot_shortcut() -> Result<()> {
             return Ok(());
         }
         if phase == Phase::Single {
-            fs::remove_file(state)?;
+            fs::remove_file(&state).context(state.display())?;
             if dir.join("hype-copilot-displays.state").exists() {
                 return Ok(());
             }
@@ -561,9 +567,12 @@ pub async fn watch_sleep() -> Result<()> {
                     }
                 }
             }
-            if let Err(error) = copilot_display("resume", None).await {
-                eprintln!("{error}");
-            }
+            // A held display lock must not delay the next PrepareForSleep.
+            glib::MainContext::default().spawn_local(async {
+                if let Err(error) = copilot_display("resume", None).await {
+                    eprintln!("{error}");
+                }
+            });
         }
     }
 }
@@ -610,6 +619,15 @@ mod tests {
         assert!(!ready(true, false));
         assert!(!ready(false, true));
         assert!(!ready(false, false));
+    }
+    #[test]
+    fn snapshot_errors_name_the_state_file() {
+        let missing = tempfile::tempdir().unwrap().path().join("saved");
+        let error = snapshot(&missing).unwrap_err().to_string();
+        assert!(
+            error.starts_with(&format!("{}: ", missing.display())),
+            "{error}"
+        );
     }
     #[test]
     fn copilot_window_deduplicates_double_and_triple_presses() {

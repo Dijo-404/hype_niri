@@ -58,15 +58,15 @@ impl Process {
         }
     }
 
-    pub(crate) fn terminate(&self) -> std::io::Result<()> {
+    pub(crate) fn terminate(&self) -> std::io::Result<bool> {
         self.signal(libc::SIGTERM)
     }
 
-    pub(crate) fn kill(&self) -> std::io::Result<()> {
+    pub(crate) fn kill(&self) -> std::io::Result<bool> {
         self.signal(libc::SIGKILL)
     }
 
-    pub(crate) fn signal(&self, signal: i32) -> std::io::Result<()> {
+    pub(crate) fn signal(&self, signal: i32) -> std::io::Result<bool> {
         let sent = unsafe {
             libc::syscall(
                 libc::SYS_pidfd_send_signal,
@@ -81,8 +81,9 @@ impl Process {
             if error.raw_os_error() != Some(libc::ESRCH) {
                 return Err(error);
             }
+            return Ok(false);
         }
-        Ok(())
+        Ok(true)
     }
 
     pub(crate) fn exited(&self) -> std::io::Result<bool> {
@@ -185,6 +186,20 @@ pub fn lock(name: &str, timeout: Duration) -> Result<Option<Lock>> {
     }
     Ok(Some(Lock(file)))
 }
+pub(crate) async fn lock_async(name: &str, timeout: Duration) -> Result<Option<Lock>> {
+    let file = lock_file(name)?;
+    Ok(acquired_within(&file, timeout).await?.then_some(Lock(file)))
+}
+async fn acquired_within(file: &File, timeout: Duration) -> Result<bool> {
+    let deadline = Instant::now() + timeout;
+    while !acquired(file)? {
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        glib::timeout_future(LOCK_POLL).await;
+    }
+    Ok(true)
+}
 impl Lock {
     pub(crate) fn inherit(&self, command: &mut Command) {
         let fd = self.0.as_raw_fd();
@@ -227,31 +242,37 @@ pub(crate) fn matches_process(pid: i32, name: &str) -> bool {
     };
     let mut named = false;
     let mut live = false;
-    let mut owned = false;
     for line in status.lines() {
         if let Some(value) = line.strip_prefix("Name:") {
             named = value.trim() == name;
         } else if let Some(value) = line.strip_prefix("State:") {
             live = !value.trim_start().starts_with(['Z', 'X', 'x']);
-        } else if let Some(value) = line.strip_prefix("Uid:") {
-            owned = value
-                .split_whitespace()
-                .nth(1)
-                .and_then(|uid| uid.parse().ok())
-                == Some(uid());
             break;
         }
     }
-    named && live && owned
+    named && live && status_uid(&status, 1) == Some(uid())
+}
+pub(crate) fn status_uid(status: &str, index: usize) -> Option<u32> {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))?
+        .split_whitespace()
+        .nth(index)?
+        .parse()
+        .ok()
 }
 pub(crate) fn start_time(pid: u32) -> Option<u64> {
     parse_start_time(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
 }
-fn parse_start_time(stat: &str) -> Option<u64> {
+pub(crate) fn parse_start_time(stat: &str) -> Option<u64> {
+    stat_field(stat, 19)
+}
+pub(crate) fn stat_field(stat: &str, index: usize) -> Option<u64> {
+    // The command name may contain spaces or parentheses; fields follow the last ')'.
     stat.rsplit_once(") ")?
         .1
         .split_whitespace()
-        .nth(19)?
+        .nth(index)?
         .parse()
         .ok()
 }
@@ -291,10 +312,13 @@ pub(crate) fn same_session(pid: i32) -> bool {
 pub(crate) fn signal_matching(signal: i32, matches: impl Fn(i32) -> bool) -> bool {
     let mut sent = false;
     for process in processes(matches) {
-        sent |= process.signal(signal).is_ok();
+        sent |= process.signal(signal).unwrap_or(false);
     }
     sent
 }
+pub const WAYBAR_CAFFEINE: i32 = 15;
+pub const WAYBAR_POWER_PROFILE: i32 = 16;
+pub const WAYBAR_STEALTH: i32 = 18;
 pub fn signal_waybar(offset: i32) -> Result<()> {
     signal_matching(libc::SIGRTMIN() + offset, |pid| {
         matches_process(pid, "waybar")
@@ -302,14 +326,7 @@ pub fn signal_waybar(offset: i32) -> Result<()> {
     Ok(())
 }
 fn real_uid(pid: i32) -> Option<u32> {
-    fs::read_to_string(format!("/proc/{pid}/status"))
-        .ok()?
-        .lines()
-        .find_map(|line| line.strip_prefix("Uid:"))?
-        .split_whitespace()
-        .next()?
-        .parse()
-        .ok()
+    status_uid(&fs::read_to_string(format!("/proc/{pid}/status")).ok()?, 0)
 }
 pub(crate) fn same_exe(running: &Path, expected: &Path) -> bool {
     let running = running.as_os_str().as_bytes();
@@ -386,6 +403,53 @@ mod tests {
         assert!(!acquired(&second).unwrap());
         drop(first);
         assert!(acquired(&second).unwrap());
+    }
+    #[test]
+    fn lock_waits_keep_the_main_loop_running() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("held.lock");
+        let first = File::create(&path).unwrap();
+        let second = File::open(&path).unwrap();
+        assert!(acquired(&first).unwrap());
+        let ticked = std::rc::Rc::new(std::cell::Cell::new(false));
+        let context = glib::MainContext::new();
+        let tick = ticked.clone();
+        context.spawn_local(async move {
+            glib::timeout_future(Duration::from_millis(20)).await;
+            tick.set(true);
+        });
+        let gave_up = context.block_on(acquired_within(&second, Duration::from_millis(200)));
+        assert!(!gave_up.unwrap());
+        assert!(ticked.get());
+        drop(first);
+        assert!(
+            context
+                .block_on(acquired_within(&second, Duration::ZERO))
+                .unwrap()
+        );
+    }
+    #[test]
+    fn signals_count_only_processes_that_were_still_running() {
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let process = Process::open(child.id()).unwrap().unwrap();
+        assert!(process.kill().unwrap());
+        child.wait().unwrap();
+        assert!(!process.terminate().unwrap());
+    }
+    #[test]
+    fn waybar_signals_match_the_bar_config() {
+        let config = include_str!("../../../config/waybar/config.jsonc");
+        for (module, signal) in [
+            ("custom/caffeine", WAYBAR_CAFFEINE),
+            ("custom/power-profile", WAYBAR_POWER_PROFILE),
+            ("image#stealth", WAYBAR_STEALTH),
+        ] {
+            let block = config.split(&format!("\"{module}\": {{")).nth(1).unwrap();
+            let block = &block[..block.find("\n  }").unwrap()];
+            let value = block.split("\"signal\":").nth(1).unwrap().trim_start();
+            let digits: String = value.chars().take_while(char::is_ascii_digit).collect();
+            assert_eq!(digits.parse(), Ok(signal), "{module}");
+        }
     }
     #[test]
     fn file_errors_name_the_path() {

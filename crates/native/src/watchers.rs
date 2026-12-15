@@ -1,4 +1,4 @@
-use crate::{Result, err, runtime};
+use crate::{Context, Result, err, runtime};
 use std::{
     ffi::OsStr,
     fs,
@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(crate) const USER_ENV: &[&str] = &[
+const USER_ENV: &[&str] = &[
     "WAYLAND_DISPLAY",
     "XDG_CURRENT_DESKTOP",
     "XDG_SESSION_TYPE",
@@ -29,7 +29,9 @@ pub(crate) fn ready(kind: Watcher) -> Result<()> {
     } else {
         SocketAddr::from_pathname(address)?
     };
-    UnixDatagram::unbound()?.send_to_addr(b"READY=1", &address)?;
+    UnixDatagram::unbound()?
+        .send_to_addr(b"READY=1", &address)
+        .context("NOTIFY_SOCKET")?;
     // The service can reach readiness on a later systemd restart as well as the initial start.
     std::thread::spawn(move || {
         if let Err(error) = finish_handoff(kind.unit()) {
@@ -62,7 +64,15 @@ const CLIPBOARD: &str = "hype-clipboard-watch.service";
 const SWAYIDLE_HOOK: &[u8] = br#""$HOME/.config/scripts/prepare-sleep.sh""#;
 
 pub(crate) fn systemctl(args: &[&str]) -> std::io::Result<std::process::Output> {
-    Command::new("systemctl").arg("--user").args(args).output()
+    Command::new("systemctl")
+        .arg("--user")
+        .args(args)
+        .output()
+        .context("systemctl")
+}
+
+pub(crate) fn unit_active(unit: &str) -> bool {
+    systemctl(&["is-active", "--quiet", unit]).is_ok_and(|out| out.status.success())
 }
 
 fn start_unit(unit: &str) -> Result<()> {
@@ -128,31 +138,20 @@ fn old_command(unit: &str, command: &[u8], exe: &Path, scripts: &Path) -> bool {
 }
 
 fn retire_previous(unit: &str, current_pid: u32, scripts: &Path) -> Result<()> {
-    let mut stopped = Vec::new();
-    for entry in fs::read_dir("/proc")?.flatten() {
-        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
-            continue;
-        };
-        if pid == current_pid || !entry.metadata().is_ok_and(|m| m.uid() == runtime::uid()) {
-            continue;
-        }
-        let path = entry.path();
-        let (Ok(command), Ok(exe)) = (
-            fs::read(path.join("cmdline")),
-            fs::read_link(path.join("exe")),
-        ) else {
-            continue;
-        };
-        if !old_command(unit, &command, &exe, scripts) {
-            continue;
-        }
-        if let Some(process) = runtime::Process::open(pid)?
-            && fs::read(path.join("cmdline")).is_ok_and(|value| value == command)
-            && fs::read_link(path.join("exe")).is_ok_and(|value| value == exe)
-        {
-            process.terminate()?;
-            stopped.push(process);
-        }
+    let stopped = runtime::processes(|pid| {
+        let path = Path::new("/proc").join(pid.to_string());
+        pid as u32 != current_pid
+            && fs::metadata(&path).is_ok_and(|m| m.uid() == runtime::uid())
+            && match (
+                fs::read(path.join("cmdline")),
+                fs::read_link(path.join("exe")),
+            ) {
+                (Ok(command), Ok(exe)) => old_command(unit, &command, &exe, scripts),
+                _ => false,
+            }
+    });
+    for process in &stopped {
+        process.terminate()?;
     }
     let deadline = Instant::now() + Duration::from_secs(3);
     for process in stopped {
@@ -180,19 +179,30 @@ fn finish_handoff(unit: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn start() -> Result<()> {
-    let mut import = vec!["import-environment"];
-    import.extend(
-        USER_ENV
-            .iter()
-            .copied()
-            .filter(|key| std::env::var_os(key).is_some()),
-    );
-    if import.len() == 1 || !systemctl(&import)?.status.success() {
-        return Err(err(
-            "Could not import the desktop environment for Hype Niri watchers",
-        ));
+pub(crate) fn import_environment() -> Result<()> {
+    let present: Vec<_> = USER_ENV
+        .iter()
+        .filter(|key| std::env::var_os(key).is_some())
+        .collect();
+    if present.is_empty()
+        || !Command::new("dbus-update-activation-environment")
+            .arg("--systemd")
+            .args(present)
+            .status()
+            .context("dbus-update-activation-environment")?
+            .success()
+    {
+        return Err(err("Could not import the Niri session environment"));
     }
+    Ok(())
+}
+
+pub fn start() -> Result<()> {
+    import_environment()?;
+    start_units()
+}
+
+pub(crate) fn start_units() -> Result<()> {
     let sleep = start_unit(SLEEP);
     let clipboard = start_unit(CLIPBOARD);
     sleep.and(clipboard)
@@ -201,7 +211,7 @@ pub fn start() -> Result<()> {
 pub(crate) fn restart() -> Result<()> {
     let mut inactive = false;
     for unit in [SLEEP, CLIPBOARD] {
-        if !systemctl(&["is-active", "--quiet", unit])?.status.success() {
+        if !unit_active(unit) {
             inactive = true;
         } else if !systemctl(&["restart", unit])?.status.success() {
             return Err(err(format!("Could not restart {unit}")));

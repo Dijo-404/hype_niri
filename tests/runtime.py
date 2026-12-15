@@ -5,6 +5,7 @@ import fcntl
 import json
 import os
 import shutil
+import socket
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -35,7 +36,7 @@ class RuntimeTests(RuntimeFixture):
         self.control("fullscreen-toggle")
         self.assertEqual(self.niri_actions(), [{"FullscreenWindow": {"id": None}}])
 
-    def test_idle_start_exports_environment_before_restart_and_falls_back(self):
+    def test_idle_start_imports_once_then_starts_idle_and_watchers(self):
         self.mock(
             "dbus-update-activation-environment",
             'printf "env %s\n" "$*" >> "$FIXTURE_LOG"',
@@ -43,26 +44,23 @@ class RuntimeTests(RuntimeFixture):
         self.mock(
             "systemctl",
             'printf "systemctl %s\n" "$*" >> "$FIXTURE_LOG"\n'
-            'exit "${FIXTURE_RESTART_STATUS:-0}"',
+            '[[ $3 != hypridle.service ]] || exit "${FIXTURE_RESTART_STATUS:-0}"',
         )
         self.mock("hypridle", 'printf "hypridle\n" >> "$FIXTURE_LOG"')
-        names = "WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SESSION_ID"
+        names = "WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SESSION_ID NIRI_SOCKET"
         session = dict.fromkeys(names.split(), "fixture")
-        self.control("start-watchers", extra_env=session)
-        imported = self.take_lines(self.log)[0].removeprefix(
-            "systemctl --user import-environment "
-        )
-        self.assertIn("WAYLAND_DISPLAY", imported.split())
-        self.control("start-idle", extra_env=session)
-        expected = [
-            f"env --systemd {imported}",
-            "systemctl --user start hypridle.service",
+        imported = f"env --systemd {names}"
+        watchers = [
+            "systemctl --user start hype-sleep-watch.service",
+            "systemctl --user start hype-clipboard-watch.service",
         ]
-        self.assertEqual(self.log.read_text().splitlines(), expected)
+        self.control("start-watchers", extra_env=session)
+        self.assertEqual(self.take_lines(self.log), [imported, *watchers])
+        self.control("start-idle", extra_env=session)
+        expected = [imported, "systemctl --user start hypridle.service", *watchers]
+        self.assertEqual(self.take_lines(self.log), expected)
         self.control("start-idle", extra_env=session | {"FIXTURE_RESTART_STATUS": "1"})
-        self.assertEqual(
-            self.log.read_text().splitlines(), [*expected, *expected, "hypridle"]
-        )
+        self.assertEqual(self.take_lines(self.log), [*expected, "hypridle"])
 
     def test_legacy_dispatch_accepts_installer_transition_symlink(self):
         (self.root / "fullscreen-toggle.sh").symlink_to(self.binary)
@@ -80,11 +78,11 @@ class RuntimeTests(RuntimeFixture):
         (scripts / "hype-control").symlink_to(self.binary)
         hook = scripts / "prepare-sleep.sh"
         hook.symlink_to("hype-control")
+        self.mock("dbus-update-activation-environment", "")
         self.mock(
             "systemctl",
             'printf "%s\n" "$*" >> "$FIXTURE_LOG"\n'
             'case "$2" in\n'
-            "  import-environment) exit 0 ;;\n"
             '  start) [[ $3 != hype-sleep-watch.service || ! -e "$FIXTURE_ROOT/unready" ]] ;;\n'
             '  show) printf "1\n" ;;\n'
             "esac",
@@ -119,13 +117,16 @@ class RuntimeTests(RuntimeFixture):
                 'printf "%s\n" "$holder" > "$XDG_RUNTIME_DIR/caffeine_pid"\n'
                 'wait_for "$ready"\n'
                 'touch "$XDG_RUNTIME_DIR/caffeine_state"\n'
+                'checked="$XDG_RUNTIME_DIR/caffeine-legacy-checked"\n'
                 "control caffeine status\n"
-                '[[ -e "$XDG_RUNTIME_DIR/caffeine_pid" ]]\n'
+                '[[ -e "$XDG_RUNTIME_DIR/caffeine_pid" && ! -e "$checked" ]]\n'
                 'rm "$XDG_RUNTIME_DIR/caffeine_pid" "$XDG_RUNTIME_DIR/caffeine_state"\n'
                 "control caffeine status\n"
                 "control caffeine toggle\n"
                 '[[ ! -e "$XDG_RUNTIME_DIR/caffeine_pid" ]]\n'
-                'wait "$holder" || :',
+                'wait "$holder" || :\n'
+                "control caffeine status\n"
+                '[[ -e "$checked" ]]',
             )
             kind, reader = self.bus.inhibitors.get(timeout=3)
             with reader:
@@ -135,7 +136,7 @@ class RuntimeTests(RuntimeFixture):
             result = running.result(timeout=4)
         self.assertEqual(
             [json.loads(line)["class"] for line in result.stdout.splitlines()],
-            ["activated", "activated", "deactivated"],
+            ["activated", "activated", "deactivated", "deactivated"],
         )
 
     def test_status_binary_reports_and_stops_holder_started_by_hype_control(self):
@@ -173,6 +174,10 @@ class RuntimeTests(RuntimeFixture):
 
     def test_volume_waits_for_inflight_update(self):
         path = self.runtime / "hype-volume-control.lock"
+        pulse = socket.socket(socket.AF_UNIX)
+        self.addCleanup(pulse.close)
+        pulse.bind(str(self.root / "pulse"))
+        pulse.listen()
         with ThreadPoolExecutor(max_workers=1) as worker:
             with path.open("w") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
@@ -180,7 +185,7 @@ class RuntimeTests(RuntimeFixture):
                     self.control,
                     "volume",
                     "up",
-                    extra_env={"PULSE_SERVER": f"unix:{self.root}/absent-pulse"},
+                    extra_env={"PULSE_SERVER": f"unix:{self.root}/pulse"},
                 )
                 deadline = time.monotonic() + 5
                 while not self.opened_elsewhere(path):
@@ -189,7 +194,12 @@ class RuntimeTests(RuntimeFixture):
                     time.sleep(0.01)
                 with self.assertRaises(TimeoutError):
                     running.result(timeout=0.25)
-            self.assertTrue(running.result(timeout=5).stderr)
+                pulse.setblocking(False)
+                with self.assertRaises(BlockingIOError):
+                    pulse.accept()
+            pulse.settimeout(5)
+            pulse.accept()[0].close()
+            self.assertNotIn("still running", running.result(timeout=5).stderr)
 
     def test_audio_rejects_unknown_actions(self):
         for args in (("volume", "bogus"), ("mic", "up")):
@@ -443,6 +453,10 @@ class RuntimeTests(RuntimeFixture):
             "GLib.MainLoop().run()'",
         )
         self.mock("makoctl", 'printf "makoctl %s\\n" "$*" >> "$FIXTURE_LOG"')
+        self.mock(
+            "dbus-update-activation-environment",
+            'printf "env %s\\n" "$*" >> "$FIXTURE_LOG"',
+        )
         polkit = Path("/usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1")
         if polkit.exists():
             self.mock("polkit-agent", 'printf "polkit\\n" >> "$FIXTURE_LOG"')
@@ -496,6 +510,7 @@ class RuntimeTests(RuntimeFixture):
         log = self.log.read_text()
         for call in (
             "makoctl reload",
+            "env --systemd WAYLAND_DISPLAY",
             "systemctl --user restart hypridle.service",
             "systemctl --user restart hype-sleep-watch.service",
             "systemctl --user start hype-clipboard-watch.service",
@@ -657,30 +672,6 @@ class RuntimeTests(RuntimeFixture):
         result = self.control("menu-toggle", "cat", input_text="stdin kept\n")
         self.assertEqual(result.stdout, "stdin kept\n")
         self.control("menu-toggle", "sh", "-c", "exit 7", status=7)
-
-    def test_password_prompt_preserves_stdout_and_cancellation_contract(self):
-        result = self.gui_control(
-            "password-prompt",
-            "-p",
-            "Fixture password",
-            title="Fixture password",
-            text="two words & literal $",
-            keys=["Return"],
-        )
-        self.assertEqual(result.stdout, "two words & literal $\n")
-        result = self.gui_control(
-            "password-prompt",
-            "--prompt=Fixture password",
-            title="Fixture password",
-            keys=["Escape"],
-            status=1,
-        )
-        self.assertEqual(result.stdout, "")
-
-    def test_password_prompt_rejects_invalid_arguments_without_showing_ui(self):
-        result = self.control("password-prompt", "--unknown", status=1)
-        self.assertIn("Usage:", result.stderr)
-        self.assertEqual(result.stdout, "")
 
     def desktop_entry(self, name, fields):
         applications = self.home / ".local/share/applications"

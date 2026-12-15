@@ -15,7 +15,7 @@ async fn run(args: &[String]) -> Result<()> {
         "brightness" | "volume" | "mic" | "power-profile" | "auto-power-profile" => {
             controls::run_headless(command, rest).await
         }
-        "caffeine" => caffeine::run(command, rest).await,
+        "caffeine" => caffeine::run(rest).await,
         "prepare-sleep" if rest == ["--watch"] => session::watch_sleep().await,
         "media" => media::run(rest).await,
         "stealth-indicator" if rest.is_empty() => helpers::stealth_indicator().await,

@@ -1,5 +1,5 @@
 use crate::{
-    Result,
+    Context, Result,
     bus::{self, LOGIN, LOGIN_MANAGER, LOGIN_PATH},
     err, notify, runtime, scope,
 };
@@ -23,14 +23,6 @@ struct Holder {
     token: String,
 }
 
-fn parse_starttime(stat: &str) -> Option<u64> {
-    stat.rsplit_once(") ")?
-        .1
-        .split_whitespace()
-        .nth(19)?
-        .parse()
-        .ok()
-}
 fn valid_token(token: &str) -> bool {
     !token.is_empty()
         && token.len() <= 128
@@ -121,24 +113,19 @@ fn ready_path(dir: &Path, token: &str) -> PathBuf {
     dir.join(format!("caffeine-ready.{token}"))
 }
 
-fn legacy_holders(dir: &Path) -> Result<Vec<(u32, PathBuf)>> {
-    let mut holders = Vec::new();
-    // An earlier build could erase the PID file while the legacy inhibitor remained open.
-    for entry in fs::read_dir("/proc")?.flatten() {
-        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
-            continue;
-        };
-        if fs::read_to_string(entry.path().join("comm"))
-            .is_ok_and(|name| name.trim_end() == "systemd-inhibit")
-            && let Some(readiness) = legacy_holder(pid, dir)
-        {
-            holders.push((pid, readiness));
-        }
+fn legacy_holders(dir: &Path) -> Vec<(u32, PathBuf)> {
+    let checked = dir.join("caffeine-legacy-checked");
+    if checked.exists() {
+        return Vec::new();
     }
-    Ok(holders)
-}
-fn process_start(pid: u32) -> Option<u64> {
-    parse_starttime(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+    // An earlier build could erase the PID file while the legacy inhibitor remained open.
+    let holders: Vec<_> = runtime::named_processes("systemd-inhibit")
+        .filter_map(|pid| Some((pid as u32, legacy_holder(pid as u32, dir)?)))
+        .collect();
+    if holders.is_empty() {
+        let _ = runtime::atomic_write(&checked, b"");
+    }
+    holders
 }
 fn holder_binary(exe: &Path) -> PathBuf {
     exe.with_file_name("hype-status")
@@ -167,7 +154,7 @@ fn running_holder(proc: &Path) -> Option<Holder> {
     let token = std::str::from_utf8(token).ok().filter(|t| valid_token(t))?;
     Some(Holder {
         pid,
-        start: parse_starttime(&fs::read_to_string(proc.join("stat")).ok()?)?,
+        start: runtime::parse_start_time(&fs::read_to_string(proc.join("stat")).ok()?)?,
         token: token.into(),
     })
 }
@@ -175,11 +162,8 @@ fn holder_matches(holder: &Holder) -> bool {
     running_holder(&Path::new("/proc").join(holder.pid.to_string())).as_ref() == Some(holder)
 }
 fn running_holders() -> Vec<Holder> {
-    fs::read_dir("/proc")
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| running_holder(&entry.path()))
+    runtime::pids()
+        .filter_map(|pid| running_holder(&Path::new("/proc").join(pid.to_string())))
         .collect()
 }
 fn acquired(dir: &Path, holder: &Holder) -> bool {
@@ -205,14 +189,9 @@ fn remove(path: impl AsRef<Path>) {
 }
 
 async fn released(timeout: Duration) -> Result<bool> {
-    let deadline = Instant::now() + timeout;
-    while runtime::lock("caffeine-holder.lock", Duration::ZERO)?.is_none() {
-        if Instant::now() >= deadline {
-            return Ok(false);
-        }
-        glib::timeout_future(Duration::from_millis(20)).await;
-    }
-    Ok(true)
+    Ok(runtime::lock_async("caffeine-holder.lock", timeout)
+        .await?
+        .is_some())
 }
 
 async fn stop(dir: &Path) -> Result<()> {
@@ -229,7 +208,7 @@ async fn stop(dir: &Path) -> Result<()> {
     {
         remove(ready_path(dir, &holder.token));
     }
-    for (pid, readiness) in legacy_holders(dir)? {
+    for (pid, readiness) in legacy_holders(dir) {
         if let Some(process) = runtime::Process::open(pid)?
             && legacy_holder(pid, dir).as_ref() == Some(&readiness)
         {
@@ -252,12 +231,14 @@ async fn start(dir: &Path) -> Result<()> {
     stop(dir).await?;
     let token = format!("{}-{:016x}", std::process::id(), rand::random::<u64>());
     let ready = ready_path(dir, &token);
-    let mut child = Command::new(holder_binary(&std::env::current_exe()?))
+    let holder = holder_binary(&std::env::current_exe()?);
+    let mut child = Command::new(&holder)
         .args(["caffeine", "hold", &token])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()?;
+        .spawn()
+        .context(holder.display())?;
     scope::adopt_in(child.id(), "caffeine", scope::Slice::Session).await;
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
@@ -340,7 +321,7 @@ async fn hold(dir: &Path, token: &str) -> Result<()> {
     .await?;
     let holder = Holder {
         pid: std::process::id(),
-        start: process_start(std::process::id())
+        start: runtime::start_time(std::process::id())
             .ok_or_else(|| err("Could not identify caffeine holder"))?,
         token: token.into(),
     };
@@ -369,7 +350,7 @@ async fn hold(dir: &Path, token: &str) -> Result<()> {
             remove(dir.join("caffeine_state"));
         }
     }
-    let _ = runtime::signal_waybar(15);
+    let _ = runtime::signal_waybar(runtime::WAYBAR_CAFFEINE);
     Ok(())
 }
 
@@ -384,7 +365,7 @@ fn print_status(active: bool) {
     );
 }
 
-pub async fn run(_command: &str, args: &[String]) -> Result<()> {
+pub async fn run(args: &[String]) -> Result<()> {
     let action = args.first().map(String::as_str).unwrap_or("status");
     let dir = runtime::dir()?;
     if action == "hold" {
@@ -401,7 +382,7 @@ pub async fn run(_command: &str, args: &[String]) -> Result<()> {
     };
     if action == "stop" {
         stop(&dir).await?;
-        let _ = runtime::signal_waybar(15);
+        let _ = runtime::signal_waybar(runtime::WAYBAR_CAFFEINE);
         return Ok(());
     }
     let current = read_holder(&dir);
@@ -413,7 +394,7 @@ pub async fn run(_command: &str, args: &[String]) -> Result<()> {
                 == Some(holder.token.as_str())
                 && acquired(&dir, holder)
         })
-        || legacy_holders(&dir)?
+        || legacy_holders(&dir)
             .iter()
             .any(|(_, ready)| fs::metadata(ready).is_ok_and(|m| m.is_file() && m.len() > 0));
     if action == "toggle" {
@@ -443,7 +424,7 @@ pub async fn run(_command: &str, args: &[String]) -> Result<()> {
             };
             let _ = notify::send(2002, title, body, None, "device").await;
         }
-        let _ = runtime::signal_waybar(15);
+        let _ = runtime::signal_waybar(runtime::WAYBAR_CAFFEINE);
     }
     print_status(active);
     Ok(())
@@ -452,13 +433,6 @@ pub async fn run(_command: &str, args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn proc_starttime_handles_parentheses_and_spaces_in_process_name() {
-        let stat = "123 (a tricky ) process) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 991 0";
-        assert_eq!(parse_starttime(stat), Some(991));
-        assert_eq!(parse_starttime("123 bad"), None);
-        assert_eq!(parse_starttime("123 (bad) S"), None);
-    }
     #[test]
     fn holder_tokens_cannot_escape_runtime_directory() {
         assert!(valid_token("1234-456-abc"));
@@ -515,7 +489,7 @@ mod tests {
             .unwrap();
         let holder = Holder {
             pid: child.id(),
-            start: process_start(child.id()).unwrap(),
+            start: runtime::start_time(child.id()).unwrap(),
             token: "tok-1".into(),
         };
         let matched = (0..200).any(|_| {
