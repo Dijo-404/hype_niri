@@ -144,7 +144,13 @@ async fn show(window: &gtk::ApplicationWindow, focus: &impl IsA<gtk::Widget>) {
     window.destroy();
     // Free the bus name for later hotkeys; with no window left, run just shuts down and unregisters.
     if let Some(application) = APPLICATION.with(|slot| slot.borrow_mut().take()) {
-        application.run_with_args::<&str>(&[]);
+        let (done, released) = oneshot::channel();
+        // run iterates the main loop, which aborts the process if done inside this polled future.
+        glib::idle_add_local_once(move || {
+            application.run_with_args::<&str>(&[]);
+            let _ = done.send(());
+        });
+        let _ = released.await;
     }
 }
 
@@ -894,8 +900,13 @@ mod tests {
     #[ignore = "requires an isolated session bus and Wayland compositor"]
     fn gtk4_wallpaper_preview_loads_inside_the_control_event_loop() {
         let fixture = tempfile::tempdir().unwrap();
-        let image = fixture.path().join("preview.png");
-        image::RgbImage::new(2, 2).save(&image).unwrap();
+        let choices: Vec<(String, PathBuf)> = (0..12)
+            .map(|index| {
+                let image = fixture.path().join(format!("{index}.png"));
+                image::RgbImage::new(64, 64).save(&image).unwrap();
+                (format!("Wallpaper {index}"), image)
+            })
+            .collect();
         interact(|window| {
             let children = widgets(window.upcast_ref());
             let search = children
@@ -914,9 +925,10 @@ mod tests {
             }
             glib::timeout_add_local_once(std::time::Duration::from_secs(5), move || window.close());
         });
-        let choices = [("Wallpaper fixture".into(), image)];
+        // Closing while other previews still load must not abort the process.
         let result = glib::MainContext::default()
             .block_on(images_lazy("Wallpaper", &choices, |image| {
+                std::thread::sleep(std::time::Duration::from_millis(2));
                 Some(image.to_owned())
             }))
             .unwrap();
