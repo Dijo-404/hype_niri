@@ -414,6 +414,7 @@ mod tests {
         install_fails: bool,
         verification_fails: bool,
         yay_available: bool,
+        unattended: bool,
         answers: RefCell<VecDeque<String>>,
     }
     impl Runner for Fake {
@@ -471,6 +472,9 @@ mod tests {
         fn available(&self, command: &str) -> bool {
             command != "yay" || self.yay_available
         }
+        fn unattended(&self) -> bool {
+            self.unattended
+        }
     }
     fn fixture(
         metadata_fails: bool,
@@ -504,6 +508,7 @@ mod tests {
                 install_fails,
                 verification_fails,
                 yay_available: true,
+                unattended: false,
                 answers: RefCell::default(),
             }),
         };
@@ -539,6 +544,7 @@ mod tests {
             install_fails: false,
             verification_fails: false,
             yay_available: false,
+            unattended: false,
             answers: RefCell::new(["n".into()].into()),
         });
         installer.install_packages().unwrap();
@@ -569,6 +575,7 @@ mod tests {
             install_fails: false,
             verification_fails: false,
             yay_available: true,
+            unattended: false,
             answers: RefCell::new(["custom".into(), "1".into()].into()),
         });
         installer.install_packages().unwrap();
@@ -604,6 +611,7 @@ mod tests {
             install_fails: false,
             verification_fails: false,
             yay_available: true,
+            unattended: false,
             answers: RefCell::new([String::new()].into()),
         });
         installer.install_packages().unwrap();
@@ -635,6 +643,7 @@ mod tests {
             install_fails: false,
             verification_fails: false,
             yay_available: false,
+            unattended: false,
             answers: RefCell::new(["y".into()].into()),
         });
         assert!(
@@ -705,6 +714,26 @@ mod tests {
         assert_eq!(
             calls.last().unwrap(),
             "pacman -T official foreign provider missing"
+        );
+    }
+    #[test]
+    fn unattended_repository_install_answers_pacman_prompts() {
+        let (_root, mut installer, calls) = fixture(false, false, false);
+        installer.runner = Box::new(Fake {
+            calls: calls.clone(),
+            metadata_fails: false,
+            install_fails: false,
+            verification_fails: false,
+            yay_available: true,
+            unattended: true,
+            answers: RefCell::default(),
+        });
+        installer.install_packages().unwrap();
+        assert!(
+            calls
+                .borrow()
+                .iter()
+                .any(|c| c == "sudo pacman -S --needed --noconfirm official")
         );
     }
     #[test]
