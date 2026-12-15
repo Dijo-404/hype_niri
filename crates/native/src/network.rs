@@ -1,4 +1,8 @@
-use crate::{Result, bus, dialog, err, notify, runtime};
+use crate::{
+    Result,
+    bus::{self, Properties},
+    dialog, err, notify, runtime,
+};
 use gtk::{gio, glib, prelude::*};
 use std::{
     cell::Cell,
@@ -11,11 +15,30 @@ use std::{
 pub const NM: &str = "org.freedesktop.NetworkManager";
 pub const ROOT: &str = "/org/freedesktop/NetworkManager";
 pub const SETTINGS: &str = "/org/freedesktop/NetworkManager/Settings";
-pub type Properties = HashMap<String, glib::Variant>;
+const SETTINGS_INTERFACE: &str = "org.freedesktop.NetworkManager.Settings";
+const CONNECTION: &str = "org.freedesktop.NetworkManager.Settings.Connection";
+const ACTIVE: &str = "org.freedesktop.NetworkManager.Connection.Active";
+const DEVICE: &str = "org.freedesktop.NetworkManager.Device";
+const WIRELESS: &str = "org.freedesktop.NetworkManager.Device.Wireless";
+const ACTIVATED: u32 = 2;
+const DEACTIVATING: u32 = 3;
+const DEACTIVATED: u32 = 4;
+const DEVICE_WIFI: u32 = 2;
+const CAP_AP: u32 = 0x40;
+const CAP_5GHZ: u32 = 0x400;
 pub type Settings = HashMap<String, Properties>;
 pub type ObjectPath = glib::variant::ObjectPath;
 pub fn path(value: &str) -> Result<ObjectPath> {
     Ok(ObjectPath::try_from(value)?)
+}
+// NetworkManager drops an active connection object as soon as it deactivates.
+fn vanished(error: &(dyn std::error::Error + 'static)) -> bool {
+    matches!(
+        bus::remote_error(error).as_deref(),
+        Some(
+            "org.freedesktop.DBus.Error.UnknownObject" | "org.freedesktop.DBus.Error.UnknownMethod"
+        )
+    )
 }
 pub struct Manager {
     pub connection: gio::DBusConnection,
@@ -33,7 +56,21 @@ impl Manager {
         method: &str,
         args: Option<&glib::Variant>,
     ) -> Result<glib::Variant> {
-        bus::call(&self.connection, NM, object, interface, method, args, 5000).await
+        // Settings writes and secrets wait while polkit asks for a password.
+        let timeout = match method {
+            "AddConnection" | "Update" | "UpdateUnsaved" | "GetSecrets" => 120_000,
+            _ => 5000,
+        };
+        bus::call(
+            &self.connection,
+            NM,
+            object,
+            interface,
+            method,
+            args,
+            timeout,
+        )
+        .await
     }
     pub async fn property<T: glib::variant::FromVariant>(
         &self,
@@ -44,28 +81,23 @@ impl Manager {
         bus::property(&self.connection, NM, object, interface, key).await
     }
     pub async fn profiles(&self) -> Result<Vec<ObjectPath>> {
-        self.call(SETTINGS, &format!("{NM}.Settings"), "ListConnections", None)
+        self.call(SETTINGS, SETTINGS_INTERFACE, "ListConnections", None)
             .await?
             .get::<(Vec<ObjectPath>,)>()
             .map(|v| v.0)
             .ok_or_else(|| err("Invalid NetworkManager profile list"))
     }
     pub async fn settings(&self, object: &str) -> Result<Settings> {
-        self.call(
-            object,
-            &format!("{NM}.Settings.Connection"),
-            "GetSettings",
-            None,
-        )
-        .await?
-        .get::<(Settings,)>()
-        .map(|v| v.0)
-        .ok_or_else(|| err("Invalid NetworkManager settings"))
+        self.call(object, CONNECTION, "GetSettings", None)
+            .await?
+            .get::<(Settings,)>()
+            .map(|v| v.0)
+            .ok_or_else(|| err("Invalid NetworkManager settings"))
     }
     pub async fn update(&self, object: &str, settings: &Settings, temporary: bool) -> Result<()> {
         self.call(
             object,
-            &format!("{NM}.Settings.Connection"),
+            CONNECTION,
             if temporary { "UpdateUnsaved" } else { "Update" },
             Some(&(settings.clone(),).to_variant()),
         )
@@ -76,7 +108,7 @@ impl Manager {
         let reply = self
             .call(
                 SETTINGS,
-                &format!("{NM}.Settings"),
+                SETTINGS_INTERFACE,
                 if temporary {
                     "AddConnectionUnsaved"
                 } else {
@@ -90,7 +122,7 @@ impl Manager {
             .map(|v| v.0)
             .ok_or_else(|| err("Invalid new connection path"))
     }
-    pub async fn devices(&self) -> Result<Vec<ObjectPath>> {
+    async fn devices(&self) -> Result<Vec<ObjectPath>> {
         self.call(ROOT, NM, "GetDevices", None)
             .await?
             .get::<(Vec<ObjectPath>,)>()
@@ -126,17 +158,9 @@ impl Manager {
         .await?;
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
-            match self
-                .property::<u32>(active, &format!("{NM}.Connection.Active"), "State")
-                .await
-            {
-                Ok(4) => return Ok(()),
-                Err(error)
-                    if error.to_string().contains("UnknownObject")
-                        || error.to_string().contains("UnknownMethod") =>
-                {
-                    return Ok(());
-                }
+            match self.property::<u32>(active, ACTIVE, "State").await {
+                Ok(DEACTIVATED) => return Ok(()),
+                Err(error) if vanished(&*error) => return Ok(()),
                 Err(error) => return Err(error),
                 _ => {}
             }
@@ -149,12 +173,9 @@ impl Manager {
     pub async fn wait_active(&self, active: &str, timeout: Duration) -> Result<()> {
         let deadline = Instant::now() + timeout;
         loop {
-            match self
-                .property::<u32>(active, &format!("{NM}.Connection.Active"), "State")
-                .await
-            {
-                Ok(2) => return Ok(()),
-                Ok(3 | 4) => return Err(err("Network activation failed")),
+            match self.property::<u32>(active, ACTIVE, "State").await {
+                Ok(ACTIVATED) => return Ok(()),
+                Ok(DEACTIVATING | DEACTIVATED) => return Err(err("Network activation failed")),
                 Err(e) => return Err(e),
                 _ => {}
             }
@@ -165,22 +186,31 @@ impl Manager {
         }
     }
     pub async fn delete(&self, profile: &str) -> Result<()> {
-        self.call(
-            profile,
-            &format!("{NM}.Settings.Connection"),
-            "Delete",
-            None,
-        )
-        .await?;
+        self.call(profile, CONNECTION, "Delete", None).await?;
         Ok(())
     }
     pub async fn by_uuid(&self, uuid: &str) -> Result<Option<ObjectPath>> {
-        for object in self.profiles().await? {
-            if text(&self.settings(object.as_str()).await?, "connection", "uuid") == Some(uuid) {
-                return Ok(Some(object));
+        match self
+            .call(
+                SETTINGS,
+                SETTINGS_INTERFACE,
+                "GetConnectionByUuid",
+                Some(&(uuid,).to_variant()),
+            )
+            .await
+        {
+            Ok(reply) => reply
+                .get::<(ObjectPath,)>()
+                .map(|v| Some(v.0))
+                .ok_or_else(|| err("Invalid NetworkManager profile path")),
+            Err(error)
+                if bus::remote_error(&*error).as_deref()
+                    == Some("org.freedesktop.NetworkManager.Settings.InvalidConnection") =>
+            {
+                Ok(None)
             }
+            Err(error) => Err(error),
         }
-        Ok(None)
     }
 }
 pub fn text<'a>(settings: &'a Settings, section: &str, key: &str) -> Option<&'a str> {
@@ -192,11 +222,24 @@ fn set<T: glib::variant::ToVariant>(settings: &mut Settings, section: &str, key:
         .or_default()
         .insert(key.into(), value.to_variant());
 }
-pub fn valid_password(password: &str) -> bool {
+fn valid_password(password: &str) -> bool {
     (password.len() >= 8
         && password.len() <= 63
         && password.bytes().all(|b| (0x20..=0x7e).contains(&b)))
         || (password.len() == 64 && password.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+fn channel(settings: &Settings, band: &str) -> u32 {
+    match settings
+        .get("802-11-wireless")
+        .and_then(|p| p.get("channel"))
+        .and_then(|v| v.get::<u32>())
+    {
+        Some(channel) if channel > 0 && text(settings, "802-11-wireless", "band") == Some(band) => {
+            channel
+        }
+        _ if band == "bg" => 1,
+        _ => 36,
+    }
 }
 fn secure_hotspot(settings: &mut Settings, band: &str, channel: u32) {
     set(settings, "802-11-wireless", "band", band);
@@ -238,15 +281,13 @@ async fn profile(manager: &Manager) -> Result<Option<(ObjectPath, Settings)>> {
 async fn active(manager: &Manager, profile: &str) -> Result<Option<ObjectPath>> {
     let list: Vec<ObjectPath> = manager.property(ROOT, NM, "ActiveConnections").await?;
     for item in list {
-        let connection: ObjectPath = manager
-            .property(
-                item.as_str(),
-                &format!("{NM}.Connection.Active"),
-                "Connection",
-            )
-            .await?;
-        if connection.as_str() == profile {
-            return Ok(Some(item));
+        match manager
+            .property::<ObjectPath>(item.as_str(), ACTIVE, "Connection")
+            .await
+        {
+            Ok(connection) if connection.as_str() == profile => return Ok(Some(item)),
+            Err(error) if !vanished(&*error) => return Err(error),
+            _ => {}
         }
     }
     Ok(None)
@@ -255,28 +296,24 @@ async fn adapter(manager: &Manager, preferred: Option<&str>) -> Result<(ObjectPa
     for device in manager.devices().await? {
         if let Some(name) = preferred
             && manager
-                .property::<String>(device.as_str(), &format!("{NM}.Device"), "Interface")
+                .property::<String>(device.as_str(), DEVICE, "Interface")
                 .await?
                 != name
         {
             continue;
         }
         if manager
-            .property::<u32>(device.as_str(), &format!("{NM}.Device"), "DeviceType")
+            .property::<u32>(device.as_str(), DEVICE, "DeviceType")
             .await?
-            != 2
+            != DEVICE_WIFI
         {
             continue;
         }
         let capabilities: u32 = manager
-            .property(
-                device.as_str(),
-                &format!("{NM}.Device.Wireless"),
-                "WirelessCapabilities",
-            )
+            .property(device.as_str(), WIRELESS, "WirelessCapabilities")
             .await?;
-        if capabilities & 0x40 != 0 {
-            return Ok((device, capabilities & 0x400 != 0));
+        if capabilities & CAP_AP != 0 {
+            return Ok((device, capabilities & CAP_5GHZ != 0));
         }
     }
     Err(err("No Wi-Fi adapter supports hotspot mode."))
@@ -296,7 +333,7 @@ async fn start(manager: &Manager) -> Result<()> {
         set(&mut settings, "connection", "type", "802-11-wireless");
         set(&mut settings, "connection", "autoconnect", false);
         let interface: String = manager
-            .property(device.as_str(), &format!("{NM}.Device"), "Interface")
+            .property(device.as_str(), DEVICE, "Interface")
             .await?;
         set(&mut settings, "connection", "interface-name", interface);
         set(
@@ -328,16 +365,7 @@ async fn start(manager: &Manager) -> Result<()> {
     } else {
         "bg"
     };
-    let channel = if band == "bg" {
-        settings
-            .get("802-11-wireless")
-            .and_then(|p| p.get("channel"))
-            .and_then(|v| v.get::<u32>())
-            .filter(|v| *v > 0)
-            .unwrap_or(1)
-    } else {
-        36
-    };
+    let channel = channel(&settings, band);
     let old = settings.to_variant();
     secure_hotspot(&mut settings, band, channel);
     let changed = settings.to_variant() != old;
@@ -350,16 +378,11 @@ async fn start(manager: &Manager) -> Result<()> {
     if active(manager, object.as_str()).await?.is_some() {
         return Ok(());
     }
-    let first = manager.activate(object.as_str(), device.as_str()).await;
-    let result = match first {
-        Ok(ref active) => {
-            manager
-                .wait_active(active.as_str(), Duration::from_secs(35))
-                .await
-        }
-        Err(e) => Err(e),
-    };
-    if let Err(error) = result {
+    let connection = manager.activate(object.as_str(), device.as_str()).await?;
+    if let Err(error) = manager
+        .wait_active(connection.as_str(), Duration::from_secs(35))
+        .await
+    {
         if band != "a" {
             return Err(error);
         }
@@ -367,14 +390,14 @@ async fn start(manager: &Manager) -> Result<()> {
             manager.deactivate(active.as_str()).await?;
         }
         secure_hotspot(&mut settings, "bg", 1);
-        manager.update(object.as_str(), &settings, false).await?;
+        manager.update(object.as_str(), &settings, true).await?;
         let active = manager.activate(object.as_str(), device.as_str()).await?;
         manager
             .wait_active(active.as_str(), Duration::from_secs(35))
             .await?;
     }
     let _ = notify::send(
-        0,
+        2005,
         "Hotspot started",
         "Right-click the hotspot button to show credentials or edit the network.",
         None,
@@ -388,7 +411,7 @@ async fn stop(manager: &Manager) -> Result<()> {
         && let Some(active) = active(manager, object.as_str()).await?
     {
         manager.deactivate(active.as_str()).await?;
-        let _ = notify::send(0, "Hotspot stopped", "", None, "hotspot").await;
+        let _ = notify::send(2005, "Hotspot stopped", "", None, "hotspot").await;
     }
     Ok(())
 }
@@ -402,7 +425,7 @@ async fn credentials(manager: &Manager) -> Result<()> {
     let secrets = manager
         .call(
             object.as_str(),
-            &format!("{NM}.Settings.Connection"),
+            CONNECTION,
             "GetSecrets",
             Some(&("802-11-wireless-security",).to_variant()),
         )
@@ -433,18 +456,13 @@ async fn password(manager: &Manager) -> Result<()> {
         return Err(err("Use 8–63 ASCII characters or 64 hexadecimal digits."));
     }
     set(&mut settings, "802-11-wireless-security", "psk", password);
-    manager
-        .update(object.as_str(), &settings, false)
-        .await
-        .map_err(|_| {
-            err("Could not save the hotspot password. Check NetworkManager permissions.")
-        })?;
+    manager.update(object.as_str(), &settings, false).await?;
     if let Some(connection) = active(manager, object.as_str()).await? {
         manager.deactivate(connection.as_str()).await?;
         start(manager).await?;
     }
     let _ = notify::send(
-        0,
+        2005,
         "Hotspot password changed",
         "Reconnect your devices using the new password.",
         None,
@@ -492,26 +510,10 @@ async fn watch(manager: Manager) -> Result<()> {
     let profiles_dirty = Rc::new(Cell::new(true));
     let mut subscriptions = Vec::new();
     for (interface, member, path) in [
-        (
-            "org.freedesktop.NetworkManager.Settings",
-            "NewConnection",
-            Some(SETTINGS),
-        ),
-        (
-            "org.freedesktop.NetworkManager.Settings",
-            "ConnectionRemoved",
-            Some(SETTINGS),
-        ),
-        (
-            "org.freedesktop.NetworkManager.Settings.Connection",
-            "Updated",
-            None,
-        ),
-        (
-            "org.freedesktop.NetworkManager.Settings.Connection",
-            "Removed",
-            None,
-        ),
+        (SETTINGS_INTERFACE, "NewConnection", Some(SETTINGS)),
+        (SETTINGS_INTERFACE, "ConnectionRemoved", Some(SETTINGS)),
+        (CONNECTION, "Updated", None),
+        (CONNECTION, "Removed", None),
     ] {
         let profiles_dirty = profiles_dirty.clone();
         let pending = pending.clone();
@@ -593,7 +595,7 @@ async fn watch(manager: Manager) -> Result<()> {
                 previous = Some(output);
             }
             if retry {
-                glib::timeout_future(Duration::from_secs(5)).await;
+                let _ = glib::future_with_timeout(Duration::from_secs(5), event.future()).await;
             } else if !connection.is_closed() {
                 event.future().await;
             }
@@ -611,9 +613,6 @@ pub async fn watch_status() -> Result<()> {
 
 pub async fn run(_command: &str, args: &[String]) -> Result<()> {
     let mut action = args.first().map(String::as_str).unwrap_or("status");
-    if action == "watch" {
-        return watch_status().await;
-    }
     if action == "status" {
         let status = match Manager::new().await {
             Ok(manager) => status(&manager).await,
@@ -671,10 +670,7 @@ pub async fn run(_command: &str, args: &[String]) -> Result<()> {
                     .spawn()?;
                 crate::scope::adopt(editor.id(), "nm-connection-editor").await;
             }
-            _ => return Err(err("Usage: hype-control hotspot {status|watch|menu|toggle|start|stop|credentials|password|edit}")),
-        }
-        if matches!(action, "start" | "stop" | "toggle") {
-            let _ = runtime::signal_waybar(17);
+            _ => return Err(err("Usage: hype-control hotspot {status|menu|toggle|start|stop|credentials|password|edit}")),
         }
         Ok(())
     }
@@ -712,5 +708,31 @@ mod tests {
             s["802-11-wireless-security"]["proto"].get::<Vec<String>>(),
             Some(vec!["rsn".into()])
         );
+    }
+    #[test]
+    fn hotspot_keeps_a_saved_channel_only_on_its_own_band() {
+        let mut s = Settings::new();
+        assert_eq!((channel(&s, "a"), channel(&s, "bg")), (36, 1));
+        set(&mut s, "802-11-wireless", "band", "a");
+        set(&mut s, "802-11-wireless", "channel", 149_u32);
+        assert_eq!((channel(&s, "a"), channel(&s, "bg")), (149, 1));
+        set(&mut s, "802-11-wireless", "band", "bg");
+        set(&mut s, "802-11-wireless", "channel", 6_u32);
+        assert_eq!((channel(&s, "a"), channel(&s, "bg")), (36, 6));
+        set(&mut s, "802-11-wireless", "channel", 0_u32);
+        assert_eq!(channel(&s, "bg"), 1);
+    }
+    #[test]
+    fn only_missing_objects_count_as_vanished() {
+        for (name, gone) in [
+            ("org.freedesktop.DBus.Error.UnknownObject", true),
+            ("org.freedesktop.DBus.Error.UnknownMethod", true),
+            ("org.freedesktop.DBus.Error.AccessDenied", false),
+        ] {
+            let error: Box<dyn std::error::Error> =
+                gio::DBusError::new_for_dbus_error(name, "gone").into();
+            assert_eq!(vanished(&*error), gone);
+        }
+        assert!(!vanished(&*err("UnknownObject")));
     }
 }

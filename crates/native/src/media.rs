@@ -1,14 +1,16 @@
 //! Media-key control over MPRIS, without a playerctl subprocess.
-use crate::{Result, bus, err};
+use crate::{
+    Result,
+    bus::{self, Properties},
+    err,
+};
 use gtk::{glib, prelude::*};
-use std::collections::HashMap;
 
 #[path = "mpris.rs"]
 mod mpris;
 
 const PLAYER: &str = "org.mpris.MediaPlayer2.Player";
 const PATH: &str = "/org/mpris/MediaPlayer2";
-type Properties = HashMap<String, glib::Variant>;
 
 pub async fn run(args: &[String]) -> Result<()> {
     let method = match args {
@@ -36,20 +38,31 @@ pub async fn run(args: &[String]) -> Result<()> {
         .filter(|name| name.starts_with("org.mpris.MediaPlayer2."))
         .collect();
     names.sort();
+    // Ask every player at once so one hung player costs its timeout only once.
+    let replies: Vec<_> = names
+        .into_iter()
+        .take(64)
+        .map(|name| {
+            let connection = connection.clone();
+            glib::spawn_future_local(async move {
+                let reply = bus::call(
+                    &connection,
+                    &name,
+                    PATH,
+                    "org.freedesktop.DBus.Properties",
+                    "GetAll",
+                    Some(&(PLAYER,).to_variant()),
+                    1000,
+                )
+                .await;
+                (name, reply)
+            })
+        })
+        .collect();
     let mut candidates = Vec::new();
-    for name in names.into_iter().take(64) {
+    for reply in replies {
         // A player may quit between discovery, property reads and the final action.
-        let Ok(reply) = bus::call(
-            &connection,
-            &name,
-            PATH,
-            "org.freedesktop.DBus.Properties",
-            "GetAll",
-            Some(&(PLAYER,).to_variant()),
-            1000,
-        )
-        .await
-        else {
+        let Ok((name, Ok(reply))) = reply.await else {
             continue;
         };
         if let Some((properties,)) = reply.get::<(Properties,)>()

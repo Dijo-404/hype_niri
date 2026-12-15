@@ -1697,7 +1697,7 @@ mod tests {
             client.set_exit_on_close(false);
             let xml = gio::DBusNodeInfo::for_xml(r#"<node>
               <interface name="org.freedesktop.NetworkManager.Settings">
-                <method name="ListConnections"><arg type="ao" direction="out"/></method>
+                <method name="GetConnectionByUuid"><arg type="s" direction="in"/><arg type="o" direction="out"/></method>
               </interface>
               <interface name="org.freedesktop.NetworkManager.Settings.Connection">
                 <method name="GetSettings"><arg type="a{sa{sv}}" direction="out"/></method>
@@ -1736,6 +1736,7 @@ mod tests {
             let activation_fails = Rc::new(Cell::new(false));
             let unexpected = Rc::new(RefCell::new(Vec::<String>::new()));
             let mut registrations = Vec::new();
+            let unknown = unexpected.clone();
             registrations.push(
                 server
                     .register_object(
@@ -1743,9 +1744,13 @@ mod tests {
                         &xml.lookup_interface("org.freedesktop.NetworkManager.Settings")
                             .unwrap(),
                     )
-                    .method_call(move |_, _, _, _, _, _, invocation| {
+                    .method_call(move |_, _, _, _, _, args, invocation| {
+                        let (uuid,) = args.get::<(String,)>().unwrap();
+                        if uuid != UUID {
+                            unknown.borrow_mut().push(uuid);
+                        }
                         invocation.return_value(Some(
-                            &(vec![network::path(profile_path).unwrap()],).to_variant(),
+                            &(network::path(profile_path).unwrap(),).to_variant(),
                         ));
                     })
                     .build()

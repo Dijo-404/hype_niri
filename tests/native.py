@@ -306,6 +306,7 @@ class DesktopBus:
                     ("GetSettings", [], ["a{sa{sv}}"]),
                     ("GetSecrets", ["s"], ["a{sa{sv}}"]),
                     ("Update", ["a{sa{sv}}"], []),
+                    ("UpdateUnsaved", ["a{sa{sv}}"], []),
                 ],
             ),
         )
@@ -362,7 +363,7 @@ class DesktopBus:
                 self.register_profile(new_path)
                 self.events.append(("add", new_path))
                 invocation.return_value(GLib.Variant("(o)", (new_path,)))
-            elif method == "Update":
+            elif method in ("Update", "UpdateUnsaved"):
                 settings = settings_variant(args.get_child_value(0))
                 # NM merges saved system secrets omitted by Update (GetSettings excludes them).
                 secret = (
@@ -374,7 +375,7 @@ class DesktopBus:
                     )
                 self.profiles[path] = settings
                 self.events.append(
-                    ("update", path, settings["802-11-wireless"]["band"].unpack())
+                    (method, path, settings["802-11-wireless"]["band"].unpack())
                 )
                 invocation.return_value(None)
             elif method == "ActivateConnection":
@@ -490,8 +491,6 @@ class NativeRuntimeTests(unittest.TestCase):
             "DBUS_SESSION_BUS_ADDRESS": self.bus.address,
             "HWMON_ROOT": str(self.root / "hwmon"),
             "THERMAL_ROOT": str(self.root / "thermal"),
-            "HYPE_NIRI_TEMP_WARNING": "70",
-            "HYPE_NIRI_TEMP_CRITICAL": "80",
             "DISPLAY": "",
             "WAYLAND_DISPLAY": "",
         }
@@ -603,6 +602,18 @@ class NativeRuntimeTests(unittest.TestCase):
         )
         self.assertEqual(self.bus.snapshot()["events"], [])
 
+    def test_hotspot_status_skips_a_vanished_active_connection(self):
+        self.bus.invoke(self.bus.add_profile)
+        self.bus.invoke(
+            lambda: self.bus.props[NM_ROOT, NM].update(
+                ActiveConnections=GLib.Variant("ao", [NM_ROOT + "/ActiveConnection/9"])
+            )
+        )
+        self.assertEqual(
+            json.loads(self.run_control("hotspot", "status").stdout)["class"],
+            "inactive",
+        )
+
     @unittest.skipUnless(STATUS.is_file(), "Build the hype-status binary")
     def test_hotspot_stream_updates_from_active_connections_without_profile_rescan(
         self,
@@ -663,6 +674,10 @@ class NativeRuntimeTests(unittest.TestCase):
             ["a", "bg"],
         )
         self.assertEqual(sum(event[0] == "deactivate" for event in state["events"]), 1)
+        self.assertEqual(
+            [event[0] for event in state["events"] if event[0].startswith("Update")],
+            ["Update", "UpdateUnsaved"],
+        )
         self.assertEqual(
             state["profiles"][profile]["802-11-wireless-security"]["psk"],
             "saved-fixture-password",
