@@ -1,7 +1,9 @@
 use crate::{Result, runtime};
+use gtk::glib;
 use std::{
     collections::HashSet,
     fs,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -98,17 +100,16 @@ pub fn run() -> Result<()> {
         );
     }
 
-    let mut roots = vec![PathBuf::from("/usr/share/icons")];
-    roots.extend(
-        runtime::home()
-            .ok()
-            .map(|home| home.join(".local/share/icons")),
-    );
+    let mut roots = vec![
+        glib::home_dir().join(".icons"),
+        glib::user_data_dir().join("icons"),
+    ];
+    roots.extend(glib::system_data_dirs().iter().map(|dir| dir.join("icons")));
     let caches = unreadable_icon_caches(&roots);
     if !caches.is_empty() {
+        let (paths, fix) = chmod_hint(&caches);
         println!(
-            "\nWarning: GTK apps cannot read {0}, so each one scans every icon and keeps about 40 MiB more. Fix: sudo chmod 0644 {0}",
-            caches.join(" ")
+            "\nWarning: GTK apps cannot read {paths}, so each one scans every icon and keeps about 40 MiB more. Fix: {fix}"
         );
     }
 
@@ -135,14 +136,31 @@ pub fn run() -> Result<()> {
     Ok(())
 }
 
-fn unreadable_icon_caches(roots: &[PathBuf]) -> Vec<String> {
+fn unreadable_icon_caches(roots: &[PathBuf]) -> Vec<PathBuf> {
     roots
         .iter()
         .flat_map(|root| fs::read_dir(root).into_iter().flatten().flatten())
         .map(|theme| theme.path().join("icon-theme.cache"))
         .filter(|cache| cache.is_file() && fs::File::open(cache).is_err())
-        .map(|cache| cache.display().to_string())
         .collect()
+}
+
+fn chmod_hint(caches: &[PathBuf]) -> (String, String) {
+    let paths = caches
+        .iter()
+        .map(|cache| format!("'{}'", cache.display().to_string().replace('\'', r"'\''")))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let sudo = if caches
+        .iter()
+        .all(|cache| fs::metadata(cache).is_ok_and(|m| m.uid() == runtime::uid()))
+    {
+        ""
+    } else {
+        "sudo "
+    };
+    let fix = format!("{sudo}chmod 0644 {paths}");
+    (paths, fix)
 }
 
 fn strays(members: &[(u32, String)]) -> Vec<String> {
@@ -220,7 +238,8 @@ fn drm_clients(
 #[cfg(test)]
 mod tests {
     use super::{
-        COMPONENTS, NIRI_SERVICE, bytes, drm_clients, named, strays, unreadable_icon_caches, value,
+        COMPONENTS, NIRI_SERVICE, bytes, chmod_hint, drm_clients, named, strays,
+        unreadable_icon_caches, value,
     };
     use std::{collections::HashSet, fs, os::unix::fs::PermissionsExt};
 
@@ -261,7 +280,27 @@ mod tests {
         let hidden = icons.path().join("Hidden/icon-theme.cache");
         assert_eq!(
             unreadable_icon_caches(&[icons.path().into(), icons.path().join("missing")]),
-            [hidden.display().to_string()]
+            [hidden]
+        );
+    }
+
+    #[test]
+    fn icon_cache_fix_quotes_paths_and_uses_sudo_only_for_foreign_files() {
+        let icons = tempfile::tempdir().unwrap();
+        let own = icons.path().join("it's mine");
+        fs::write(&own, "cache").unwrap();
+        let quoted = format!("'{}/it'\\''s mine'", icons.path().display());
+        assert_eq!(
+            chmod_hint(std::slice::from_ref(&own)),
+            (quoted.clone(), format!("chmod 0644 {quoted}"))
+        );
+        let foreign = icons.path().join("missing");
+        assert_eq!(
+            chmod_hint(&[own, foreign]).1,
+            format!(
+                "sudo chmod 0644 {quoted} '{}/missing'",
+                icons.path().display()
+            )
         );
     }
 

@@ -190,7 +190,12 @@ class PrivateBus:
                     return
                 invocation.return_value(GLib.Variant("(o)", (path,)))
             elif method == "GetSession":
-                assert args.unpack() == ("test-session",), args
+                assert args.unpack() == ("auto",), args
+                if (self.root / "no-session").exists():
+                    invocation.return_dbus_error(
+                        LOGIN + ".NoSuchSession", "No session for this caller"
+                    )
+                    return
                 invocation.return_value(GLib.Variant("(o)", (SESSION_PATH,)))
             elif method == "Inhibit":
                 what, _, _, mode = args.unpack()

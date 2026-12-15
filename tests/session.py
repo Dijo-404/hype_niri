@@ -4,6 +4,7 @@
 import concurrent.futures
 import json
 import select
+import shutil
 import socket
 import unittest
 
@@ -24,6 +25,16 @@ class MonitorTests(RuntimeFixture):
         for arguments in [(), ("toggle",), ("on", "extra")]:
             self.control("monitors", *arguments, status=1)
             self.assertFalse((self.root / "niri-log").exists())
+
+    def test_sleep_lock_starts_locker_when_logind_has_no_session(self):
+        (self.root / "no-session").touch()
+        self.mock(
+            "hyprlock",
+            'touch "$FIXTURE_ROOT/locker-started"\nwhile :; do sleep 0.05; done',
+        )
+        self.isolated(
+            'control prepare-sleep && exit 1\nwait_for "$FIXTURE_ROOT/locker-started"'
+        )
 
     def test_sleep_watcher_preserves_caffeine_and_blanks_before_releasing_delay(self):
         scripts = self.home / ".config/scripts"
@@ -55,7 +66,7 @@ class MonitorTests(RuntimeFixture):
                 'state="$XDG_RUNTIME_DIR/caffeine_state"\n'
                 "control caffeine toggle\n"
                 'initial=$(cat "$state")\n'
-                "control prepare-sleep --watch & watcher=$!\n"
+                '"${HYPE_CONTROL_FIXTURE%/*}/hype-status" prepare-sleep --watch & watcher=$!\n'
                 'until [[ ! -L "$HOME/.config/scripts/prepare-sleep.sh" ]]; do sleep 0.01; done\n'
                 'wait_for "$FIXTURE_ROOT/locker-started"\n'
                 '[[ ! -e "$FIXTURE_ROOT/niri-log" ]]\n'
@@ -90,6 +101,53 @@ class MonitorTests(RuntimeFixture):
         self.assertEqual(
             [json.loads(line)["class"] for line in result.stdout.splitlines()],
             ["activated", "activated"],
+        )
+
+
+class CaffeineTests(RuntimeFixture):
+    def test_holder_stays_tracked_from_other_binaries_and_orphans_recover(self):
+        other = self.root / "other"
+        other.mkdir()
+        shutil.copy2(self.binary.with_name("hype-status"), other)
+
+        def inhibitor():
+            what, reader = self.bus.inhibitors.get(timeout=5)
+            self.addCleanup(reader.close)
+            self.assertEqual(what, "idle")
+            reader.settimeout(5)
+            return reader
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+            running = executor.submit(
+                self.isolated,
+                'other() { "$FIXTURE_ROOT/other/hype-status" caffeine "$@"; }\n'
+                "control caffeine toggle\n"
+                "other\n"
+                '[[ -e "$XDG_RUNTIME_DIR/caffeine_pid" ]]\n'
+                'rm "$XDG_RUNTIME_DIR/caffeine_pid" "$XDG_RUNTIME_DIR/caffeine_state"\n'
+                "other\n"
+                "started=${EPOCHREALTIME//[!0-9]/}\n"
+                "control caffeine toggle\n"
+                "(( ${EPOCHREALTIME//[!0-9]/} - started < 1000000 ))\n"
+                "control caffeine toggle\n"
+                "other stop\n"
+                "other",
+            )
+            orphan = inhibitor()
+            self.assertEqual(orphan.recv(1), b"")
+            self.assertEqual(inhibitor().recv(1), b"")
+            result = running.result(timeout=15)
+
+        self.assertEqual(
+            [json.loads(line)["class"] for line in result.stdout.splitlines()],
+            [
+                "activated",
+                "activated",
+                "activated",
+                "deactivated",
+                "activated",
+                "deactivated",
+            ],
         )
 
 

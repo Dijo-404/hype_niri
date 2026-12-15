@@ -16,7 +16,6 @@ const USER_ENV: &[&str] = &[
     "WAYLAND_DISPLAY",
     "XDG_CURRENT_DESKTOP",
     "XDG_SESSION_TYPE",
-    "XDG_SESSION_ID",
     "NIRI_SOCKET",
 ];
 
@@ -216,7 +215,7 @@ mod tests {
 
     #[test]
     fn handoff_matches_only_hype_watchers() {
-        let scripts = Path::new("/home/dj/.config/scripts");
+        let scripts = Path::new("/home/user/.config/scripts");
         let swayidle = Path::new("/usr/bin/swayidle");
         let command = [
             b"swayidle".as_slice(),
@@ -239,11 +238,11 @@ mod tests {
         for (unit, command) in [
             (
                 SLEEP,
-                b"/home/dj/.config/scripts/hype-control\0prepare-sleep\0--watch\0".as_slice(),
+                b"/home/user/.config/scripts/hype-control\0prepare-sleep\0--watch\0".as_slice(),
             ),
             (
                 CLIPBOARD,
-                b"/home/dj/.config/scripts/hype-control\0clipboard\0watch\0",
+                b"/home/user/.config/scripts/hype-control\0clipboard\0watch\0",
             ),
         ] {
             assert!(old_command(
@@ -265,8 +264,8 @@ mod tests {
                 scripts
             ));
         }
-        let status = b"/home/dj/.config/scripts/hype-status\0clipboard\0watch\0";
-        let deleted = Path::new("/home/dj/.config/scripts/hype-status (deleted)");
+        let status = b"/home/user/.config/scripts/hype-status\0clipboard\0watch\0";
+        let deleted = Path::new("/home/user/.config/scripts/hype-status (deleted)");
         assert!(old_command(CLIPBOARD, status, deleted, scripts));
         assert!(!old_command(SLEEP, status, deleted, scripts));
     }

@@ -1,14 +1,14 @@
 use crate::{
     Result,
     bus::{self, LOGIN, LOGIN_MANAGER, LOGIN_PATH},
-    err, notify, runtime,
+    err, notify, runtime, scope,
 };
 use gtk::{gio, glib, prelude::*};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
     os::{
-        fd::{AsRawFd, OwnedFd},
+        fd::OwnedFd,
         unix::{ffi::OsStrExt, fs::MetadataExt},
     },
     path::{Path, PathBuf},
@@ -67,10 +67,6 @@ pub(crate) async fn inhibit(
     let fd = fds
         .ok_or_else(|| err("logind returned no inhibitor descriptor"))?
         .get(handle.0)?;
-    // Do not leak inhibitors into launched applications.
-    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
     Ok(fd)
 }
 
@@ -80,7 +76,7 @@ fn read_holder(dir: &Path) -> Option<Holder> {
 fn legacy_holder(pid: u32, dir: &Path) -> Option<std::path::PathBuf> {
     let proc = Path::new("/proc").join(pid.to_string());
     if fs::metadata(&proc).ok()?.uid() != runtime::uid()
-        || !executable_matches(
+        || !runtime::same_exe(
             &fs::read_link(proc.join("exe")).ok()?,
             &fs::canonicalize("/usr/bin/systemd-inhibit").ok()?,
         )
@@ -144,42 +140,50 @@ fn legacy_holders(dir: &Path) -> Result<Vec<(u32, PathBuf)>> {
 fn process_start(pid: u32) -> Option<u64> {
     parse_starttime(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
 }
-fn executable_matches(running: &Path, expected: &Path) -> bool {
-    running == expected
-        || running
-            .as_os_str()
-            .as_encoded_bytes()
-            .strip_suffix(b" (deleted)")
-            == Some(expected.as_os_str().as_encoded_bytes())
-}
 fn holder_binary(exe: &Path) -> PathBuf {
     exe.with_file_name("hype-status")
 }
-fn holder_matches(holder: &Holder, exe: &Path) -> bool {
-    if !valid_token(&holder.token) || process_start(holder.pid) != Some(holder.start) {
-        return false;
+fn running_holder(proc: &Path) -> Option<Holder> {
+    let pid = proc.file_name()?.to_str()?.parse().ok()?;
+    if fs::metadata(proc).ok()?.uid() != runtime::uid() {
+        return None;
     }
-    let proc = PathBuf::from(format!("/proc/{}", holder.pid));
-    if !fs::metadata(&proc).is_ok_and(|m| m.uid() == unsafe { libc::geteuid() }) {
-        return false;
+    let exe = fs::read_link(proc.join("exe")).ok()?;
+    let name = exe.file_name()?.as_bytes();
+    if !matches!(
+        name.strip_suffix(b" (deleted)").unwrap_or(name),
+        b"hype-status" | b"hype-control"
+    ) {
+        return None;
     }
-    if !fs::read_link(proc.join("exe")).is_ok_and(|p| {
-        executable_matches(&p, &holder_binary(exe))
-            || executable_matches(&p, &exe.with_file_name("hype-control"))
-    }) {
-        return false;
-    }
-    let Ok(cmd) = fs::read(proc.join("cmdline")) else {
-        return false;
+    let command = fs::read(proc.join("cmdline")).ok()?;
+    let args: Vec<_> = command
+        .strip_suffix(&[0])?
+        .split(|&byte| byte == 0)
+        .collect();
+    let [_, b"caffeine", b"hold", token] = args.as_slice() else {
+        return None;
     };
-    let args: Vec<&[u8]> = cmd.split(|b| *b == 0).filter(|s| !s.is_empty()).collect();
-    args.len() == 4
-        && args[1] == b"caffeine"
-        && args[2] == b"hold"
-        && args[3] == holder.token.as_bytes()
+    let token = std::str::from_utf8(token).ok().filter(|t| valid_token(t))?;
+    Some(Holder {
+        pid,
+        start: parse_starttime(&fs::read_to_string(proc.join("stat")).ok()?)?,
+        token: token.into(),
+    })
 }
-fn acquired(dir: &Path, holder: &Holder, exe: &Path) -> bool {
-    holder_matches(holder, exe)
+fn holder_matches(holder: &Holder) -> bool {
+    running_holder(&Path::new("/proc").join(holder.pid.to_string())).as_ref() == Some(holder)
+}
+fn running_holders() -> Vec<Holder> {
+    fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| running_holder(&entry.path()))
+        .collect()
+}
+fn acquired(dir: &Path, holder: &Holder) -> bool {
+    holder_matches(holder)
         && fs::read(ready_path(dir, &holder.token))
             .ok()
             .and_then(|b| serde_json::from_slice::<Holder>(&b).ok())
@@ -188,36 +192,42 @@ fn acquired(dir: &Path, holder: &Holder, exe: &Path) -> bool {
 }
 
 // Open the process handle before checking identity, then signal that exact process.
-fn signal_holder(holder: &Holder, exe: &Path) -> Result<bool> {
-    let Some(process) = runtime::Process::open(holder.pid)? else {
-        return Ok(false);
-    };
-    if !holder_matches(holder, exe) {
-        return Ok(false);
+fn signal_holder(holder: &Holder) -> Result<()> {
+    if let Some(process) = runtime::Process::open(holder.pid)?
+        && holder_matches(holder)
+    {
+        process.terminate()?;
     }
-    process.terminate()?;
-    Ok(true)
+    Ok(())
 }
 fn remove(path: impl AsRef<Path>) {
     let _ = fs::remove_file(path);
 }
 
+async fn released(timeout: Duration) -> Result<bool> {
+    let deadline = Instant::now() + timeout;
+    while runtime::lock("caffeine-holder.lock", Duration::ZERO)?.is_none() {
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        glib::timeout_future(Duration::from_millis(20)).await;
+    }
+    Ok(true)
+}
+
 async fn stop(dir: &Path) -> Result<()> {
-    if let Some(holder) = read_holder(dir) {
-        let exe = std::env::current_exe()?;
-        if signal_holder(&holder, &exe)? {
-            // The holder deletes readiness only after closing its inhibitor FD.
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while holder_matches(&holder, &exe) && ready_path(dir, &holder.token).exists() {
-                if Instant::now() >= deadline {
-                    return Err(err("Caffeine holder did not release its inhibitor"));
-                }
-                glib::timeout_future(Duration::from_millis(20)).await;
-            }
+    if !released(Duration::ZERO).await? {
+        for holder in running_holders() {
+            signal_holder(&holder)?;
         }
-        if valid_token(&holder.token) {
-            remove(ready_path(dir, &holder.token));
+        if !released(Duration::from_secs(3)).await? {
+            return Err(err("Caffeine holder did not release its inhibitor"));
         }
+    }
+    if let Some(holder) = read_holder(dir)
+        && valid_token(&holder.token)
+    {
+        remove(ready_path(dir, &holder.token));
     }
     for (pid, readiness) in legacy_holders(dir)? {
         if let Some(process) = runtime::Process::open(pid)?
@@ -248,6 +258,7 @@ async fn start(dir: &Path) -> Result<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
+    scope::adopt_in(child.id(), "caffeine", scope::Slice::Session).await;
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         if child.try_wait()?.is_some() {
@@ -256,7 +267,7 @@ async fn start(dir: &Path) -> Result<()> {
         if let Some(holder) = read_holder(dir)
             && holder.pid == child.id()
             && holder.token == token
-            && acquired(dir, &holder, &std::env::current_exe()?)
+            && acquired(dir, &holder)
         {
             if let Err(error) = runtime::atomic_write(&dir.join("caffeine_state"), token.as_bytes())
             {
@@ -286,7 +297,7 @@ async fn hold(dir: &Path, token: &str) -> Result<()> {
     if !valid_token(token) {
         return Err(err("Invalid caffeine holder token"));
     }
-    let Some(_single) = runtime::lock("caffeine-holder.lock", Duration::ZERO)? else {
+    let Some(single) = runtime::lock("caffeine-holder.lock", Duration::ZERO)? else {
         return Err(err("Caffeine holder already running"));
     };
     let stop = gio::Cancellable::new();
@@ -340,11 +351,12 @@ async fn hold(dir: &Path, token: &str) -> Result<()> {
         stop.future().await;
     }
     drop(fd);
+    // stop() waits for this lock while holding caffeine.lock, so release it with the inhibitor.
+    drop(single);
     remove(ready_path(dir, token));
     for signal in signals {
         signal.remove();
     }
-    // Startup/stop serialize with cleanup; close the inhibitor before waiting.
     if let Some(_lock) = runtime::lock("caffeine.lock", Duration::from_secs(2))?
         && read_holder(dir).as_ref() == Some(&holder)
     {
@@ -393,16 +405,18 @@ pub async fn run(_command: &str, args: &[String]) -> Result<()> {
         return Ok(());
     }
     let current = read_holder(&dir);
-    let active = current.as_ref().is_some_and(|holder| {
-        fs::read_to_string(dir.join("caffeine_state"))
-            .ok()
-            .as_deref()
-            == Some(holder.token.as_str())
-            && std::env::current_exe().is_ok_and(|exe| acquired(&dir, holder, &exe))
-    }) || legacy_holders(&dir)?
-        .iter()
-        .any(|(_, ready)| fs::metadata(ready).is_ok_and(|m| m.is_file() && m.len() > 0));
-    let mut active = active;
+    // Holders only start under caffeine.lock, so a busy holder lock here means a held inhibitor.
+    let mut active = !released(Duration::ZERO).await?
+        || current.as_ref().is_some_and(|holder| {
+            fs::read_to_string(dir.join("caffeine_state"))
+                .ok()
+                .as_deref()
+                == Some(holder.token.as_str())
+                && acquired(&dir, holder)
+        })
+        || legacy_holders(&dir)?
+            .iter()
+            .any(|(_, ready)| fs::metadata(ready).is_ok_and(|m| m.is_file() && m.len() > 0));
     if action == "toggle" {
         if active {
             stop(&dir).await?;
@@ -431,8 +445,6 @@ pub async fn run(_command: &str, args: &[String]) -> Result<()> {
             let _ = notify::send(2002, title, body, None, "device").await;
         }
         let _ = runtime::signal_waybar(15);
-    } else if !active {
-        stop(&dir).await?;
     }
     print_status(active);
     Ok(())
@@ -456,22 +468,79 @@ mod tests {
         }
     }
     #[test]
-    fn unrelated_recorded_process_and_reused_starttime_are_rejected() {
-        let current = Holder {
-            pid: std::process::id(),
-            start: process_start(std::process::id()).unwrap(),
-            token: "unit-test".into(),
+    fn holder_identity_checks_binary_command_token_and_start_time() {
+        let proc = tempfile::tempdir().unwrap();
+        let holder = |exe: &str, command: &[u8]| {
+            let dir = proc.path().join("42");
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir(&dir).unwrap();
+            std::os::unix::fs::symlink(exe, dir.join("exe")).unwrap();
+            fs::write(dir.join("cmdline"), command).unwrap();
+            fs::write(
+                dir.join("stat"),
+                "42 (hype-status) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 991 0",
+            )
+            .unwrap();
+            running_holder(&dir)
         };
-        assert!(!holder_matches(&current, &std::env::current_exe().unwrap()));
-        let stale = Holder {
-            start: current.start.saturating_add(1),
-            ..current
+        let expected = Holder {
+            pid: 42,
+            start: 991,
+            token: "tok-1".into(),
         };
-        assert!(!holder_matches(&stale, &std::env::current_exe().unwrap()));
+        let command = b"/opt/hype-status\0caffeine\0hold\0tok-1\0";
+        assert_eq!(holder("/opt/hype-status", command), Some(expected.clone()));
+        assert_eq!(
+            holder("/elsewhere/hype-control (deleted)", command),
+            Some(expected)
+        );
+        assert_eq!(holder("/usr/bin/bash", command), None);
+        for command in [
+            b"hype-status\0caffeine\0toggle\0tok-1\0".as_slice(),
+            b"hype-status\0caffeine\0hold\0../x\0",
+            b"hype-status\0caffeine\0hold\0tok-1\0extra\0",
+            b"hype-status\0caffeine\0hold\0tok-1",
+        ] {
+            assert_eq!(holder("/opt/hype-status", command), None);
+        }
+    }
+    #[test]
+    fn running_holder_matches_only_its_recorded_start_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("hype-status");
+        fs::copy("/usr/bin/yes", &exe).unwrap();
+        let mut child = Command::new(&exe)
+            .args(["caffeine", "hold", "tok-1"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let holder = Holder {
+            pid: child.id(),
+            start: process_start(child.id()).unwrap(),
+            token: "tok-1".into(),
+        };
+        // spawn() returns before exec has published the new cmdline.
+        let matched = (0..200).any(|_| {
+            std::thread::sleep(Duration::from_millis(5));
+            holder_matches(&holder)
+        });
+        let reused = holder_matches(&Holder {
+            start: holder.start + 1,
+            ..holder.clone()
+        });
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(matched);
+        assert!(!reused);
     }
 
     fn descriptor_fixture(missing_fd: bool) {
-        use std::{cell::RefCell, io::Read, os::unix::net::UnixStream, rc::Rc};
+        use std::{
+            cell::RefCell,
+            io::Read,
+            os::{fd::AsRawFd, unix::net::UnixStream},
+            rc::Rc,
+        };
         let context = glib::MainContext::new();
         context.with_thread_default(|| context.block_on(async {
             let server = gio::DBusServer::new_sync("unix:tmpdir=/tmp", gio::DBusServerFlags::AUTHENTICATION_ALLOW_ANONYMOUS, &gio::dbus_generate_guid(), None, None::<&gio::Cancellable>).unwrap();
@@ -532,15 +601,7 @@ mod tests {
         descriptor_fixture(true);
     }
     #[test]
-    fn holder_remains_identifiable_after_atomic_binary_replacement() {
-        assert!(executable_matches(
-            Path::new("/opt/hype-control (deleted)"),
-            Path::new("/opt/hype-control")
-        ));
-        assert!(!executable_matches(
-            Path::new("/other/hype-control (deleted)"),
-            Path::new("/opt/hype-control")
-        ));
+    fn holder_starts_beside_the_replaced_binary() {
         assert_eq!(
             holder_binary(Path::new("/opt/hype-control (deleted)")),
             Path::new("/opt/hype-status")

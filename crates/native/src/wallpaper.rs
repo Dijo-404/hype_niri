@@ -574,6 +574,15 @@ fn ensure_lock(
     }
     Ok(())
 }
+pub(crate) fn ensure_links() -> Result<()> {
+    let Some(_guard) = runtime::lock("hype-wallpaper.lock", Duration::ZERO)? else {
+        return Ok(());
+    };
+    ensure(&current_link(), &wallpaper_dir()?)?;
+    ensure_lock(&lock_link(), &current_link(), || {
+        outputs(Duration::from_millis(200)).ok()
+    })
+}
 fn cached_image(output: &str) -> Option<String> {
     let data = cache::read_cache_file(output).ok()?;
     let entry = cache::get_previous_image_cache(output, "", &data).ok()??;
