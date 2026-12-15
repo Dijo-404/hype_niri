@@ -206,7 +206,7 @@ fn until_next_tick(now_us: i64) -> Duration {
     Duration::from_millis((TICK_US - now_us.unsigned_abs() % TICK_US).div_ceil(1000))
 }
 
-fn output(reading: Option<(Sensor, i64)>, warning: i64, critical: i64) -> Value {
+fn output(reading: Option<(Sensor, i64)>) -> Value {
     let Some((sensor, value)) = reading else {
         return json!({"text":"--°", "tooltip":"Temperature unavailable", "class":"missing"});
     };
@@ -226,15 +226,7 @@ fn output(reading: Option<(Sensor, i64)>, warning: i64, critical: i64) -> Value 
         })
         .collect();
     json!({"text":format!("{value}°"), "tooltip":format!("CPU temperature: {value}°C ({source})"),
-        "class":if value >= critical { "critical" } else if value >= warning { "warning" } else { "normal" }})
-}
-
-fn threshold(name: &str, default: i64) -> i64 {
-    std::env::var(name)
-        .ok()
-        .filter(|s| (1..=3).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit()))
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(default)
+        "class":if value >= 80 { "critical" } else if value >= 70 { "warning" } else { "normal" }})
 }
 
 pub async fn run(_command: &str, args: &[String]) -> Result<()> {
@@ -248,14 +240,12 @@ pub async fn run(_command: &str, args: &[String]) -> Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(|| "/sys/class/thermal".into());
     let cache = runtime::dir()?.join("hype-niri-temp-sensor");
-    let warning = threshold("HYPE_NIRI_TEMP_WARNING", 70);
-    let critical = threshold("HYPE_NIRI_TEMP_CRITICAL", 80);
     let mut previous = None;
     let mut sensor = None;
     loop {
         let current = reading(sensor.take(), &hwmon, &thermal, &cache);
         sensor = current.as_ref().map(|(sensor, _)| sensor.clone());
-        let reading = output(current, warning, critical);
+        let reading = output(current);
         if previous.as_ref() != Some(&reading) {
             let mut out = std::io::stdout().lock();
             writeln!(out, "{reading}")?;
@@ -421,14 +411,14 @@ mod tests {
     }
     #[test]
     fn gpu_only_is_missing_and_tooltip_is_json_safe() {
-        assert_eq!(output(None, 70, 80)["class"], "missing");
+        assert_eq!(output(None)["class"], "missing");
         let sensor = Sensor {
             path: "x".into(),
             resolved: "x".into(),
             name: "coretemp".into(),
             label: "Package\t\"CPU\"".into(),
         };
-        let result = output(Some((sensor, 75)), 70, 80);
+        let result = output(Some((sensor, 75)));
         assert_eq!(result["class"], "warning");
         assert!(
             result["tooltip"]
