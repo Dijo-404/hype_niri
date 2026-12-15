@@ -1,7 +1,8 @@
 use crate::{Result, err};
+use gtk::glib;
 use std::os::unix::process::CommandExt;
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File, OpenOptions, TryLockError},
     io::Write,
     ops::Range,
     os::{
@@ -138,6 +139,7 @@ fn fallback_dir(path: &Path) -> Result<PathBuf> {
     Ok(path.into())
 }
 pub struct Lock(File);
+const LOCK_POLL: Duration = Duration::from_millis(10);
 fn lock_file(name: &str) -> Result<File> {
     if Path::new(name).components().count() != 1 {
         return Err(err("Invalid lock name"));
@@ -160,22 +162,34 @@ pub(crate) fn lock_blocking(name: &str) -> Result<Lock> {
     file.lock()?;
     Ok(Lock(file))
 }
+fn acquired(file: &File) -> Result<bool> {
+    match file.try_lock() {
+        Ok(()) => Ok(true),
+        Err(TryLockError::WouldBlock) => Ok(false),
+        Err(TryLockError::Error(error)) => Err(error.into()),
+    }
+}
 pub fn lock(name: &str, timeout: Duration) -> Result<Option<Lock>> {
     let file = lock_file(name)?;
     let deadline = Instant::now() + timeout;
-    loop {
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Ok(Some(Lock(file)));
-        }
-        let error = std::io::Error::last_os_error();
-        if error.kind() != std::io::ErrorKind::WouldBlock {
-            return Err(error.into());
-        }
+    while !acquired(&file)? {
         if Instant::now() >= deadline {
             return Ok(None);
         }
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(LOCK_POLL);
     }
+    Ok(Some(Lock(file)))
+}
+pub async fn lock_async(name: &str, timeout: Duration) -> Result<Option<Lock>> {
+    let file = lock_file(name)?;
+    let deadline = Instant::now() + timeout;
+    while !acquired(&file)? {
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        glib::timeout_future(LOCK_POLL).await;
+    }
+    Ok(Some(Lock(file)))
 }
 impl Lock {
     pub(crate) fn inherit(&self, command: &mut Command) {
@@ -332,6 +346,17 @@ mod tests {
         assert_eq!(parse_start_time("123 bad"), None);
         assert_eq!(parse_start_time("123 (bad) S"), None);
         assert!(start_time(std::process::id()).is_some());
+    }
+    #[test]
+    fn locks_are_exclusive_until_released() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("held.lock");
+        let first = File::create(&path).unwrap();
+        let second = File::open(&path).unwrap();
+        assert!(acquired(&first).unwrap());
+        assert!(!acquired(&second).unwrap());
+        drop(first);
+        assert!(acquired(&second).unwrap());
     }
     #[test]
     fn fallback_rejects_links_and_repairs_permissions() {
