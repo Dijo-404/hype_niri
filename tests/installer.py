@@ -348,7 +348,7 @@ esac
         self.assertGreaterEqual(time.monotonic() - start, 4.5)
         self.send(b"q")
         self.assertEqual(process.wait(timeout=5), 0)
-        self.assertIn("sudo -n -v", self.calls.read_text().splitlines())
+        self.assertEqual(self.calls.read_text().splitlines().count("sudo -n -v"), 1)
         self.assertEqual(
             self.privileged_calls(),
             [

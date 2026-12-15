@@ -31,6 +31,8 @@ use std::{
 mod view;
 
 const POLL: Duration = Duration::from_millis(100);
+const FIRST_POLL: Duration = Duration::from_millis(5);
+const SUDO_REUSE: Duration = Duration::from_secs(1);
 const PROMPT: &str = "[hype-niri password]";
 const MAX_PASSWORD: usize = 256;
 
@@ -438,6 +440,7 @@ struct Ui {
     activity: String,
     replace_last: bool,
     keep_alive: Option<hype_install::KeepAlive>,
+    sudo_valid_at: Option<Instant>,
 }
 
 impl Ui {
@@ -457,6 +460,7 @@ impl Ui {
             activity: String::new(),
             replace_last: false,
             keep_alive: None,
+            sudo_valid_at: None,
         })
     }
 
@@ -489,7 +493,8 @@ impl Ui {
         }
     }
 
-    fn keep_sudo_alive(&mut self) {
+    fn sudo_valid(&mut self) {
+        self.sudo_valid_at = Some(Instant::now());
         self.keep_alive
             .get_or_insert_with(hype_install::KeepAlive::start);
     }
@@ -714,8 +719,16 @@ struct TuiRunner(Rc<RefCell<Ui>>);
 
 impl TuiRunner {
     fn authorize(&self) -> Result<()> {
+        if self
+            .0
+            .borrow()
+            .sudo_valid_at
+            .is_some_and(|at| at.elapsed() < SUDO_REUSE)
+        {
+            return Ok(());
+        }
         if self.captured("sudo", &["-n", "-v"])?.success() {
-            self.0.borrow_mut().keep_sudo_alive();
+            self.0.borrow_mut().sudo_valid();
             return Ok(());
         }
         let errors = tempfile::NamedTempFile::new()?;
@@ -742,7 +755,7 @@ impl TuiRunner {
         }
         let mut ui = self.0.borrow_mut();
         ui.log("Password accepted", false);
-        ui.keep_sudo_alive();
+        ui.sudo_valid();
         Ok(())
     }
 
@@ -750,6 +763,7 @@ impl TuiRunner {
         let mut input = child.stdin.take();
         let mut bytes = Vec::new();
         let mut asked = 0;
+        let mut delay = FIRST_POLL;
         loop {
             reader.read_to_end(&mut bytes)?;
             let text = String::from_utf8_lossy(&bytes);
@@ -769,6 +783,7 @@ impl TuiRunner {
                         .and(pipe.write_all(b"\n"));
                 }
                 wipe(&mut password);
+                delay = FIRST_POLL;
                 continue;
             }
             if let Some(status) = child.try_wait()? {
@@ -790,13 +805,17 @@ impl TuiRunner {
                 .clone_into(&mut ui.activity);
             ui.draw(view::Page::Progress(view::Prompt::Working))?;
             drop(ui);
-            self.0.borrow().screen.key(Some(POLL))?;
+            self.0.borrow().screen.key(Some(delay))?;
+            delay = (delay * 2).min(POLL);
         }
     }
 
     fn privileged<'a>(&self, program: &str, args: &[&'a str]) -> Result<Vec<&'a str>> {
         if matches!(program, "sudo" | "yay") || (program == "env" && args.contains(&"makepkg")) {
             self.authorize()?;
+        }
+        if program == "sudo" {
+            self.0.borrow_mut().sudo_valid_at = Some(Instant::now());
         }
         Ok(hype_install::no_prompt(program, args))
     }
@@ -807,7 +826,7 @@ impl TuiRunner {
         mut read: impl FnMut(&mut Ui, bool) -> io::Result<()>,
     ) -> Result<ExitStatus> {
         let mut stopping = false;
-        let mut delay = Duration::from_millis(5);
+        let mut delay = FIRST_POLL;
         let result = (|| {
             loop {
                 let status = child.try_wait()?;
