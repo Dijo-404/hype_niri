@@ -92,7 +92,7 @@ done
 
 ### 3. Copy Configurations
 
-Build the native programs before copying configuration. Niri validation is pinned to Niri 26.04 and wallpaper IPC to awww 0.12.1; update the pinned Rust dependencies alongside backend upgrades. Then move the dotfiles and binaries to their respective locations in your home directory.
+Build the native programs before copying configuration. Display changes are checked with the installed `niri validate`. Wallpaper IPC is pinned to awww 0.12.1; update that Rust dependency alongside awww upgrades. Then move the dotfiles and binaries to their respective locations in your home directory.
 
 ```bash
 cargo build --release --locked -p hype-notch --bin hype-notch -p hype-desktop --bin hype-control --bin hype-status -p hype-blueman-keys --lib
@@ -393,17 +393,19 @@ When `warp` is selected, Waybar shows WARP's native tray icon while its desktop 
 
 #### Stealth Tor routing
 
-Select the `stealth` group to install its packages. The installer then asks before building the backend, staging commands in `~/.local/share/stealth/`, and installing the system service. Run `stealth-start` when you want to activate routing. For a manual install from this repository:
+Select the `stealth` group to install its packages. The installer then asks before building the backend and installing the system service. It stages the backend in a temporary folder and keeps only the command file, `~/.local/share/stealth/stealth.zsh`. Run `stealth-start` when you want to activate routing. For a manual install from this repository:
 
 ```bash
-mkdir -p ~/.local/share/stealth
 sudo pacman -S --needed tor nftables polkit
 cargo build --release --locked -p hype-desktop --bin stealth -p hype-install --bin hype-install
-cp config/zsh/stealth.zsh \
-    system/stealth/stealth.service system/stealth/stealth.nft system/stealth/stealth.sudoers \
-    system/stealth/torrc.conf system/stealth/tor-waybar.conf ~/.local/share/stealth/
-install -m 755 target/release/stealth ~/.local/share/stealth/stealth
-sudo ./target/release/hype-install --install-stealth "$HOME/.local/share/stealth"
+STAGE="$(mktemp -d)"
+cp system/stealth/stealth.service system/stealth/stealth.nft system/stealth/stealth.sudoers \
+    system/stealth/torrc.conf system/stealth/tor-waybar.conf "$STAGE/"
+install -m 755 target/release/stealth "$STAGE/stealth"
+sudo ./target/release/hype-install --install-stealth "$STAGE"
+rm -r "$STAGE"
+mkdir -p ~/.local/share/stealth
+cp config/zsh/stealth.zsh ~/.local/share/stealth/
 ```
 
 Open a new Zsh terminal after installing. The commands are `stealth-start`, `stealth-status`, and `stealth-stop`; they call `hype-control stealth start|status|stop`, which requests elevation through Polkit and uses the native privileged backend. If you use your own `.zshrc`, source `~/.local/share/stealth/stealth.zsh` from it. The direct commands `sudo stealth start`, `sudo stealth status`, and `sudo stealth stop` also work; a direct start leaves the systemd service inactive even while routing is active. The Rust installer adds `/etc/sudoers.d/stealth` to disable sudo's pseudo-terminal for these commands, avoiding reproduced PTY teardown hangs when output cannot drain. A historical report of 100% CPU after terminal closure remains unconfirmed. When upgrading an earlier installation, stop its routing service first; the installer migrates its inactive system files.

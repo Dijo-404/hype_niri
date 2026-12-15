@@ -2,7 +2,7 @@
 
 Hype Niri installs the core Wayland desktop and all extra groups by default. Answer `n` at the extras prompt for core only or `custom` for a subset.
 
-The core requests 54 packages. With all extras selected, the installer requests 124 unique packages and builds Hype Flow from source. Pacman may install additional dependencies.
+The core requests 53 packages. With all extras selected, the installer requests 123 unique packages and builds Hype Flow from source. Pacman may install additional dependencies.
 
 ## Native replacements
 
@@ -50,22 +50,22 @@ The exact group list is [packages/extras.txt](../packages/extras.txt). At the cu
 browser-firefox editor-neovim bluetooth
 ```
 
-| Groups                                                        | Purpose                                                                                          |
-| ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
-| `browser-firefox`, `browser-brave`                            | Both browsers by default. Brave is the default browser when both are selected.                   |
-| `editor-neovim`, `editor-kate`, `editor-gnome`, `editor-code` | Optional editors; Neovim selection includes LazyVim setup                                        |
-| `chat`, `notes`, `media`                                      | Chat, notes, media playback and recording applications                                           |
-| `hype-flow`                                                   | Offline dictation, Parakeet model setup, `wl-clipboard`, `wtype` and Bubblewrap                  |
-| `desktop-tools`                                               | Optional audio mixer, color picker and system monitor; wl-clipboard supports hyprpicker autocopy |
-| `docker`                                                      | Docker tools, socket activation and optional group membership                                    |
-| `bluetooth`                                                   | BlueZ, Bluetooth service, pairing dialogs, Waybar Bluetooth icon, notch connect alerts           |
-| `warp`, `proton-vpn`, `stealth`                               | Explicit VPN or Tor integrations                                                                 |
-| `firewall`                                                    | UFW package and separately confirmed firewall configuration                                      |
-| `login-manager-ly`                                            | Ly package and separately confirmed login-manager switch                                         |
-| `shell-extras`, `theme-extras`                                | Additional terminal tools, prompt and theme packages                                             |
-| `compatibility`                                               | XWayland, Qt, additional audio/filesystem/archive compatibility tools                            |
-| `hardware-intel`                                              | Intel-specific media and Vulkan drivers                                                          |
-| `hardware-nvidia`                                             | Detects NVIDIA GPUs and installs the matching driver, see [NVIDIA](install.md#nvidia-drivers)    |
+| Groups                                                        | Purpose                                                                                       |
+| ------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| `browser-firefox`, `browser-brave`                            | Both browsers by default. Brave is the default browser when both are selected.                |
+| `editor-neovim`, `editor-kate`, `editor-gnome`, `editor-code` | Optional editors; Neovim selection includes LazyVim setup                                     |
+| `chat`, `notes`, `media`                                      | Chat, notes, media playback and recording applications                                        |
+| `hype-flow`                                                   | Offline dictation, Parakeet model setup, `wtype` and Bubblewrap                               |
+| `desktop-tools`                                               | Optional audio mixer, color picker and system monitor                                         |
+| `docker`                                                      | Docker tools, socket activation and optional group membership                                 |
+| `bluetooth`                                                   | BlueZ, Bluetooth service, pairing dialogs, Waybar Bluetooth icon, notch connect alerts        |
+| `warp`, `proton-vpn`, `stealth`                               | Explicit VPN or Tor integrations                                                              |
+| `firewall`                                                    | UFW package and separately confirmed firewall configuration                                   |
+| `login-manager-ly`                                            | Ly package and separately confirmed login-manager switch                                      |
+| `shell-extras`, `theme-extras`                                | Additional terminal tools, prompt and theme packages                                          |
+| `compatibility`                                               | XWayland, Qt, additional audio/filesystem/archive compatibility tools                         |
+| `hardware-intel`                                              | Intel-specific media and Vulkan drivers                                                       |
+| `hardware-nvidia`                                             | Detects NVIDIA GPUs and installs the matching driver, see [NVIDIA](install.md#nvidia-drivers) |
 
 Selections are recorded in `~/.config/hype-niri/optional-groups`. Missing or empty state means core only. Merely having Docker, Bluetooth or WARP installed does not select their setup during a full install. The tray starts Bluetooth/WARP applets only for their selected groups. Waybar shows the Stealth icon only when `stealth` is selected, and Stealth and Tor refresh it when they start, stop or fail, and Waybar rechecks it every 5 minutes.
 
@@ -85,6 +85,6 @@ Waybar, its volume and microphone clicks, the clipboard and power profile servic
 
 New clipboard access uses [wl-clipboard-rs](https://github.com/YaLTeR/wl-clipboard-rs), which supports the ext-data-control and wlr-data-control protocols. Virtual keyboard bindings come from [wayland-rs](https://github.com/Smithay/wayland-rs). Emoji names, shortcodes, sequences and skin-tone variants come from the [emojis crate](https://docs.rs/emojis/latest/emojis/). These libraries replace executable helpers without adding a database daemon or another service manager.
 
-Versions are resolved in Cargo.lock. Niri configuration validation and awww IPC use pinned upstream code; keep their pins aligned with the installed compositor/wallpaper backend. No dependency's future maintenance can be guaranteed. Prefer supported protocol boundaries and distribution packages, and review upstream compatibility when updating the lockfile.
+Versions are resolved in Cargo.lock. awww IPC uses pinned upstream code (awww 0.12.1); keep the pin aligned with the installed wallpaper backend. Niri configurations are checked with the installed `niri validate`. No dependency's future maintenance can be guaranteed. Prefer supported protocol boundaries and distribution packages, and review upstream compatibility when updating the lockfile.
 
-GUI/protocol regression checks use Sway and wtype on private buses and Wayland sockets. Python/GObject, formatters and linters are development requirements.
+GUI/protocol regression checks use Sway and wtype on private buses and Wayland sockets, and the reload splash check needs grim. The display unit tests run the installed `niri validate`. Python/GObject, formatters and linters are development requirements.
