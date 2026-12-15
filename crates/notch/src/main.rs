@@ -7,7 +7,7 @@ mod surface;
 mod ui;
 
 use gtk::{gio, glib, prelude::*};
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, ffi::OsString, rc::Rc};
 
 fn load_style() -> Result<(), String> {
     let provider: gtk::CssProvider = glib::Object::new();
@@ -31,6 +31,16 @@ fn load_style() -> Result<(), String> {
     }
     Ok(())
 }
+fn arguments(args: impl Iterator<Item = OsString>) -> Option<Vec<String>> {
+    let args: Vec<String> = args
+        .map(|arg| arg.into_string().ok())
+        .collect::<Option<_>>()?;
+    (args.len() <= 2
+        && args
+            .get(1)
+            .is_none_or(|arg| ["--check", "--toggle", "--quit"].contains(&arg.as_str())))
+    .then_some(args)
+}
 fn main() -> glib::ExitCode {
     // Not MALLOC_ARENA_MAX or GLIBC_TUNABLES: apps launched from the notch would inherit them.
     #[cfg(target_env = "gnu")]
@@ -38,19 +48,14 @@ fn main() -> glib::ExitCode {
         libc::mallopt(libc::M_ARENA_MAX, 2);
         libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024);
     }
-    let args: Vec<String> = std::env::args().collect();
-    if args.len() > 2
-        || args
-            .get(1)
-            .is_some_and(|arg| !["--check", "--toggle", "--quit"].contains(&arg.as_str()))
-    {
+    let Some(args) = arguments(std::env::args_os()) else {
         eprintln!("Usage: hype-notch [--toggle|--quit|--check]");
         return glib::ExitCode::from(2);
-    }
+    };
     if args.get(1).is_some_and(|arg| arg == "--check") {
         return match load_style() {
             Ok(()) => {
-                println!("Rust GTK4, layer-shell and embedded style ready");
+                println!("GTK4 and layer-shell libraries loaded; embedded style OK");
                 glib::ExitCode::SUCCESS
             }
             Err(error) => {
@@ -74,7 +79,7 @@ fn main() -> glib::ExitCode {
             std::process::exit(1);
         }
         glib::spawn_future_local(hype_desktop::scope::adopt_self(
-            "hype-notch",
+            "notch",
             hype_desktop::scope::Slice::Session,
         ));
     });
@@ -110,14 +115,14 @@ fn main() -> glib::ExitCode {
         state.take();
     });
     let weak = app.downgrade();
-    let term = glib_unix::unix_signal_add_local(15, move || {
+    let term = glib_unix::unix_signal_add_local(libc::SIGTERM, move || {
         if let Some(app) = weak.upgrade() {
             app.quit();
         }
         glib::ControlFlow::Continue
     });
     let weak = app.downgrade();
-    let interrupt = glib_unix::unix_signal_add_local(2, move || {
+    let interrupt = glib_unix::unix_signal_add_local(libc::SIGINT, move || {
         if let Some(app) = weak.upgrade() {
             app.quit();
         }
@@ -138,4 +143,21 @@ fn main() -> glib::ExitCode {
     interrupt.remove();
     restart.remove();
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::ffi::OsStringExt;
+
+    #[test]
+    fn arguments_accept_one_known_flag_and_reject_invalid_text() {
+        let parse =
+            |args: &[&[u8]]| arguments(args.iter().map(|arg| OsString::from_vec(arg.to_vec())));
+        assert_eq!(parse(&[b"hype-notch"]), Some(vec!["hype-notch".into()]));
+        assert!(parse(&[b"hype-notch", b"--toggle"]).is_some());
+        assert!(parse(&[b"hype-notch", b"--open"]).is_none());
+        assert!(parse(&[b"hype-notch", b"--quit", b"--check"]).is_none());
+        assert!(parse(&[b"hype-notch", b"--\xff"]).is_none());
+    }
 }

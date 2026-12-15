@@ -1,7 +1,7 @@
 use crate::{
     controller::Controller,
     model::{FocusTimer, Stopwatch, stopwatch_text},
-    morph::Morph,
+    morph::{Morph, PILL, RADIUS, WIDTH},
     services::{Backlight, Media},
     shelf::{CachedFile, MAX_ITEMS, cache_dir, is_png, thumbnail},
     surface::rounded_region,
@@ -24,10 +24,13 @@ pub enum State {
 
 const FULL_HEIGHT: i32 = 820;
 const PILL_PAD: i32 = 12;
+const SETTLE_DELAY: Duration = Duration::from_secs(2);
+const ROOM_TIMEOUT_US: i64 = 100_000;
+const GEOMETRY_TIMEOUT_US: i64 = 200_000;
 
 pub(crate) fn window_height(state: State, settled: bool, top: i32, header: i32) -> i32 {
     if state == State::Hidden && settled {
-        (top + header.max(8 + PILL_PAD)).min(FULL_HEIGHT)
+        (top + header.max(PILL.1 as i32 + PILL_PAD)).min(FULL_HEIGHT)
     } else {
         FULL_HEIGHT
     }
@@ -272,11 +275,11 @@ impl View {
             .title("Niri Notch")
             .decorated(false)
             .resizable(false)
-            .default_width(400)
+            .default_width(WIDTH)
             .default_height(FULL_HEIGHT)
             .build();
         window.set_widget_name("niri-notch");
-        window.set_size_request(400, FULL_HEIGHT);
+        window.set_size_request(WIDTH, FULL_HEIGHT);
         window.init_layer_shell();
         window.set_namespace(Some("hype-notch"));
         window.set_monitor(Some(monitor));
@@ -296,8 +299,8 @@ impl View {
         let flow_button = gtk::Button::new();
         flow_button.set_focus_on_click(false);
         flow_button.set_widget_name("notch-dictation");
-        flow_button.set_size_request(400, -1);
-        // Widget margins sit outside the allocation, so the blur region matches.
+        flow_button.set_size_request(WIDTH, -1);
+        // Widget margins sit outside the allocation, so the input region matches.
         flow_button.set_margin_top(2);
         flow_button.set_margin_bottom(8);
         let capsule = gtk::Box::new(gtk::Orientation::Horizontal, 10);
@@ -1340,9 +1343,8 @@ impl View {
             source.remove();
         }
         let weak = Rc::downgrade(self);
-        *self.settle_source.borrow_mut() = Some(glib::timeout_add_local_once(
-            Duration::from_secs(2),
-            move || {
+        *self.settle_source.borrow_mut() =
+            Some(glib::timeout_add_local_once(SETTLE_DELAY, move || {
                 let Some(this) = weak.upgrade() else {
                     return;
                 };
@@ -1355,31 +1357,38 @@ impl View {
                     this.fit_window(true);
                     trim_heap();
                 }
-            },
-        ));
+            }));
+    }
+    fn morph_top(&self) -> f64 {
+        self.morph
+            .compute_bounds(&self.window)
+            .map_or(0.0, |bounds| f64::from(bounds.y()))
     }
     fn fit_window(&self, settled: bool) {
-        let morph_top = self
-            .morph
-            .compute_bounds(&self.window)
-            .map_or(0, |bounds| bounds.y().round() as i32);
-        let top = self.flow_button.measure(gtk::Orientation::Vertical, 400).1 + morph_top
-            - self.flow.height();
-        let header = self.header.measure(gtk::Orientation::Vertical, 400).1;
-        let height = window_height(self.state.get(), settled, top, header);
+        let height = if settled {
+            let top = self
+                .flow_button
+                .measure(gtk::Orientation::Vertical, WIDTH)
+                .1
+                + self.morph_top().round() as i32
+                - self.flow.height();
+            let header = self.header.measure(gtk::Orientation::Vertical, WIDTH).1;
+            window_height(self.state.get(), settled, top, header)
+        } else {
+            FULL_HEIGHT
+        };
         if self.window.default_height() != height {
-            self.window.set_size_request(400, height);
-            self.window.set_default_size(400, height);
+            self.window.set_size_request(WIDTH, height);
+            self.window.set_default_size(WIDTH, height);
         }
     }
     fn retarget(self: &Rc<Self>) {
         let (width, height, header) = self.target();
         let room = self.window.height();
-        let top = self
-            .morph
-            .compute_bounds(&self.window)
-            .map_or(0.0, |bounds| f64::from(bounds.y()));
-        if self.window.is_mapped() && room < FULL_HEIGHT && top + height > f64::from(room) {
+        if self.window.is_mapped()
+            && room < FULL_HEIGHT
+            && self.morph_top() + height > f64::from(room)
+        {
             self.wait_for_room();
         } else {
             self.morph.retarget(width, height, header);
@@ -1395,7 +1404,7 @@ impl View {
             let Some(this) = weak.upgrade() else {
                 return glib::ControlFlow::Break;
             };
-            if window.height() < FULL_HEIGHT && clock.frame_time() - start < 100_000 {
+            if window.height() < FULL_HEIGHT && clock.frame_time() - start < ROOM_TIMEOUT_US {
                 return glib::ControlFlow::Continue;
             }
             this.room_tick.take();
@@ -1408,7 +1417,7 @@ impl View {
     fn target(&self) -> (f64, f64, i32) {
         let header = self
             .header
-            .measure(gtk::Orientation::Vertical, 400)
+            .measure(gtk::Orientation::Vertical, WIDTH)
             .1
             .max(9);
         let flow_visible = self
@@ -1420,13 +1429,13 @@ impl View {
                 if flow_visible {
                     (0.0, 0.0)
                 } else {
-                    (76.0, 8.0)
+                    PILL
                 }
             }
-            State::Peek => (400.0, f64::from(header)),
+            State::Peek => (f64::from(WIDTH), f64::from(header)),
             State::Shelf | State::Open => (
-                400.0,
-                f64::from(self.surface.measure(gtk::Orientation::Vertical, 400).1),
+                f64::from(WIDTH),
+                f64::from(self.surface.measure(gtk::Orientation::Vertical, WIDTH).1),
             ),
         };
         (width, height, header)
@@ -1448,7 +1457,7 @@ impl View {
             let settled = frames.get() >= 2
                 && !this.morph.animating()
                 && this.flow.reveals_child() == this.flow.is_child_revealed();
-            if settled || clock.frame_time() - start >= 200_000 {
+            if settled || clock.frame_time() - start >= GEOMETRY_TIMEOUT_US {
                 this.geometry_tick.take();
                 glib::ControlFlow::Break
             } else {
@@ -1487,7 +1496,7 @@ impl View {
                         h + PILL_PAD,
                     ));
                 } else {
-                    let _ = input.union(&rounded_region(x, y, w, h, 22));
+                    let _ = input.union(&rounded_region(x, y, w, h, RADIUS));
                 }
             }
         }
@@ -1934,7 +1943,6 @@ pub(crate) fn top_margin(state: State) -> i32 {
 }
 pub fn flow_desktop() -> Option<gio_unix::DesktopAppInfo> {
     gio_unix::DesktopAppInfo::new("dev.hype.Flow.desktop")
-        .or_else(|| gio_unix::DesktopAppInfo::new("hype-flow.desktop"))
 }
 impl Drop for View {
     fn drop(&mut self) {

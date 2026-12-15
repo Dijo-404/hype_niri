@@ -157,7 +157,7 @@ impl Controller {
             view.window.present();
             view.refresh_clocks();
             view.refresh_weather();
-            view.refresh_media(&self.media_state());
+            view.refresh_media(&self.select_media());
             view.refresh_flow();
             view.refresh_shelf(&self.shelf_files());
         }
@@ -331,8 +331,8 @@ impl Controller {
                 Some("org.freedesktop.DBus"),
                 Some("NameOwnerChanged"),
                 Some("/org/freedesktop/DBus"),
-                None,
-                gio::DBusSignalFlags::NONE,
+                Some("org.mpris.MediaPlayer2"),
+                gio::DBusSignalFlags::MATCH_ARG0_NAMESPACE,
                 move |signal| {
                     let Some((name, _, owner)) =
                         signal.parameters.get::<(String, String, String)>()
@@ -507,7 +507,7 @@ impl Controller {
             this.refresh_media();
         });
     }
-    fn media_state(&self) -> Media {
+    fn select_media(&self) -> Media {
         let players = self.media.borrow();
         let selected = players
             .values()
@@ -521,27 +521,27 @@ impl Controller {
         if let Some(proxy) = selected {
             return Media::from_proxy(proxy);
         }
-        players
-            .values()
-            .find(|proxy| Media::from_proxy(proxy).playing)
-            .or_else(|| {
-                players
-                    .values()
-                    .find(|proxy| Media::from_proxy(proxy).active())
-            })
-            .or_else(|| players.values().next())
-            .map(|proxy| Media {
+        let media: Vec<_> = players.values().map(Media::from_proxy).collect();
+        let index = media
+            .iter()
+            .position(|media| media.playing)
+            .or_else(|| media.iter().position(Media::active))
+            .unwrap_or(0);
+        media
+            .into_iter()
+            .nth(index)
+            .map(|media| Media {
                 can_play: false,
                 can_pause: false,
                 can_previous: false,
                 can_next: false,
-                ..Media::from_proxy(proxy)
+                ..media
             })
             .unwrap_or_default()
     }
     fn refresh_media(&self) {
         // Still read the state: it updates the player that media_action controls.
-        let state = self.media_state();
+        let state = self.select_media();
         if *self.last_media.borrow() == state {
             return;
         }

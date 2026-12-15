@@ -1,105 +1,3 @@
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn focus_pause_resume_and_completion() {
-        let mut timer = FocusTimer::default();
-        timer.toggle(100_000_000);
-        assert_eq!(timer.update(160_200_000), None);
-        assert_eq!(timer.remaining, 1440);
-        timer.toggle(170_000_000);
-        assert_eq!(timer.remaining, 1430);
-        timer.update(900_000_000);
-        assert_eq!(timer.remaining, 1430);
-        timer.toggle(1_000_000_000);
-        assert_eq!(timer.update(2_429_999_999), None);
-        assert_eq!(timer.remaining, 1);
-        assert_eq!(timer.update(2_430_000_000), Some("Focus"));
-        assert_eq!(timer.remaining, 300);
-        assert_eq!(timer.update(99_999_000_000), None);
-        assert!(timer.on_break);
-        assert!(!timer.running());
-    }
-
-    #[test]
-    fn skip_preserves_run_state_and_reset_restores_focus() {
-        let mut timer = FocusTimer::default();
-        timer.skip(0);
-        assert!(timer.on_break);
-        assert!(!timer.running());
-        timer.toggle(0);
-        timer.skip(10_000_000);
-        assert_eq!(timer.remaining, 1500);
-        assert!(!timer.on_break);
-        assert_eq!(timer.update(1_510_000_000), Some("Focus"));
-        timer.toggle(1_600_000_000);
-        assert_eq!(timer.update(1_900_000_000), Some("Break"));
-        timer = FocusTimer::default();
-        assert_eq!(timer.remaining, 1500);
-        assert!(!timer.running());
-    }
-
-    #[test]
-    fn timer_waits_for_the_next_shown_second_or_the_deadline() {
-        let mut timer = FocusTimer::default();
-        assert_eq!(timer.wait(0, true), None);
-        timer.toggle(0);
-        assert_eq!(timer.wait(0, true), Some(1_000_000));
-        assert_eq!(timer.wait(250_000, true), Some(750_000));
-        assert_eq!(timer.wait(250_000, false), Some(1_499_750_000));
-        assert_eq!(timer.wait(1_500_000_001, true), Some(0));
-        let start = now();
-        assert!(start > 0 && now() >= start);
-    }
-
-    #[test]
-    fn stopwatch_preserves_paused_time_and_formats_hours() {
-        let mut watch = Stopwatch::default();
-        watch.toggle(0);
-        assert_eq!(watch.elapsed(1_500_000), 1_500_000);
-        watch.toggle(2_000_000);
-        assert_eq!(watch.elapsed(9_000_000), 2_000_000);
-        watch.toggle(10_000_000);
-        assert_eq!(watch.elapsed(10_500_000), 2_500_000);
-        assert_eq!(stopwatch_text(61_250_000), "01:01.2");
-        assert_eq!(stopwatch_text(3_725_000_000), "1:02:05");
-    }
-
-    #[test]
-    fn weather_validates_fields_and_uses_city_only() {
-        let weather =
-            Weather::parse("Partly cloudy|+21°C|+20°C|40%|Testville, Region, IN\n").unwrap();
-        assert_eq!(weather.temperature, "21°C");
-        assert_eq!(weather.place, "Testville");
-        assert_eq!(weather.detail, "Feels 20°C · 40% humidity");
-        assert_eq!(weather.icon(), "weather-few-clouds-symbolic");
-        for text in ["", "bad", "||||", "Sunny||+20°C|40%|City"] {
-            assert!(Weather::parse(text).is_none());
-        }
-        assert_eq!(weather_icon("Light snow showers"), "weather-snow-symbolic");
-        assert_eq!(
-            weather_icon("Thundery outbreaks possible"),
-            "weather-storm-symbolic"
-        );
-        assert_eq!(weather_icon("Smoky haze"), "weather-fog-symbolic");
-        assert_eq!(weather_icon("Moderate rain"), "weather-showers-symbolic");
-    }
-
-    #[test]
-    fn animation_has_original_curve_and_even_widths() {
-        assert_eq!(ease(0.0), 0.0);
-        assert_eq!(ease(1.0), 1.0);
-        assert!((ease(0.245) - 0.77).abs() < 0.001);
-        let mut last = 0.0;
-        for i in 1..100 {
-            let value = ease(f64::from(i) / 100.0);
-            assert!(value >= last && value < 1.0);
-            last = value;
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct FocusTimer {
     pub on_break: bool,
@@ -284,24 +182,6 @@ pub fn ease(t: f64) -> f64 {
     3.0 * (1.0 - u).powi(2) * u * 0.72 + 3.0 * (1.0 - u) * u * u + u * u * u
 }
 
-#[cfg(test)]
-mod write_queue_tests {
-    use super::*;
-    #[test]
-    fn writes_serialize_and_keep_only_latest_pending_value() {
-        let mut queue = WriteQueue::default();
-        assert_eq!(queue.request(10), Some(10));
-        let read_revision = queue.revision();
-        assert_eq!(queue.request(20), None);
-        assert_eq!(queue.request(85), None);
-        assert!(queue.busy());
-        assert_eq!(queue.finish(), Some(85));
-        assert_eq!(queue.finish(), None);
-        assert!(!queue.busy());
-        assert_ne!(queue.revision(), read_revision);
-    }
-}
-
 pub struct WriteQueue<T> {
     busy: bool,
     pending: Option<T>,
@@ -336,5 +216,121 @@ impl<T> WriteQueue<T> {
     }
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn focus_pause_resume_and_completion() {
+        let mut timer = FocusTimer::default();
+        timer.toggle(100_000_000);
+        assert_eq!(timer.update(160_200_000), None);
+        assert_eq!(timer.remaining, 1440);
+        timer.toggle(170_000_000);
+        assert_eq!(timer.remaining, 1430);
+        timer.update(900_000_000);
+        assert_eq!(timer.remaining, 1430);
+        timer.toggle(1_000_000_000);
+        assert_eq!(timer.update(2_429_999_999), None);
+        assert_eq!(timer.remaining, 1);
+        assert_eq!(timer.update(2_430_000_000), Some("Focus"));
+        assert_eq!(timer.remaining, 300);
+        assert_eq!(timer.update(99_999_000_000), None);
+        assert!(timer.on_break);
+        assert!(!timer.running());
+    }
+
+    #[test]
+    fn skip_preserves_run_state_and_reset_restores_focus() {
+        let mut timer = FocusTimer::default();
+        timer.skip(0);
+        assert!(timer.on_break);
+        assert!(!timer.running());
+        timer.toggle(0);
+        timer.skip(10_000_000);
+        assert_eq!(timer.remaining, 1500);
+        assert!(!timer.on_break);
+        assert_eq!(timer.update(1_510_000_000), Some("Focus"));
+        timer.toggle(1_600_000_000);
+        assert_eq!(timer.update(1_900_000_000), Some("Break"));
+        timer = FocusTimer::default();
+        assert_eq!(timer.remaining, 1500);
+        assert!(!timer.running());
+    }
+
+    #[test]
+    fn timer_waits_for_the_next_shown_second_or_the_deadline() {
+        let mut timer = FocusTimer::default();
+        assert_eq!(timer.wait(0, true), None);
+        timer.toggle(0);
+        assert_eq!(timer.wait(0, true), Some(1_000_000));
+        assert_eq!(timer.wait(250_000, true), Some(750_000));
+        assert_eq!(timer.wait(250_000, false), Some(1_499_750_000));
+        assert_eq!(timer.wait(1_500_000_001, true), Some(0));
+        let start = now();
+        assert!(start > 0 && now() >= start);
+    }
+
+    #[test]
+    fn stopwatch_preserves_paused_time_and_formats_hours() {
+        let mut watch = Stopwatch::default();
+        watch.toggle(0);
+        assert_eq!(watch.elapsed(1_500_000), 1_500_000);
+        watch.toggle(2_000_000);
+        assert_eq!(watch.elapsed(9_000_000), 2_000_000);
+        watch.toggle(10_000_000);
+        assert_eq!(watch.elapsed(10_500_000), 2_500_000);
+        assert_eq!(stopwatch_text(61_250_000), "01:01.2");
+        assert_eq!(stopwatch_text(3_725_000_000), "1:02:05");
+    }
+
+    #[test]
+    fn weather_validates_fields_and_uses_city_only() {
+        let weather =
+            Weather::parse("Partly cloudy|+21°C|+20°C|40%|Testville, Region, IN\n").unwrap();
+        assert_eq!(weather.temperature, "21°C");
+        assert_eq!(weather.place, "Testville");
+        assert_eq!(weather.detail, "Feels 20°C · 40% humidity");
+        assert_eq!(weather.icon(), "weather-few-clouds-symbolic");
+        for text in ["", "bad", "||||", "Sunny||+20°C|40%|City"] {
+            assert!(Weather::parse(text).is_none());
+        }
+        assert_eq!(weather_icon("Light snow showers"), "weather-snow-symbolic");
+        assert_eq!(
+            weather_icon("Thundery outbreaks possible"),
+            "weather-storm-symbolic"
+        );
+        assert_eq!(weather_icon("Smoky haze"), "weather-fog-symbolic");
+        assert_eq!(weather_icon("Moderate rain"), "weather-showers-symbolic");
+    }
+
+    #[test]
+    fn animation_has_original_curve() {
+        assert_eq!(ease(0.0), 0.0);
+        assert_eq!(ease(1.0), 1.0);
+        assert!((ease(0.245) - 0.77).abs() < 0.001);
+        let mut last = 0.0;
+        for i in 1..100 {
+            let value = ease(f64::from(i) / 100.0);
+            assert!(value >= last && value < 1.0);
+            last = value;
+        }
+    }
+
+    #[test]
+    fn writes_serialize_and_keep_only_latest_pending_value() {
+        let mut queue = WriteQueue::default();
+        assert_eq!(queue.request(10), Some(10));
+        let read_revision = queue.revision();
+        assert_eq!(queue.request(20), None);
+        assert_eq!(queue.request(85), None);
+        assert!(queue.busy());
+        assert_eq!(queue.finish(), Some(85));
+        assert_eq!(queue.finish(), None);
+        assert!(!queue.busy());
+        assert_ne!(queue.revision(), read_revision);
     }
 }
