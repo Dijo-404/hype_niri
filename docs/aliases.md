@@ -1,6 +1,6 @@
 # Zsh Aliases
 
-Aliases to speed up your terminal workflow in Hype Niri. The installer replaces `~/.zshrc`; put your own additions in `~/.zshrc.local`, which it sources last and leaves alone.
+Aliases to speed up your terminal workflow in Hype Niri. The installer replaces `~/.zshrc`, so put your own additions in `~/.zshrc.local`. Hype's `.zshrc` sources that file last, and the installer never changes it.
 
 ## Navigation & Listing
 
