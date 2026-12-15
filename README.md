@@ -250,7 +250,7 @@ git clone https://github.com/Dijo-404/hype_niri.git
 cd hype_niri
 sudo pacman -Syu --needed base-devel rust gtk4 gtk4-layer-shell libpulse
 cargo test --workspace --locked
-cargo build --workspace --bins --locked
+cargo build --workspace --locked
 ```
 
 Run the regression suites against the debug binaries. The runtime tests use private Bubblewrap and D-Bus fixtures and need `python-gobject`, `bubblewrap`, and `dbus`. The GUI suite creates a private headless Sway session and requires Sway and `wtype`; its reload splash check also needs `grim`.

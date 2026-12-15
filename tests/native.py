@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Exercise hype-control against private typed D-Bus services and temporary sysfs.
 
-Run with /usr/bin/python3 after cargo build -p hype-desktop. No desktop control
+Run with /usr/bin/python3 after cargo build --workspace. No desktop control
 commands are mocked: bubblewrap gives each real client a private PID namespace,
 network namespace, /proc, /run and /sys so Waybar signals cannot escape tests.
 """
