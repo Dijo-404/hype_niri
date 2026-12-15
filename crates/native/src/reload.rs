@@ -212,14 +212,14 @@ async fn restart(name: &str) -> Result<bool> {
     let exe = env::current_exe()?;
     match name {
         "bar" => {
-            let old = runtime::processes(|pid| matches(Target::Name("waybar"), pid))?;
+            stop(Target::Name("waybar"), libc::SIGTERM)?;
             let mut start = Command::new(&exe)
-                .args(["start-waybar", "--restart"])
+                .arg("start-waybar")
                 .stdin(Stdio::null())
                 .spawn()?;
             ready(deadline, async || {
                 healthy(&mut start)?;
-                Ok(exited(&old) && layers_present("waybar").unwrap_or(false))
+                Ok(layers_present("waybar").unwrap_or(false))
             })
             .await
         }
@@ -271,8 +271,11 @@ async fn restart(name: &str) -> Result<bool> {
                 )?);
             }
             helpers::start_tray_applets().await?;
+            // start_tray_applets keeps one applet per user, so another session's copy counts.
             ready(deadline, async || {
-                Ok(applets.iter().all(|applet| running(Target::Name(applet))))
+                Ok(applets
+                    .iter()
+                    .all(|applet| runtime::named_processes(applet).next().is_some()))
             })
             .await
         }
@@ -414,6 +417,14 @@ async fn reload() -> Result<()> {
 }
 
 pub async fn run(args: &[String]) -> Result<()> {
+    if ["WAYLAND_DISPLAY", "NIRI_SOCKET"]
+        .into_iter()
+        .any(|name| env::var_os(name).is_none_or(|value| value.is_empty()))
+    {
+        return Err(err(
+            "reload-desktop needs WAYLAND_DISPLAY and NIRI_SOCKET from the Niri session",
+        ));
+    }
     match args {
         [] => reload().await,
         [name] if restart(name).await? => Ok(()),

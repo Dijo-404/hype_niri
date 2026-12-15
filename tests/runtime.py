@@ -11,6 +11,8 @@ from pathlib import Path
 
 from fixture import RuntimeFixture
 
+SESSION = {"WAYLAND_DISPLAY": "wayland-test"}
+
 
 class RuntimeTests(RuntimeFixture):
     def waybar_fixture(self):
@@ -403,9 +405,10 @@ class RuntimeTests(RuntimeFixture):
         notch = self.root / "notch-env"
         notch.write_text(
             "[[ $0 == */hype-notch ]] || return 0\n"
-            '[[ -z $WAYLAND_DISPLAY ]] || { printf "%s" "$$" > "$FIXTURE_ROOT/other.pid"; '
+            '[[ $WAYLAND_DISPLAY != other ]] || { printf "%s" "$$" > "$FIXTURE_ROOT/other.pid"; '
             f"{loop}; }}\n" + component("notch", "hype-notch")
         )
+        session = SESSION | {"BASH_ENV": str(notch)}
         self.isolated(
             "control start-waybar &\n"
             '"$HOME/.config/scripts/hype-notch" < /dev/null &\n'
@@ -420,7 +423,7 @@ class RuntimeTests(RuntimeFixture):
             'warp=$(cat "$FIXTURE_ROOT/warp-taskbar.pid")\n'
             "control reload-desktop\n"
             'kill -0 "$other" "$warp"',
-            extra_env={"BASH_ENV": str(notch)},
+            extra_env=session,
         )
         started = [line.split()[0] for line in self.log.read_text().splitlines()]
         for name, count in [
@@ -456,7 +459,7 @@ class RuntimeTests(RuntimeFixture):
             'rm "$FIXTURE_ROOT/waybar.pid"\n'
             "if control reload-desktop; then exit 3; fi\n"
             'kill -0 "$(cat "$FIXTURE_ROOT/waybar.pid")"',
-            extra_env={"BASH_ENV": str(notch)},
+            extra_env=session,
             timeout=20,
         )
         self.assertLess(time.monotonic() - began, 11.5)
@@ -469,8 +472,16 @@ class RuntimeTests(RuntimeFixture):
         self.log.unlink()
         with (self.runtime / "hype-reload.lock").open("w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            self.control("reload-desktop")
+            self.control("reload-desktop", extra_env=SESSION)
         self.assertFalse(self.log.exists())
+
+    def test_reload_desktop_refuses_outside_the_niri_session(self):
+        self.mock("waybar", 'touch "$FIXTURE_LOG"')
+        for env in ({}, SESSION | {"NIRI_SOCKET": ""}):
+            result = self.control("reload-desktop", extra_env=env, status=1)
+            self.assertIn("needs WAYLAND_DISPLAY and NIRI_SOCKET", result.stderr)
+        self.assertFalse(self.log.exists())
+        self.assertEqual(self.niri_actions(), [])
 
     def test_reload_reports_wallpaper_failed_while_its_lock_is_held(self):
         self.mock(
@@ -486,7 +497,8 @@ class RuntimeTests(RuntimeFixture):
                 "awww-daemon &\n"
                 'wait_for "$FIXTURE_ROOT/awww.pid"\n'
                 "if control reload-desktop wallpaper; then exit 3; fi\n"
-                '! kill -0 "$(cat "$FIXTURE_ROOT/awww.pid")"'
+                '! kill -0 "$(cat "$FIXTURE_ROOT/awww.pid")"',
+                extra_env=SESSION,
             )
         self.assertIn("Wallpaper did not become ready", failed.stderr)
 
