@@ -20,6 +20,37 @@ fn until(mut condition: impl FnMut() -> bool) {
     }
     assert!(condition(), "service did not settle");
 }
+fn sway(command: &str) {
+    use std::io::{Read, Write};
+    let socket = std::fs::read_dir(glib::user_runtime_dir())
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("sway-ipc."))
+        })
+        .expect("Sway IPC socket");
+    let mut stream = std::os::unix::net::UnixStream::connect(socket).unwrap();
+    let length = u32::try_from(command.len()).unwrap();
+    stream
+        .write_all(
+            &[
+                b"i3-ipc".as_slice(),
+                &length.to_ne_bytes(),
+                &0_u32.to_ne_bytes(),
+                command.as_bytes(),
+            ]
+            .concat(),
+        )
+        .unwrap();
+    let mut header = [0; 14];
+    stream.read_exact(&mut header).unwrap();
+    let mut reply = vec![0; u32::from_ne_bytes(header[6..10].try_into().unwrap()) as usize];
+    stream.read_exact(&mut reply).unwrap();
+    let reply: String = String::from_utf8_lossy(&reply).split_whitespace().collect();
+    assert!(reply.contains("\"success\":true"), "{command}: {reply}");
+}
 fn metadata(next: bool) -> glib::Variant {
     HashMap::from([
         (
@@ -75,7 +106,11 @@ fn gtk4_parity_and_native_dbus() {
         std::env::var("HYPE_NATIVE_PROTOCOL_TESTS").as_deref(),
         Ok("1")
     );
-    for private in [glib::user_config_dir(), glib::user_cache_dir()] {
+    for private in [
+        glib::user_config_dir(),
+        glib::user_cache_dir(),
+        glib::user_runtime_dir(),
+    ] {
         assert!(
             private.starts_with(std::env::temp_dir()),
             "Refuse to test against the desktop configuration and shelf"
@@ -722,6 +757,8 @@ fn gtk4_parity_and_native_dbus() {
     assert_eq!(other.window.height(), 820);
     assert!(other.morph.height() > 200);
     other.collapse();
+    let removed = Rc::downgrade(&other);
+    let output = other.monitor.connector().unwrap();
     drop(other);
     for tick in overflow_ticks {
         tick.remove();
@@ -731,6 +768,16 @@ fn gtk4_parity_and_native_dbus() {
         "notch clipped by {} px",
         overflow.get()
     );
+    sway(&format!("output {output} disable"));
+    until(|| shared.views.borrow().len() == 1);
+    assert!(removed.upgrade().is_none());
+    assert!(Rc::ptr_eq(&shared.views.borrow()[0], &view));
+    sway(&format!("output {output} enable"));
+    until(|| shared.views.borrow().len() == 2);
+    let added = shared.views.borrow()[1].clone();
+    assert_eq!(added.monitor.connector().as_deref(), Some(output.as_str()));
+    until(|| added.window.is_mapped());
+    drop(added);
     let kept = fixture.path().join("kept.txt");
     std::fs::write(&kept, "kept").unwrap();
     view.store_paths(vec![kept], 1);

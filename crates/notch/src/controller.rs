@@ -122,9 +122,12 @@ impl Controller {
         this.sync_monitors();
         let monitors = gtk::gdk::Display::default().unwrap().monitors();
         let weak = Rc::downgrade(&this);
-        monitors.connect_items_changed(move |_, _, _, _| {
+        monitors.connect_items_changed(move |_, _, _, added| {
             if let Some(this) = weak.upgrade() {
                 this.sync_monitors();
+                if added > 0 {
+                    glib::timeout_add_local_once(OUTPUT_SETTLE, sync_wallpaper);
+                }
             }
         });
         this.start_services();
@@ -800,7 +803,26 @@ fn prune_shelf(controller: &Rc<Controller>) {
         }
     });
 }
+fn sync_wallpaper() {
+    let spawned = std::env::current_exe()
+        .map_err(|error| error.to_string())
+        .and_then(|exe| {
+            gio::Subprocess::newv(
+                &[
+                    exe.with_file_name("hype-control").as_os_str(),
+                    "wallpaper".as_ref(),
+                    "sync".as_ref(),
+                ],
+                gio::SubprocessFlags::NONE,
+            )
+            .map_err(|error| error.to_string())
+        });
+    if let Err(error) = spawned {
+        eprintln!("Could not sync the wallpaper: {error}");
+    }
+}
 pub const WEATHER_RETRY: u32 = 120;
+const OUTPUT_SETTLE: Duration = Duration::from_secs(1);
 
 fn clock_delay(visible: bool, stopwatch: bool, timer: &FocusTimer, now: i64) -> Option<Duration> {
     if visible && stopwatch {
