@@ -177,15 +177,15 @@ impl Installer {
             return Err(error(format!("{scope} service unit unavailable: {unit}")));
         }
         let (program, prefix) = if user {
-            ("systemctl", "--user")
+            ("systemctl", vec!["--user"])
         } else {
-            ("sudo", "systemctl")
+            self.as_root("systemctl", &[])
         };
-        if start && self.succeeded(program, &[prefix, "enable", "--now", unit]) {
+        if start && self.succeeded(program, &[&prefix[..], &["enable", "--now", unit]].concat()) {
             self.note(format_args!("Enabled and started {scope} service: {unit}"));
             return Ok(());
         }
-        self.checked_output(program, &[prefix, "enable", unit])?;
+        self.checked_output(program, &[&prefix[..], &["enable", unit]].concat())?;
         if start {
             return Err(error(format!(
                 "Enabled {scope} service but could not start: {unit}"
@@ -331,7 +331,7 @@ impl Installer {
     }
 
     fn setup_ly(&self) -> Result<()> {
-        self.command("sudo", &["systemctl", "daemon-reload"])?;
+        self.privileged("systemctl", &["daemon-reload"])?;
         let units = self.checked_output(
             "systemctl",
             &["list-unit-files", "--type=service", "--no-legend"],
@@ -350,7 +350,7 @@ impl Installer {
                 "Ly service unit is missing; install ly before switching display managers",
             ));
         };
-        self.command("sudo", &["systemctl", "enable", "--force", ly])
+        self.privileged("systemctl", &["enable", "--force", ly])
             .map_err(|cause| {
                 error(format!(
                     "Could not enable {ly}; the current display manager was retained: {cause}"
@@ -363,13 +363,13 @@ impl Installer {
             "greetd.service",
         ] {
             if units.contains(&dm) && self.succeeded("systemctl", &["is-enabled", "--quiet", dm]) {
-                self.command("sudo", &["systemctl", "disable", dm]).map_err(|cause| {
+                self.privileged("systemctl", &["disable", dm]).map_err(|cause| {
                     error(format!("Could not disable {dm}; finish the display manager switch before rebooting: {cause}"))
                 })?;
                 self.note(format_args!("Disabled {dm}"));
             }
         }
-        self.command("sudo", &["systemctl", "disable", "getty@tty2.service"])?;
+        self.privileged("systemctl", &["disable", "getty@tty2.service"])?;
         self.note(format_args!("Enabled {ly} for the next boot"));
         Ok(())
     }
@@ -404,7 +404,7 @@ impl Installer {
                     }
                 }
             }
-            self.command("sudo", &["systemctl", "disable", "--now", "docker.service"])?;
+            self.privileged("systemctl", &["disable", "--now", "docker.service"])?;
         }
         self.note(format_args!("Docker starts on demand through its socket"));
         Ok(())
@@ -498,12 +498,17 @@ impl Installer {
         Ok(())
     }
 
-    fn privileged(&self, program: &str, args: &[&str]) -> Result<()> {
+    fn as_root<'a>(&self, program: &'a str, args: &[&'a str]) -> (&'a str, Vec<&'a str>) {
         if self.root == Path::new("/") && effective_uid() == 0 {
-            self.command(program, args)
+            (program, args.to_vec())
         } else {
-            self.command("sudo", &[&[program], args].concat())
+            ("sudo", [&[program], args].concat())
         }
+    }
+
+    fn privileged(&self, program: &str, args: &[&str]) -> Result<()> {
+        let (program, args) = self.as_root(program, args);
+        self.command(program, &args)
     }
 
     fn remove_system(&self, absolute: &str) -> Result<()> {
@@ -970,13 +975,13 @@ impl Installer {
                     "/etc/ufw/ufw.conf",
                 ],
             )?;
-            self.command("sudo", &["systemctl", "enable", "ufw.service"])?;
+            self.privileged("systemctl", &["enable", "ufw.service"])?;
             self.warn(format_args!(
                 "The kernel was updated, so ufw cannot start until you reboot. The firewall will turn on at the next boot."
             ));
             return Ok(());
         }
-        self.command("sudo", &["systemctl", "enable", "ufw.service"])?;
+        self.privileged("systemctl", &["enable", "ufw.service"])?;
         self.note(format_args!(
             "ufw enabled with desktop defaults. Current rules:"
         ));
@@ -1012,9 +1017,8 @@ impl Installer {
             ));
         }
 
-        if let Err(cause) =
-            warp_result(self.output("sudo", &["systemctl", "enable", "--now", "warp-svc"]))
-        {
+        let (program, args) = self.as_root("systemctl", &["enable", "--now", "warp-svc"]);
+        if let Err(cause) = warp_result(self.output(program, &args)) {
             warn_warp(self, "Could not enable and start warp-svc", &cause);
             return Ok(());
         }
@@ -1104,8 +1108,8 @@ impl Installer {
         }
         self.write_system(destination, &contents, 0o644)?;
         let applied = self
-            .command("sudo", &["systemctl", "daemon-reload"])
-            .and_then(|()| self.command("sudo", &["systemctl", "try-restart", "warp-svc"]));
+            .privileged("systemctl", &["daemon-reload"])
+            .and_then(|()| self.privileged("systemctl", &["try-restart", "warp-svc"]));
         if applied.is_err() {
             let _ = self.remove_system(destination);
         }

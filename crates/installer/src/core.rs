@@ -1,16 +1,13 @@
 use crate::{
     Installer, NvidiaNotice, Result,
     config::{TRAY_ICONS, path_arg},
-    error, terminal_color,
+    effective_uid, error, terminal_color,
 };
 use std::os::unix::fs::DirBuilderExt;
 use std::{
     fs,
     io::{self, IsTerminal},
-    os::unix::{
-        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
-        io::AsRawFd,
-    },
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -75,7 +72,7 @@ pub struct InstallLock {
 impl InstallLock {
     pub fn acquire(directory: &Path) -> Result<Self> {
         let meta = fs::symlink_metadata(directory)?;
-        if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } {
+        if !meta.is_dir() || meta.uid() != effective_uid() {
             return Err(error(
                 "Installer runtime directory is not an owned real directory",
             ));
@@ -89,7 +86,7 @@ impl InstallLock {
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(directory.join("hype-niri-install.lock"))?;
         let meta = file.metadata()?;
-        if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } {
+        if !meta.is_file() || meta.uid() != effective_uid() {
             return Err(error("Installer lock is not an owned regular file"));
         }
         Self::lock(file, "Another Hype Niri installation is already running")
@@ -107,14 +104,15 @@ impl InstallLock {
     }
 
     fn lock(file: fs::File, busy: &str) -> Result<Self> {
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(error(busy));
+        match file.try_lock() {
+            Ok(()) => Ok(Self { _file: file }),
+            Err(fs::TryLockError::WouldBlock) => Err(error(busy)),
+            Err(fs::TryLockError::Error(cause)) => Err(cause.into()),
         }
-        Ok(Self { _file: file })
     }
 }
 pub fn runtime_directory() -> Result<PathBuf> {
-    let uid = unsafe { libc::geteuid() };
+    let uid = effective_uid();
     let hint = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(format!("/run/user/{uid}")));

@@ -3,7 +3,7 @@ use std::{
     cell::RefCell,
     collections::{HashMap, VecDeque},
     fs::{self, File},
-    os::{fd::AsRawFd, unix::fs::PermissionsExt},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Command,
     rc::Rc,
@@ -893,10 +893,7 @@ fn stealth_rejects_busy_current_and_legacy_locks_before_external_calls() {
         let mut f = Fixture::new();
         let payload = f.prepare_stealth();
         let file = File::create(f.installer.system(lock)).unwrap();
-        assert_eq!(
-            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-            0
-        );
+        file.try_lock().unwrap();
         assert!(
             f.installer
                 .install_stealth(&payload)
@@ -1179,7 +1176,7 @@ fn validation_warns_about_unapplied_tuning_and_processes_leaked_into_niri() {
             .system("/sys/kernel/mm/transparent_hugepage/enabled"),
         "always [madvise] never\n",
     );
-    let uid = unsafe { libc::geteuid() };
+    let uid = hype_install::effective_uid();
     put(
         &f.installer.system(&format!(
             "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/session.slice/niri.service/cgroup.procs"
