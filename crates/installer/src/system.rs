@@ -118,6 +118,11 @@ const LEGACY_FILES: &[(&str, &str)] = &[
     (OLD_DROPIN, "old-tor-dropin"),
     (OLD_LOG, "old-log"),
 ];
+const STEALTH_DIRECTORIES: &[(&str, u32)] = &[
+    ("/etc/tor/torrc.d", 0o755),
+    ("/etc/systemd/system/tor.service.d", 0o755),
+    ("/etc/sudoers.d", 0o750),
+];
 const STEALTH_FILES: &[(&str, &str)] = &[
     (STEALTH_BINARY, "script"),
     (STEALTH_UNIT, "unit"),
@@ -1820,6 +1825,11 @@ impl Installer {
             .keep();
         let torrc_backup = self.backup_stealth_files(&backup)?;
 
+        let created: Vec<_> = STEALTH_DIRECTORIES
+            .iter()
+            .map(|(path, _)| self.system(path))
+            .filter(|path| !path.is_dir())
+            .collect();
         let old_unit_enabled = self.system(OLD_UNIT).exists()
             && self.succeeded(
                 "systemctl",
@@ -1834,7 +1844,8 @@ impl Installer {
                 Ok(())
             });
         if let Err(cause) = install {
-            let rollback = self.restore_stealth_files(&backup, &torrc_backup, old_unit_enabled);
+            let rollback =
+                self.restore_stealth_files(&backup, &torrc_backup, &created, old_unit_enabled);
             return Err(error(match rollback {
                 Ok(()) => format!(
                     "Stealth installation failed; previous files restored from {}: {cause}",
@@ -1916,6 +1927,7 @@ impl Installer {
         &self,
         backup: &Path,
         torrc: &Path,
+        created: &[PathBuf],
         old_unit_enabled: bool,
     ) -> Result<()> {
         let mut errors = Vec::new();
@@ -1945,6 +1957,19 @@ impl Installer {
                 errors.push(format!("{path}: {cause}"));
             }
         }
+        for directory in created {
+            match fs::remove_dir(directory) {
+                Err(cause)
+                    if !matches!(
+                        cause.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+                    ) =>
+                {
+                    errors.push(format!("{}: {cause}", directory.display()));
+                }
+                _ => {}
+            }
+        }
         if let Err(cause) = self.command("systemctl", &["daemon-reload"]) {
             errors.push(cause.to_string());
         }
@@ -1968,9 +1993,9 @@ impl Installer {
         old_unit_enabled: bool,
     ) -> Result<()> {
         self.write_system(STEALTH_BINARY, binary, 0o755)?;
-        create_directory(&self.system("/etc/tor/torrc.d"), 0o755)?;
-        create_directory(&self.system("/etc/systemd/system/tor.service.d"), 0o755)?;
-        create_directory(&self.system("/etc/sudoers.d"), 0o750)?;
+        for (path, mode) in STEALTH_DIRECTORIES {
+            create_directory(&self.system(path), *mode)?;
+        }
         for (name, path, mode) in STEALTH_CONFIG {
             self.write_system(path, &fs::read(stage.join(name))?, *mode)?;
         }

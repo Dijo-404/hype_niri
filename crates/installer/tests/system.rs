@@ -960,6 +960,10 @@ fn stealth_rolls_back_after_live_visudo_or_final_tor_check_fails() {
         assert!(result.contains("previous files restored"));
         f.assert_legacy_restored();
         assert!(f.installer.system("/var/backups/stealth").is_dir());
+        for created in ["/etc/systemd/system/tor.service.d", "/etc/sudoers.d"] {
+            assert!(!f.installer.system(created).exists(), "{created}");
+        }
+        assert!(f.installer.system("/etc/tor/torrc.d").is_dir());
         if failure == "tor" {
             let log = f.log();
             let disable = log
