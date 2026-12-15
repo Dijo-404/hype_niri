@@ -19,15 +19,8 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-try:
-    from gi.repository import Gio, GLib
-except ImportError:
-    Gio = GLib = None
+from fixture import BINARY, Gio, GLib, start_bus
 
-REPO = Path(__file__).resolve().parents[1]
-BINARY = Path(
-    os.environ.get("HYPE_CONTROL_BINARY", REPO / "target/debug/hype-control")
-).resolve()
 STATUS = BINARY.with_name("hype-status")
 NM = "org.freedesktop.NetworkManager"
 NM_ROOT = "/org/freedesktop/NetworkManager"
@@ -73,27 +66,13 @@ def settings_variant(value):
 
 
 class DesktopBus:
-    def __init__(self, root):
-        self.daemon = subprocess.Popen(
-            [
-                "dbus-daemon",
-                "--session",
-                "--nofork",
-                "--nopidfile",
-                "--print-address=1",
-                f"--address=unix:path={root / 'bus'}",
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        self.address = self.daemon.stdout.readline().strip()
-        if not self.address:
-            raise RuntimeError(self.daemon.stderr.read())
+    def __init__(self, root, add_cleanup):
+        self.address = start_bus(root, add_cleanup)
         self.ready = threading.Event()
         self.errors = []
         self.thread = threading.Thread(target=self._serve, daemon=True)
         self.thread.start()
+        add_cleanup(self.close)
         if not self.ready.wait(5):
             raise RuntimeError("Private D-Bus fixture did not start")
         if self.errors:
@@ -258,7 +237,11 @@ class DesktopBus:
     def get_property(self, _connection, _sender, path, iface, key):
         if iface == PP and key == "Profiles":
             self.power_reads += 1
-        return self.props[path, iface][key]
+        try:
+            return self.props[path, iface][key]
+        except KeyError as error:
+            self.errors.append(error)
+            raise
 
     def set_property(self, _connection, _sender, path, iface, key, value):
         self.power_sets.append(value.unpack())
@@ -462,16 +445,15 @@ class DesktopBus:
         if hasattr(self, "loop"):
             self.invoke(self.loop.quit)
         self.thread.join(timeout=3)
-        self.daemon.terminate()
-        self.daemon.communicate(timeout=3)
 
 
 @unittest.skipUnless(
-    Gio and shutil.which("dbus-daemon") and shutil.which("bwrap") and BINARY.is_file(),
-    "Build hype-control and install python-gobject, dbus-daemon and bubblewrap",
+    Gio and shutil.which("dbus-daemon") and shutil.which("bwrap"),
+    "Install python-gobject, dbus-daemon and bubblewrap",
 )
 class NativeRuntimeTests(unittest.TestCase):
     def setUp(self):
+        self.assertTrue(BINARY.is_file(), f"Build hype-control first: {BINARY}")
         temporary = tempfile.TemporaryDirectory(prefix="hype-native-runtime-")
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
@@ -479,8 +461,7 @@ class NativeRuntimeTests(unittest.TestCase):
         self.runtime.mkdir(mode=0o700)
         self.home = self.root / "home"
         self.home.mkdir()
-        self.bus = DesktopBus(self.root)
-        self.addCleanup(self.bus.close)
+        self.bus = DesktopBus(self.root, self.addCleanup)
         self.environment = os.environ | {
             "HOME": str(self.home),
             "XDG_RUNTIME_DIR": str(self.runtime),

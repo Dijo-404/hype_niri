@@ -8,38 +8,22 @@ import threading
 import unittest
 from pathlib import Path
 
-from gi.repository import Gio, GLib
+from fixture import BINARY, Gio, GLib, start_bus
 
-REPO = Path(__file__).resolve().parents[1]
-BINARY = Path(os.environ.get("HYPE_CONTROL_BINARY", REPO / "target/debug/hype-control"))
 PLAYER = "org.mpris.MediaPlayer2.Player"
 PATH = "/org/mpris/MediaPlayer2"
 
 
 class Players:
-    def __init__(self, root, players):
+    def __init__(self, root, players, add_cleanup):
         self.players = players
         self.events = []
         self.ready = threading.Event()
         self.error = None
-        self.daemon = subprocess.Popen(
-            [
-                "dbus-daemon",
-                "--session",
-                "--nofork",
-                "--nopidfile",
-                "--print-address=1",
-                f"--address=unix:path={root / 'bus'}",
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        self.address = self.daemon.stdout.readline().strip()
-        if not self.address:
-            raise RuntimeError("Private bus did not start")
+        self.address = start_bus(root, add_cleanup)
         self.thread = threading.Thread(target=self.serve, daemon=True)
         self.thread.start()
+        add_cleanup(self.close)
         if not self.ready.wait(5):
             raise RuntimeError("MPRIS fixture did not start")
         if self.error:
@@ -136,17 +120,13 @@ class Players:
         if hasattr(self, "loop"):
             self.loop.quit()
         self.thread.join(3)
-        self.daemon.terminate()
-        self.daemon.communicate(timeout=3)
 
 
 class MediaTests(unittest.TestCase):
     def fixture(self, players):
         temporary = tempfile.TemporaryDirectory(prefix="hype-media-test-")
         self.addCleanup(temporary.cleanup)
-        service = Players(Path(temporary.name), players)
-        self.addCleanup(service.close)
-        return service
+        return Players(Path(temporary.name), players, self.addCleanup)
 
     def run_media(self, service, *args):
         return subprocess.run(
