@@ -11,6 +11,7 @@ async fn run(args: &[String]) -> Result<()> {
         "temperature" => temperature::run("temperature", &["watch".into()]).await,
         "hotspot" => network::watch_status().await,
         "clipboard" if rest == ["watch"] => clipboard::watch().await,
+        "clipboard" if rest.len() == 2 && rest[0] == "owner" => clipboard::owner(&rest[1]),
         "brightness" | "volume" | "mic" | "power-profile" | "auto-power-profile" => {
             controls::run_headless(command, rest).await
         }

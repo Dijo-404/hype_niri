@@ -815,7 +815,8 @@ fn start_owner(entry: &Entry, blobs: &Path) -> Result<()> {
     let (mut parent, child_socket) = UnixStream::pair()?;
     parent.set_read_timeout(Some(OWNER_TIMEOUT))?;
     parent.set_write_timeout(Some(OWNER_TIMEOUT))?;
-    let mut child = Command::new(std::env::current_exe()?)
+    // hype-status serves the selection without loading GTK for the owner's lifetime.
+    let mut child = Command::new(std::env::current_exe()?.with_file_name("hype-status"))
         .args(["clipboard", "owner", &token])
         .stdin(Stdio::from(std::os::fd::OwnedFd::from(child_socket)))
         .stdout(Stdio::null())
@@ -833,9 +834,8 @@ fn start_owner(entry: &Entry, blobs: &Path) -> Result<()> {
     })();
     match transfer {
         Ok(()) => {
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
+            // The owner outlives this short-lived process and is reaped by the session.
+            drop(child);
             Ok(())
         }
         Err(error) => {
@@ -847,7 +847,7 @@ fn start_owner(entry: &Entry, blobs: &Path) -> Result<()> {
         }
     }
 }
-fn owner(token: &str) -> Result<()> {
+pub fn owner(token: &str) -> Result<()> {
     if !token
         .strip_prefix(OWNER_TOKEN_PREFIX)
         .is_some_and(|suffix| {
@@ -923,7 +923,6 @@ pub async fn run(args: &[String]) -> Result<()> {
             }
             Ok(())
         }
-        "owner" if args.len() == 2 => owner(&args[1]),
         "copy" if args.len() == 2 => {
             let (history, blobs) = snapshot()?;
             let entry = history
