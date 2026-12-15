@@ -9,24 +9,24 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub type Result<T> = std::result::Result<T, String>;
+type Result<T> = std::result::Result<T, String>;
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Backlight {
+pub(crate) struct Backlight {
     pub light: backlight::Backlight,
     pub percent: f64,
 }
 
-pub fn brightness_value(percent: f64, maximum: u32) -> u32 {
+fn brightness_value(percent: f64, maximum: u32) -> u32 {
     ((percent.clamp(1.0, 100.0) / 100.0 * f64::from(maximum)).round() as u32)
         .clamp(1, maximum.max(1))
 }
-pub fn read_backlight(root: &Path) -> Result<Backlight> {
+pub(crate) fn read_backlight(root: &Path) -> Result<Backlight> {
     let light = backlight::find(root).ok_or("No backlight device")?;
     let percent = (f64::from(light.current) * 100.0 / f64::from(light.maximum)).clamp(1.0, 100.0);
     Ok(Backlight { light, percent })
 }
-pub async fn set_brightness(device: &Backlight, percent: f64) -> Result<()> {
+pub(crate) async fn set_brightness(device: &Backlight, percent: f64) -> Result<()> {
     let value = brightness_value(percent, device.light.maximum);
     backlight::write(&device.light, value)
         .await
@@ -34,7 +34,7 @@ pub async fn set_brightness(device: &Backlight, percent: f64) -> Result<()> {
 }
 const WEATHER_URL: &str = "https://wttr.in/?format=%C|%t|%f|%h|%l";
 
-pub async fn weather() -> Result<crate::model::Weather> {
+pub(crate) async fn weather() -> Result<crate::model::Weather> {
     let process = gio::Subprocess::newv(
         &["curl", "-fsS", "--max-time", "15", WEATHER_URL].map(std::ffi::OsStr::new),
         gio::SubprocessFlags::STDOUT_PIPE | gio::SubprocessFlags::STDERR_PIPE,
@@ -55,7 +55,7 @@ pub async fn weather() -> Result<crate::model::Weather> {
 const AUDIO_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Default)]
-pub struct Audio(Rc<RefCell<Option<mpsc::Sender<VolumeRequest>>>>);
+pub(crate) struct Audio(Rc<RefCell<Option<mpsc::Sender<VolumeRequest>>>>);
 
 struct VolumeRequest {
     set: Option<f64>,
@@ -77,7 +77,7 @@ impl Drop for VolumeRequest {
 }
 
 impl Audio {
-    pub async fn volume(&self, set: Option<f64>) -> Result<(f64, bool)> {
+    pub(crate) async fn volume(&self, set: Option<f64>) -> Result<(f64, bool)> {
         gio::GioFuture::new(self, move |audio, _, reply| {
             let mut request = VolumeRequest {
                 set,
@@ -147,7 +147,7 @@ fn volume(pulse: &mut Pulse, set: Option<f64>) -> std::io::Result<(f64, bool)> {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Media {
+pub(crate) struct Media {
     pub name: String,
     pub title: String,
     pub artist: String,
@@ -158,7 +158,7 @@ pub struct Media {
     pub can_next: bool,
 }
 impl Media {
-    pub fn from_proxy(proxy: &gio::DBusProxy) -> Self {
+    pub(crate) fn from_proxy(proxy: &gio::DBusProxy) -> Self {
         let boolean = |key| {
             proxy
                 .cached_property(key)
@@ -199,7 +199,7 @@ impl Media {
             can_next: boolean("CanGoNext"),
         }
     }
-    pub fn active(&self) -> bool {
+    pub(crate) fn active(&self) -> bool {
         self.playing || self.can_play || self.can_pause
     }
 }

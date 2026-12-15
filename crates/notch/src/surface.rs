@@ -1,6 +1,12 @@
 use gtk::cairo;
 
-pub fn rounded_region(x: i32, y: i32, width: i32, height: i32, radius: i32) -> cairo::Region {
+pub(crate) fn rounded_region(
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    radius: i32,
+) -> cairo::Region {
     let region = cairo::Region::create();
     if width <= 1 || height <= 1 {
         return region;

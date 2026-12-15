@@ -15,19 +15,19 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-pub const LIFETIME: Duration = Duration::from_secs(10 * 60);
-pub const MAX_ITEMS: usize = 64;
+const LIFETIME: Duration = Duration::from_secs(10 * 60);
+pub(crate) const MAX_ITEMS: usize = 64;
 const MAX_COPY: u64 = 64 << 20;
 const ITEM_PREFIX: &str = "item-";
 const MARKER: &str = ".hype-shelf-item";
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 const PNG_END: &[u8] = b"\0\0\0\0IEND\xae\x42\x60\x82";
 
-pub fn is_png(data: &[u8]) -> bool {
+pub(crate) fn is_png(data: &[u8]) -> bool {
     data.starts_with(PNG_SIGNATURE) && data.ends_with(PNG_END)
 }
 
-pub struct CachedFile {
+pub(crate) struct CachedFile {
     path: PathBuf,
     source: Option<PathBuf>,
     _directory: ItemDir,
@@ -80,7 +80,7 @@ fn open_directory(path: &Path) -> io::Result<fs::File> {
         .open(path)
 }
 
-pub fn prune(root: &Path, now: SystemTime) -> io::Result<Vec<(CachedFile, SystemTime)>> {
+pub(crate) fn prune(root: &Path, now: SystemTime) -> io::Result<Vec<(CachedFile, SystemTime)>> {
     let root_lock = match open_directory(root) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -206,7 +206,7 @@ impl CachedFile {
         })
     }
 
-    pub fn copy(root: &Path, source: PathBuf) -> io::Result<Self> {
+    pub(crate) fn copy(root: &Path, source: PathBuf) -> io::Result<Self> {
         let Some(name) = source
             .file_name()
             .filter(|name| *name != MARKER && source.is_file())
@@ -223,7 +223,7 @@ impl CachedFile {
         })
     }
 
-    pub fn screenshot(root: &Path, png: &[u8]) -> io::Result<Self> {
+    pub(crate) fn screenshot(root: &Path, png: &[u8]) -> io::Result<Self> {
         if !is_png(png) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -241,16 +241,16 @@ impl CachedFile {
         )
     }
 
-    pub fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 }
 
-pub fn cache_dir() -> PathBuf {
+pub(crate) fn cache_dir() -> PathBuf {
     glib::user_cache_dir().join("hype-niri/notch-shelf")
 }
 
-pub async fn thumbnail(file: gio::File) -> Option<gdk::MemoryTexture> {
+pub(crate) async fn thumbnail(file: gio::File) -> Option<gdk::MemoryTexture> {
     let stream = file.read_future(glib::Priority::DEFAULT).await.ok()?;
     let pixels = gdk_pixbuf::Pixbuf::from_stream_at_scale_future(&stream, 52, 38, true)
         .await
@@ -270,10 +270,10 @@ pub async fn thumbnail(file: gio::File) -> Option<gdk::MemoryTexture> {
 }
 
 #[derive(Default)]
-pub struct Shelf(Vec<(Rc<CachedFile>, SystemTime)>);
+pub(crate) struct Shelf(Vec<(Rc<CachedFile>, SystemTime)>);
 
 impl Shelf {
-    pub fn add(&mut self, files: Vec<CachedFile>, now: SystemTime) -> bool {
+    pub(crate) fn add(&mut self, files: Vec<CachedFile>, now: SystemTime) -> bool {
         let mut stored = true;
         for file in files {
             let existing = file.source.as_ref().and_then(|source| {
@@ -293,29 +293,29 @@ impl Shelf {
         stored
     }
 
-    pub fn restore(&mut self, file: CachedFile, expires: SystemTime) {
+    pub(crate) fn restore(&mut self, file: CachedFile, expires: SystemTime) {
         self.0.push((Rc::new(file), expires));
     }
 
-    pub fn remove(&mut self, path: &Path) -> bool {
+    pub(crate) fn remove(&mut self, path: &Path) -> bool {
         let before = self.0.len();
         self.0.retain(|(file, _)| file.path() != path);
         self.0.len() != before
     }
 
-    pub fn expire(&mut self, now: SystemTime) {
+    pub(crate) fn expire(&mut self, now: SystemTime) {
         self.0.retain(|(_, expires)| *expires > now);
     }
 
-    pub fn next_expiry(&self) -> Option<SystemTime> {
+    pub(crate) fn next_expiry(&self) -> Option<SystemTime> {
         self.0.iter().map(|(_, expires)| *expires).min()
     }
 
-    pub fn files(&self) -> Vec<Rc<CachedFile>> {
+    pub(crate) fn files(&self) -> Vec<Rc<CachedFile>> {
         self.0.iter().map(|(file, _)| file.clone()).collect()
     }
 
-    pub fn keep(self) {
+    pub(crate) fn keep(self) {
         for (file, _) in &self.0 {
             let _ = file.lock.unlock();
         }

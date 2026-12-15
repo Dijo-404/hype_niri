@@ -1,5 +1,5 @@
 #[derive(Debug, Clone)]
-pub struct FocusTimer {
+pub(crate) struct FocusTimer {
     pub on_break: bool,
     pub remaining: u32,
     deadline: Option<i64>,
@@ -16,16 +16,16 @@ impl Default for FocusTimer {
 }
 
 impl FocusTimer {
-    pub fn duration(&self) -> u32 {
+    pub(crate) fn duration(&self) -> u32 {
         if self.on_break { 300 } else { 1500 }
     }
-    pub fn phase(&self) -> &'static str {
+    pub(crate) fn phase(&self) -> &'static str {
         if self.on_break { "Break" } else { "Focus" }
     }
-    pub fn running(&self) -> bool {
+    pub(crate) fn running(&self) -> bool {
         self.deadline.is_some()
     }
-    pub fn update(&mut self, now: i64) -> Option<&'static str> {
+    pub(crate) fn update(&mut self, now: i64) -> Option<&'static str> {
         let deadline = self.deadline?;
         self.remaining = ((deadline - now).max(0) + 999_999).div_euclid(1_000_000) as u32;
         if self.remaining > 0 {
@@ -37,7 +37,7 @@ impl FocusTimer {
         self.deadline = None;
         Some(completed)
     }
-    pub fn toggle(&mut self, now: i64) -> Option<&'static str> {
+    pub(crate) fn toggle(&mut self, now: i64) -> Option<&'static str> {
         let completed = self.update(now);
         self.deadline = if self.running() {
             None
@@ -46,14 +46,14 @@ impl FocusTimer {
         };
         completed
     }
-    pub fn skip(&mut self, now: i64) {
+    pub(crate) fn skip(&mut self, now: i64) {
         self.on_break = !self.on_break;
         self.remaining = self.duration();
         if self.running() {
             self.deadline = Some(now + i64::from(self.remaining) * 1_000_000);
         }
     }
-    pub fn wait(&self, now: i64, shown: bool) -> Option<i64> {
+    pub(crate) fn wait(&self, now: i64, shown: bool) -> Option<i64> {
         let left = self.deadline? - now;
         Some(if shown && left > 0 {
             (left - 1) % 1_000_000 + 1
@@ -64,7 +64,7 @@ impl FocusTimer {
 }
 
 // CLOCK_BOOTTIME keeps counting through suspend; glib::monotonic_time does not.
-pub fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     let mut time = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -74,22 +74,22 @@ pub fn now() -> i64 {
 }
 
 #[derive(Debug, Default, Clone)]
-pub struct Stopwatch {
+pub(crate) struct Stopwatch {
     pub running: bool,
     started: i64,
     accumulated: i64,
 }
 impl Stopwatch {
-    pub fn elapsed(&self, now: i64) -> i64 {
+    pub(crate) fn elapsed(&self, now: i64) -> i64 {
         self.accumulated + if self.running { now - self.started } else { 0 }
     }
-    pub fn toggle(&mut self, now: i64) {
+    pub(crate) fn toggle(&mut self, now: i64) {
         self.accumulated = self.elapsed(now);
         self.started = now;
         self.running = !self.running;
     }
 }
-pub fn clocks_text(timer: &FocusTimer, watch: &Stopwatch) -> String {
+pub(crate) fn clocks_text(timer: &FocusTimer, watch: &Stopwatch) -> String {
     let deadline = timer
         .deadline
         .map_or_else(|| "-".into(), |time| time.to_string());
@@ -98,7 +98,7 @@ pub fn clocks_text(timer: &FocusTimer, watch: &Stopwatch) -> String {
         timer.on_break, timer.remaining, watch.running, watch.started, watch.accumulated
     )
 }
-pub fn parse_clocks(text: &str) -> Option<(FocusTimer, Stopwatch)> {
+pub(crate) fn parse_clocks(text: &str) -> Option<(FocusTimer, Stopwatch)> {
     let mut fields = text.split_ascii_whitespace();
     let mut next = || fields.next();
     let timer = FocusTimer {
@@ -116,7 +116,7 @@ pub fn parse_clocks(text: &str) -> Option<(FocusTimer, Stopwatch)> {
     };
     (next().is_none() && timer.remaining <= timer.duration()).then_some((timer, watch))
 }
-pub fn stopwatch_text(elapsed: i64) -> String {
+pub(crate) fn stopwatch_text(elapsed: i64) -> String {
     let tenths = elapsed / 100_000;
     let seconds = tenths / 10;
     if seconds >= 3600 {
@@ -132,14 +132,14 @@ pub fn stopwatch_text(elapsed: i64) -> String {
 }
 
 #[derive(Debug, Clone)]
-pub struct Weather {
+pub(crate) struct Weather {
     pub condition: String,
     pub temperature: String,
     pub detail: String,
     pub place: String,
 }
 impl Weather {
-    pub fn parse(text: &str) -> Option<Self> {
+    pub(crate) fn parse(text: &str) -> Option<Self> {
         let fields: Vec<_> = text.trim().splitn(5, '|').collect();
         if fields.len() != 5 || fields[0].is_empty() || fields[1].is_empty() {
             return None;
@@ -156,11 +156,11 @@ impl Weather {
             place: fields[4].split(',').next().unwrap_or_default().into(),
         })
     }
-    pub fn icon(&self) -> &'static str {
+    pub(crate) fn icon(&self) -> &'static str {
         weather_icon(&self.condition)
     }
 }
-pub fn weather_icon(condition: &str) -> &'static str {
+fn weather_icon(condition: &str) -> &'static str {
     let lower = condition.to_ascii_lowercase();
     for (words, icon) in [
         (&["thunder"][..], "weather-storm-symbolic"),
@@ -189,7 +189,7 @@ pub fn weather_icon(condition: &str) -> &'static str {
 }
 
 // cubic-bezier(0.32, 0.72, 0, 1): gentle start, long soft landing.
-pub fn ease(t: f64) -> f64 {
+pub(crate) fn ease(t: f64) -> f64 {
     if t <= 0.0 {
         return 0.0;
     }
@@ -209,7 +209,7 @@ pub fn ease(t: f64) -> f64 {
     3.0 * (1.0 - u).powi(2) * u * 0.72 + 3.0 * (1.0 - u) * u * u + u * u * u
 }
 
-pub struct WriteQueue<T> {
+pub(crate) struct WriteQueue<T> {
     busy: bool,
     pending: Option<T>,
     revision: u64,
@@ -224,12 +224,12 @@ impl<T> Default for WriteQueue<T> {
     }
 }
 impl<T> WriteQueue<T> {
-    pub fn request(&mut self, value: T) -> Option<T> {
+    pub(crate) fn request(&mut self, value: T) -> Option<T> {
         self.revision = self.revision.wrapping_add(1);
         self.pending = Some(value);
         if self.busy { None } else { self.next() }
     }
-    pub fn finish(&mut self) -> Option<T> {
+    pub(crate) fn finish(&mut self) -> Option<T> {
         self.busy = false;
         self.next()
     }
@@ -238,10 +238,10 @@ impl<T> WriteQueue<T> {
         self.busy = true;
         Some(value)
     }
-    pub fn busy(&self) -> bool {
+    pub(crate) fn busy(&self) -> bool {
         self.busy
     }
-    pub fn revision(&self) -> u64 {
+    pub(crate) fn revision(&self) -> u64 {
         self.revision
     }
 }

@@ -16,7 +16,7 @@ use std::{
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum State {
+pub(crate) enum State {
     Hidden,
     Peek,
     Shelf,
@@ -39,7 +39,7 @@ pub(crate) fn window_height(state: State, settled: bool, top: i32, header: i32) 
     }
 }
 
-pub struct Level {
+struct Level {
     pub row: gtk::Box,
     icon: gtk::Image,
     pub scale: gtk::Scale,
@@ -81,7 +81,7 @@ impl Level {
     }
 }
 
-pub struct View {
+pub(crate) struct View {
     shared: Weak<Controller>,
     pub monitor: gdk::Monitor,
     pub window: gtk::ApplicationWindow,
@@ -652,7 +652,7 @@ impl Timers {
     }
 }
 impl View {
-    pub fn new(shared: &Rc<Controller>, monitor: &gdk::Monitor) -> Rc<Self> {
+    pub(crate) fn new(shared: &Rc<Controller>, monitor: &gdk::Monitor) -> Rc<Self> {
         let window = layer_window(&shared.app, monitor);
         let stage = gtk::Box::new(gtk::Orientation::Vertical, 0);
         stage.set_valign(gtk::Align::Start);
@@ -1264,7 +1264,7 @@ impl View {
         widget.set_cursor_from_name(Some("grab"));
         widget.add_controller(source);
     }
-    pub fn refresh_shelf(self: &Rc<Self>, files: &[Rc<CachedFile>]) {
+    pub(crate) fn refresh_shelf(self: &Rc<Self>, files: &[Rc<CachedFile>]) {
         if self.dragging_files.get() {
             self.shelf_dirty.set(true);
             return;
@@ -1353,13 +1353,13 @@ impl View {
         self.retarget();
         self.sync_geometry();
     }
-    pub fn show_message(self: &Rc<Self>, text: &str) {
+    pub(crate) fn show_message(self: &Rc<Self>, text: &str) {
         self.message.set_text(text);
         self.message.set_visible(!text.is_empty());
         self.retarget();
         self.sync_geometry();
     }
-    pub fn pin(self: &Rc<Self>, focus: bool) {
+    pub(crate) fn pin(self: &Rc<Self>, focus: bool) {
         self.pinned.set(!self.pinned.get());
         self.set_state(if self.pinned.get() {
             State::Open
@@ -1371,11 +1371,11 @@ impl View {
             self.search.entry.grab_focus();
         }
     }
-    pub fn collapse(self: &Rc<Self>) {
+    fn collapse(self: &Rc<Self>) {
         self.pinned.set(false);
         self.set_state(State::Hidden);
     }
-    pub fn set_state(self: &Rc<Self>, state: State) {
+    fn set_state(self: &Rc<Self>, state: State) {
         if let Some(source) = self.close_source.take() {
             source.remove();
         }
@@ -1689,7 +1689,7 @@ impl View {
         }
         input
     }
-    pub fn refresh_clocks(&self) {
+    pub(crate) fn refresh_clocks(&self) {
         let Some(shared) = self.shared.upgrade() else {
             return;
         };
@@ -1752,7 +1752,7 @@ impl View {
         self.timers.ring.queue_draw();
         self.timers.watch_ring.queue_draw();
     }
-    pub fn refresh_weather(self: &Rc<Self>) {
+    pub(crate) fn refresh_weather(self: &Rc<Self>) {
         let Some(shared) = self.shared.upgrade() else {
             return;
         };
@@ -1783,7 +1783,7 @@ impl View {
         self.retarget();
         self.sync_geometry();
     }
-    pub fn refresh_media(self: &Rc<Self>, media: &Media) {
+    pub(crate) fn refresh_media(self: &Rc<Self>, media: &Media) {
         self.media.title.set_text(if media.title.is_empty() {
             "Nothing playing"
         } else {
@@ -1856,13 +1856,13 @@ impl View {
             }
         }));
     }
-    pub fn refresh_flow_level(&self, visible: bool) {
+    pub(crate) fn refresh_flow_level(&self, visible: bool) {
         self.capsule.meter.queue_draw();
         if visible {
             self.window.set_keyboard_mode(KeyboardMode::None);
         }
     }
-    pub fn refresh_flow(self: &Rc<Self>) {
+    pub(crate) fn refresh_flow(self: &Rc<Self>) {
         let Some(shared) = self.shared.upgrade() else {
             return;
         };
@@ -1988,7 +1988,7 @@ impl View {
         self.retarget();
         self.sync_geometry();
     }
-    pub fn sync_level(self: &Rc<Self>, brightness: bool, value: f64) {
+    pub(crate) fn sync_level(self: &Rc<Self>, brightness: bool, value: f64) {
         if brightness {
             self.levels.brightness.sync(value);
         } else {
@@ -2136,7 +2136,7 @@ fn trim_heap() {
 pub(crate) fn top_margin(state: State) -> i32 {
     if state == State::Hidden { 47 } else { 48 }
 }
-pub fn flow_desktop() -> Option<gio_unix::DesktopAppInfo> {
+pub(crate) fn flow_desktop() -> Option<gio_unix::DesktopAppInfo> {
     gio_unix::DesktopAppInfo::new("dev.hype.Flow.desktop")
 }
 impl Drop for View {

@@ -15,7 +15,7 @@ use std::{
 };
 
 #[derive(Clone, Debug)]
-pub struct FlowState {
+pub(crate) struct FlowState {
     pub state: String,
     pub message: String,
     pub level: f64,
@@ -32,13 +32,13 @@ impl Default for FlowState {
     }
 }
 impl FlowState {
-    pub fn recording(&self) -> bool {
+    pub(crate) fn recording(&self) -> bool {
         matches!(self.state.as_str(), "recording" | "starting")
     }
-    pub fn same_but_level(&self, next: &Self) -> bool {
+    fn same_but_level(&self, next: &Self) -> bool {
         self.state == next.state && self.message == next.message && self.visible == next.visible
     }
-    pub fn parse(value: &glib::Variant) -> Option<Self> {
+    fn parse(value: &glib::Variant) -> Option<Self> {
         let (state, message, level, _elapsed, visible) =
             value.get::<(String, String, f64, f64, bool)>()?;
         Some(Self {
@@ -54,9 +54,9 @@ impl FlowState {
     }
 }
 
-pub type LevelRequest = (f64, Option<Backlight>);
+type LevelRequest = (f64, Option<Backlight>);
 
-pub struct Controller {
+pub(crate) struct Controller {
     pub audio: Audio,
     pub volume_writes: RefCell<WriteQueue<LevelRequest>>,
     pub brightness_writes: RefCell<WriteQueue<LevelRequest>>,
@@ -86,7 +86,7 @@ pub struct Controller {
     hold: RefCell<Option<gio::ApplicationHoldGuard>>,
 }
 impl Controller {
-    pub fn new(app: &gtk::Application) -> Rc<Self> {
+    pub(crate) fn new(app: &gtk::Application) -> Rc<Self> {
         let (timer, stopwatch) = restore_clocks().unwrap_or_default();
         let this = Rc::new(Self {
             app: app.clone(),
@@ -172,13 +172,13 @@ impl Controller {
             view.refresh_shelf(&self.shelf_files());
         }
     }
-    pub fn shelf_files(&self) -> Vec<Rc<CachedFile>> {
+    pub(crate) fn shelf_files(&self) -> Vec<Rc<CachedFile>> {
         self.shelf.borrow().files()
     }
-    pub fn shelf_room(&self) -> usize {
+    pub(crate) fn shelf_room(&self) -> usize {
         MAX_ITEMS.saturating_sub(self.shelf_files().len())
     }
-    pub fn store_files(self: &Rc<Self>, files: Vec<CachedFile>) -> bool {
+    pub(crate) fn store_files(self: &Rc<Self>, files: Vec<CachedFile>) -> bool {
         if files.is_empty() {
             return true;
         }
@@ -186,16 +186,16 @@ impl Controller {
         self.sync_shelf();
         stored
     }
-    pub fn remove_file(self: &Rc<Self>, path: &Path) {
+    pub(crate) fn remove_file(self: &Rc<Self>, path: &Path) {
         if self.shelf.borrow_mut().remove(path) {
             self.sync_shelf();
         }
     }
-    pub fn clear_files(self: &Rc<Self>) {
+    pub(crate) fn clear_files(self: &Rc<Self>) {
         self.shelf.take();
         self.sync_shelf();
     }
-    pub fn keep_state(&self) {
+    pub(crate) fn keep_state(&self) {
         self.shelf.take().keep();
         let clocks = crate::model::clocks_text(&self.timer.borrow(), &self.stopwatch.borrow());
         if let Err(error) = clocks_file()
@@ -228,7 +228,7 @@ impl Controller {
                 }));
         }
     }
-    pub fn notify(&self, completed: Option<&str>) {
+    pub(crate) fn notify(&self, completed: Option<&str>) {
         let Some(phase) = completed else {
             return;
         };
@@ -241,7 +241,7 @@ impl Controller {
         self.app
             .send_notification(Some("focus-timer"), &notification);
     }
-    pub fn sync_clocks(self: &Rc<Self>) {
+    pub(crate) fn sync_clocks(self: &Rc<Self>) {
         self.update_clocks(true);
     }
     fn update_clocks(self: &Rc<Self>, hidden_too: bool) {
@@ -568,7 +568,7 @@ impl Controller {
             view.refresh_media(&state);
         }
     }
-    pub fn media_action(self: &Rc<Self>, method: &str) {
+    pub(crate) fn media_action(self: &Rc<Self>, method: &str) {
         let Some(proxy) = self.selected.borrow().clone() else {
             return;
         };
@@ -584,7 +584,7 @@ impl Controller {
             }
         });
     }
-    pub fn update_flow(&self, value: &glib::Variant) {
+    pub(crate) fn update_flow(&self, value: &glib::Variant) {
         let Some(state) = FlowState::parse(value) else {
             return;
         };
@@ -603,7 +603,7 @@ impl Controller {
             }
         }
     }
-    pub fn flow_action(self: &Rc<Self>, action: &str) {
+    pub(crate) fn flow_action(self: &Rc<Self>, action: &str) {
         if let Some(actions) = self.flow_actions.borrow().as_ref()
             && actions.has_action(action)
         {
@@ -626,7 +626,7 @@ impl Controller {
             }
         }
     }
-    pub fn set_flow_enabled(self: &Rc<Self>, enabled: bool) {
+    pub(crate) fn set_flow_enabled(self: &Rc<Self>, enabled: bool) {
         if self.flow_enabled.replace(enabled) == enabled {
             return;
         }
@@ -670,7 +670,12 @@ impl Controller {
             view.show_message(text);
         }
     }
-    pub fn request_level(self: &Rc<Self>, brightness: bool, value: f64, device: Option<Backlight>) {
+    pub(crate) fn request_level(
+        self: &Rc<Self>,
+        brightness: bool,
+        value: f64,
+        device: Option<Backlight>,
+    ) {
         let queue = if brightness {
             &self.brightness_writes
         } else {
@@ -714,7 +719,7 @@ impl Controller {
             }
         });
     }
-    pub fn toggle(self: &Rc<Self>) {
+    pub(crate) fn toggle(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let output = gio::spawn_blocking(|| {
@@ -826,7 +831,7 @@ fn sync_wallpaper() {
         eprintln!("Could not sync the wallpaper: {error}");
     }
 }
-pub const WEATHER_RETRY: u32 = 120;
+pub(crate) const WEATHER_RETRY: u32 = 120;
 const OUTPUT_SETTLE: Duration = Duration::from_secs(1);
 
 fn clock_delay(visible: bool, stopwatch: bool, timer: &FocusTimer, now: i64) -> Option<Duration> {

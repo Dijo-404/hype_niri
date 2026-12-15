@@ -1,10 +1,10 @@
 use gtk::{glib, graphene, gsk, prelude::*, subclass::prelude::*};
 use std::cell::{Cell, OnceCell, RefCell};
 
-pub const WIDTH: i32 = 400;
+pub(crate) const WIDTH: i32 = 400;
 // Matches the border-radius of #notch-morph in style.css.
-pub const RADIUS: i32 = 22;
-pub const PILL: (f64, f64) = (76.0, 8.0);
+pub(crate) const RADIUS: i32 = 22;
+pub(crate) const PILL: (f64, f64) = (76.0, 8.0);
 const MORPH_US: f64 = 150_000.0;
 
 mod imp {

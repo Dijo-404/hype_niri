@@ -37,7 +37,7 @@ const PROMPT: &str = "[hype-niri password]";
 const MAX_PASSWORD: usize = 256;
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Action {
+pub(crate) enum Action {
     Install,
     Update,
     Packages,
@@ -45,7 +45,7 @@ pub enum Action {
 }
 
 impl Action {
-    pub fn uses_managed_source(self, local_source: bool, fetched: bool) -> bool {
+    pub(crate) fn uses_managed_source(self, local_source: bool, fetched: bool) -> bool {
         matches!(self, Self::Install | Self::Update)
             && (fetched || !local_source || self == Self::Update)
     }
@@ -77,7 +77,7 @@ impl Action {
     }
 }
 
-pub fn available() -> bool {
+pub(crate) fn available() -> bool {
     let term = std::env::var_os("TERM");
     io::stdin().is_terminal()
         && io::stdout().is_terminal()
@@ -85,7 +85,7 @@ pub fn available() -> bool {
         && term.is_some_and(|term| !term.is_empty() && term != "dumb")
 }
 
-pub fn update_defaults(
+pub(crate) fn update_defaults(
     installer: &Installer,
     groups: &[(String, Vec<String>)],
 ) -> Result<Vec<String>> {
@@ -97,7 +97,7 @@ pub fn update_defaults(
         .collect())
 }
 
-pub fn run(
+pub(crate) fn run(
     mut installer: Installer,
     direct: Option<Action>,
     local_source: bool,
