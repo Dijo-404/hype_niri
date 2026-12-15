@@ -666,7 +666,7 @@ fn apply(path: &Path, outputs: &[BgInfo], animate: bool) -> Result<bool> {
     }
     Ok(true)
 }
-pub async fn run(_command: &str, args: &[String]) -> Result<()> {
+pub async fn run(args: &[String]) -> Result<()> {
     let action = args.first().map(String::as_str).unwrap_or("");
     // The sleep locker calls `ensure` in-process and must not wait behind a wallpaper change.
     let wait = Duration::from_secs(if action == "ensure" { 0 } else { 2 });

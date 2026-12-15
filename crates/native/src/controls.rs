@@ -600,7 +600,7 @@ pub async fn run(command: &str, args: &[String]) -> Result<()> {
 pub async fn run_headless(command: &str, args: &[String]) -> Result<()> {
     let action = args.first().map(String::as_str).unwrap_or("");
     match command {
-        "temperature" => crate::temperature::run(command, args).await,
+        "temperature" => crate::temperature::run(args).await,
         "brightness" => brightness(action).await,
         "volume" => audio(false, action).await,
         "mic" => audio(true, action).await,

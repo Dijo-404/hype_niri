@@ -265,7 +265,7 @@ async fn unlock(conn: &gio::DBusConnection, devices: &Objects) -> Result<()> {
     }
     Ok(())
 }
-pub async fn run(_command: &str, args: &[String]) -> Result<()> {
+pub async fn run(args: &[String]) -> Result<()> {
     if !args.is_empty() {
         return Err(err("Usage: hype-control open-drives"));
     }

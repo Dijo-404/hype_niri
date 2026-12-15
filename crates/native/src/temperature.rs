@@ -229,7 +229,7 @@ fn output(reading: Option<(Sensor, i64)>) -> Value {
         "class":if value >= 80 { "critical" } else if value >= 70 { "warning" } else { "normal" }})
 }
 
-pub async fn run(_command: &str, args: &[String]) -> Result<()> {
+pub async fn run(args: &[String]) -> Result<()> {
     use std::io::Write;
 
     let watch = args == ["watch"];

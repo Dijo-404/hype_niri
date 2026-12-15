@@ -609,7 +609,7 @@ pub async fn watch_status() -> Result<()> {
     watch(Manager::new().await?).await
 }
 
-pub async fn run(_command: &str, args: &[String]) -> Result<()> {
+pub async fn run(args: &[String]) -> Result<()> {
     let mut action = args.first().map(String::as_str).unwrap_or("status");
     if action == "status" {
         let status = match Manager::new().await {

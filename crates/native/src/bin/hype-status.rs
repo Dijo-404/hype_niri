@@ -8,7 +8,7 @@ async fn run(args: &[String]) -> Result<()> {
         .split_first()
         .map_or(("", &[][..]), |(command, rest)| (command.as_str(), rest));
     match command {
-        "temperature" => temperature::run("temperature", &["watch".into()]).await,
+        "temperature" => temperature::run(&["watch".into()]).await,
         "hotspot" => network::watch_status().await,
         "clipboard" if rest == ["watch"] => clipboard::watch().await,
         "clipboard" if rest.len() == 2 && rest[0] == "owner" => clipboard::owner(&rest[1]),
