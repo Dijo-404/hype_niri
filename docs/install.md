@@ -362,7 +362,7 @@ sudo ufw allow in on wlan0 to any port 53 proto tcp comment 'Hype hotspot DNS'
 sudo ufw route allow in on wlan0 from 10.42.0.0/16 comment 'Hype hotspot sharing'
 ```
 
-Nothing listens on those ports outside hotspot mode. Docker adds its own forwarding rules for its containers.
+Nothing listens on those ports outside hotspot mode. Docker adds its own forwarding rules for its containers. A rerun also changes an older `allow routed` default to `deny routed`, so forwarding that you set up yourself, such as libvirt, podman, WireGuard or Tailscale, needs its own `sudo ufw route allow` rule.
 
 Verify:
 
