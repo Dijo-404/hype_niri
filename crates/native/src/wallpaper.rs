@@ -636,6 +636,15 @@ fn apply(path: &Path, outputs: &[BgInfo], animate: bool) -> Result<bool> {
     }
     Ok(true)
 }
+pub(crate) fn ensure_links() -> Result<()> {
+    let Some(_guard) = runtime::lock("hype-wallpaper.lock", Duration::ZERO)? else {
+        return Ok(());
+    };
+    ensure(&current_link(), &wallpaper_dir()?)?;
+    ensure_lock(&lock_link(), &current_link(), || {
+        outputs(Duration::from_millis(200)).ok()
+    })
+}
 pub async fn run(command: &str, args: &[String]) -> Result<()> {
     if command != "wallpaper" {
         return Err(err(format!("Unknown wallpaper command: {command}")));

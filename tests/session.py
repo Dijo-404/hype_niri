@@ -56,7 +56,7 @@ class MonitorTests(RuntimeFixture):
                 'state="$XDG_RUNTIME_DIR/caffeine_state"\n'
                 "control caffeine toggle\n"
                 'initial=$(cat "$state")\n'
-                "control prepare-sleep --watch & watcher=$!\n"
+                '"${HYPE_CONTROL_FIXTURE%/*}/hype-status" prepare-sleep --watch & watcher=$!\n'
                 'until [[ ! -L "$HOME/.config/scripts/prepare-sleep.sh" ]]; do sleep 0.01; done\n'
                 'wait_for "$FIXTURE_ROOT/locker-started"\n'
                 '[[ ! -e "$FIXTURE_ROOT/niri-log" ]]\n'

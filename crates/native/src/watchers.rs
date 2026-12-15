@@ -16,7 +16,6 @@ const USER_ENV: &[&str] = &[
     "WAYLAND_DISPLAY",
     "XDG_CURRENT_DESKTOP",
     "XDG_SESSION_TYPE",
-    "XDG_SESSION_ID",
     "NIRI_SOCKET",
 ];
 

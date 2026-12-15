@@ -1,6 +1,6 @@
 use gtk::glib;
 use hype_desktop::{
-    Result, caffeine, clipboard, controls, err, helpers, media, network, temperature,
+    Result, caffeine, clipboard, controls, err, helpers, media, network, session, temperature,
 };
 
 async fn run(args: &[String]) -> Result<()> {
@@ -11,6 +11,7 @@ async fn run(args: &[String]) -> Result<()> {
         "temperature" => temperature::run("temperature", &["watch".into()]).await,
         "hotspot" => network::watch_status().await,
         "clipboard" if rest == ["watch"] => clipboard::watch().await,
+        "prepare-sleep" if rest == ["--watch"] => session::watch_sleep().await,
         "brightness" | "volume" | "mic" | "power-profile" | "auto-power-profile" => {
             controls::run_headless(command, rest).await
         }
@@ -19,7 +20,7 @@ async fn run(args: &[String]) -> Result<()> {
         "stealth-indicator" if rest.is_empty() => helpers::stealth_indicator().await,
         "--check" => Ok(()),
         _ => Err(err(
-            "Usage: hype-status temperature|hotspot|clipboard watch|auto-power-profile|caffeine|power-profile|volume|mic|brightness|media|stealth-indicator",
+            "Usage: hype-status temperature|hotspot|clipboard watch|prepare-sleep --watch|auto-power-profile|caffeine|power-profile|volume|mic|brightness|media|stealth-indicator",
         )),
     }
 }
