@@ -1456,7 +1456,7 @@ pub async fn run(args: &[String]) -> Result<()> {
         "start" | "stop" | "status" | "manage-start" | "manage-stop"
     ) {
         return Err(err(
-            "Usage: stealth {start|stop|status|version|refresh-waybar}",
+            "Usage: stealth {start|stop|status|refresh-waybar|version}",
         ));
     }
     if runtime::uid() != 0 {
@@ -1472,7 +1472,13 @@ pub async fn run(args: &[String]) -> Result<()> {
             )
             .await
         }
-        _ => execute(action, true).await,
+        _ => {
+            let result = execute(action, true).await;
+            if action != "status" {
+                runtime::signal_user_waybars(runtime::WAYBAR_STEALTH);
+            }
+            result
+        }
     }
 }
 fn engaged() -> Result<bool> {
@@ -1525,9 +1531,6 @@ async fn execute(action: &str, check_tor: bool) -> Result<()> {
     .await;
     for signal in signals {
         signal.remove();
-    }
-    if action != "status" {
-        runtime::signal_user_waybars(runtime::WAYBAR_STEALTH);
     }
     result
 }

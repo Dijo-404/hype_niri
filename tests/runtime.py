@@ -4,7 +4,9 @@
 import fcntl
 import json
 import os
+import re
 import shutil
+import signal
 import socket
 import time
 import unittest
@@ -249,6 +251,28 @@ class RuntimeTests(RuntimeFixture):
             self.log.read_text().splitlines(),
             ["helper status", "helper manage-start", "refresh"],
         )
+
+    def test_root_refresh_signals_the_user_waybar_without_root(self):
+        if not Path("/usr/bin/waybar").exists() or not 1000 <= os.getuid() < 65534:
+            self.skipTest("Needs /usr/bin/waybar and a login user")
+        bar = self.root / "waybar"
+        shutil.copy2("/usr/bin/sleep", bar)
+        end = self.launch.index("--")
+        self.launch[end:end] = ["--ro-bind", str(bar), "/usr/bin/waybar"]
+        result = self.isolated(
+            "/usr/bin/waybar 30 & bar=$!\n"
+            "for ((attempt=0; attempt<300; attempt++)); do\n"
+            '    [[ $(readlink "/proc/$bar/exe") != /usr/bin/waybar ]] || break\n'
+            "    sleep 0.01\n"
+            "done\n"
+            '"$1" refresh-waybar\n'
+            'status=0; wait "$bar" || status=$?\n'
+            'printf "%s\\n" "$status"',
+            str(self.binary.with_name("stealth")),
+        )
+        bar_config = (self.repo / "config/waybar/config.jsonc").read_text()
+        offset = re.search(r'"image#stealth": \{[^}]*"signal": (\d+)', bar_config)
+        self.assertEqual(int(result.stdout), 128 + signal.SIGRTMIN + int(offset[1]))
 
     def test_waybar_keeps_single_instance_with_hotplug_capable_config(self):
         config = self.waybar_fixture()
