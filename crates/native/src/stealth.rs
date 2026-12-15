@@ -1523,7 +1523,7 @@ mod tests {
             client.set_exit_on_close(false);
             let xml = gio::DBusNodeInfo::for_xml(r#"<node>
               <interface name="org.freedesktop.NetworkManager.Settings">
-                <method name="ListConnections"><arg type="ao" direction="out"/></method>
+                <method name="GetConnectionByUuid"><arg type="s" direction="in"/><arg type="o" direction="out"/></method>
               </interface>
               <interface name="org.freedesktop.NetworkManager.Settings.Connection">
                 <method name="GetSettings"><arg type="a{sa{sv}}" direction="out"/></method>
@@ -1568,10 +1568,11 @@ mod tests {
                         &xml.lookup_interface("org.freedesktop.NetworkManager.Settings")
                             .unwrap(),
                     )
-                    .method_call(move |_, _, _, _, method, _, invocation| {
-                        assert_eq!(method, "ListConnections");
+                    .method_call(move |_, _, _, _, method, args, invocation| {
+                        assert_eq!(method, "GetConnectionByUuid");
+                        assert_eq!(args.get::<(String,)>().unwrap().0, UUID);
                         invocation.return_value(Some(
-                            &(vec![network::path(profile_path).unwrap()],).to_variant(),
+                            &(network::path(profile_path).unwrap(),).to_variant(),
                         ));
                     })
                     .build()
