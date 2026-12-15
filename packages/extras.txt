@@ -18,12 +18,10 @@ discord
 [notes]
 obsidian
 [hype-flow]
-wl-clipboard
 wtype
 bubblewrap
 [desktop-tools]
 hyprpicker
-wl-clipboard
 htop
 pavucontrol
 [media]
