@@ -7,7 +7,6 @@ After=NetworkManager.service network-online.target
 Type=oneshot
 ExecStart=/usr/local/bin/stealth start
 ExecStop=/usr/local/bin/stealth stop
-ExecStopPost=-/usr/local/bin/stealth refresh-waybar
 RemainAfterExit=yes
 TimeoutStartSec=4min
 TimeoutStopSec=2min
