@@ -2,7 +2,7 @@
 
 Hype Niri installs the core Wayland desktop and all extra groups by default. Answer `n` at the extras prompt for core only or `custom` for a subset.
 
-The core requests 53 packages. With all extras selected, the installer requests 124 unique packages and builds Hype Flow from source. Pacman may install additional dependencies.
+The core requests 54 packages. With all extras selected, the installer requests 124 unique packages and builds Hype Flow from source. Pacman may install additional dependencies.
 
 ## Native replacements
 
@@ -79,7 +79,7 @@ Package managers, Cargo, Git, sudo/Polkit elevation, authoritative configuration
 
 The `hype-flow` group builds a pinned upstream revision and uses Hype Flow's setup command to validate and publish its Niri shortcuts and background startup entry. Rust startup commands export the session environment before starting Hypridle. The generic `menu-toggle` command remains for custom and legacy callers. Default menus use native GTK dialogs.
 
-Waybar, its volume and microphone clicks, the watcher services and the volume, brightness and media keys run the headless `hype-status` binary, which loads no GTK widget code. Hotspot follows NetworkManager events. Temperature keeps the existing sensor selection and samples every five seconds, emitting only changes.
+Waybar, its volume and microphone clicks, the clipboard and power profile services and the volume, brightness and media keys run the headless `hype-status` binary, which loads no GTK widget code. Hotspot follows NetworkManager events. Temperature keeps the existing sensor selection and samples every five seconds, emitting only changes.
 
 ## Library maintenance and compatibility
 

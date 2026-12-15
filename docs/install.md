@@ -15,8 +15,6 @@ The installer builds the native Rust desktop controls and GTK4 notch before repl
 
 The Bash bootstrap downloads `main` into `~/hype-niri/source`, builds `hype-install` without GTK dependencies, and registers `~/bin/hype`. If Git, Rust or compilation tools are missing, it asks before installing them with a full Arch upgrade. Local builds may take several minutes on the first run. Use `--setup-cli` to register the command by itself.
 
-If you already installed Hype Niri, run the bootstrap with `--setup-cli` to move the installer into your home directory. Existing Hype launchers keep working.
-
 For a local checkout, run:
 
 ```bash
@@ -163,11 +161,13 @@ dconf write /org/gnome/desktop/interface/document-font-name  "'JetBrains Mono 10
 mkdir -p ~/.config/fontconfig/conf.d
 cp config/fontconfig/60-hype-niri-fonts.conf ~/.config/fontconfig/conf.d/
 
-papirus-folders -C grey --theme /usr/share/icons/Papirus-Dark
+(umask 022 && papirus-folders -C grey --theme /usr/share/icons/Papirus-Dark)
 
 # Apply matching Wi-Fi and Bluetooth outline icons in the user theme.
 ./target/release/hype-install --source "$PWD" --phase tray-icons
 ```
+
+`papirus-folders` rebuilds the icon caches with your umask, so the subshell sets `022`. If GTK apps load slowly after an earlier run with a stricter umask, run `sudo chmod 0644 /usr/share/icons/Papirus*/icon-theme.cache`.
 
 ### 5. System-Wide Setup
 
@@ -328,7 +328,7 @@ To undo, restore the `.bak` copy, run the same rebuild command and reboot. For t
 
 ### 6. Shell Setup
 
-`fzf-tab` is installed from `packages/core.txt`; no manual plugin clone is needed. The installer asks once to make Zsh your login shell. If you decline, later runs keep your current shell.
+`fzf-tab` comes from the `shell-extras` group in `packages/extras.txt`; no manual plugin clone is needed. The installer asks once to make Zsh your login shell. If you decline, later runs keep your current shell.
 
 ```bash
 chsh -s /usr/bin/zsh
@@ -469,9 +469,9 @@ To update from any directory, run:
 hype update
 ```
 
-Before it opens, `hype` pulls `~/hype-niri/source` and rebuilds itself, so every run uses the latest installer. If your installed `hype` predates this, run `./install.sh --setup-cli` from an up-to-date checkout once.
+Before it opens, `hype` pulls `~/hype-niri/source` and rebuilds itself, so every run uses the latest installer.
 
-Installations made before the repository layout change must refresh the `hype` command once before a desktop update. Run `curl -fsSL https://raw.githubusercontent.com/Dijo-404/hype_niri/main/install.sh | bash -s -- --setup-cli`, then `hype update`. Package-only updates are not affected.
+Installations made before the repository layout change must refresh the `hype` command once before a desktop update. Run `curl -fsSL https://raw.githubusercontent.com/Dijo-404/hype_niri/main/install.sh | bash -s -- --setup-cli`, then `hype update`. Existing Hype launchers keep working. Package-only updates are not affected.
 
 Choose **Update packages only** for a full Arch and AUR upgrade. Press Enter to review and Enter to start. Enter your sudo password in the popup; `pacman` and `yay` then run in the installer window with their default answers.
 
