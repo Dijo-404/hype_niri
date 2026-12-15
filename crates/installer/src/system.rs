@@ -82,8 +82,14 @@ const GRUB_CONFIG: &str = "/boot/grub/grub.cfg";
 const LOADER_ENTRIES: &str = "/boot/loader/entries";
 const CRYPTTAB_INITRAMFS: &str = "/etc/crypttab.initramfs";
 type TrimEdit = (String, String, String, u32);
-const WARP_LOG_FILTER: &str = "/etc/systemd/system/warp-svc.service.d/60-hype-niri.conf";
-const WARP_LOG_CONTENTS: &[u8] = b"# warp-svc logs DEBUG lines every few seconds; /var/log/cloudflare-warp keeps them.\n[Service]\nLogFilterPatterns=~DEBUG\nLogFilterPatterns=~^NewNeighbour\n";
+const WARP_LOG_FILTER: (&str, &str) = (
+    "system/systemd/warp-svc.service.d/60-hype-niri.conf",
+    "/etc/systemd/system/warp-svc.service.d/60-hype-niri.conf",
+);
+const LID_POLICY: (&str, &str) = (
+    "system/logind.conf.d/10-hype-niri-lid.conf",
+    "/etc/systemd/logind.conf.d/10-hype-niri-lid.conf",
+);
 const OOM_PROPERTIES: &[(&str, &str)] = &[
     ("MemoryAccounting", "yes"),
     ("ManagedOOMMemoryPressure", "kill"),
@@ -852,11 +858,10 @@ impl Installer {
             self.note(format_args!("Lid switch setup skipped"));
             return Ok(());
         }
-        const PATH: &str = "/etc/systemd/logind.conf.d/10-hype-niri-lid.conf";
-        const CONTENTS: &[u8] = b"[Login]\nHandleLidSwitch=suspend\nHandleLidSwitchExternalPower=suspend\nHandleLidSwitchDocked=ignore\nLidSwitchIgnoreInhibited=yes\nHoldoffTimeoutSec=0s\nInhibitDelayMaxSec=15\n";
-        self.write_system(PATH, CONTENTS, 0o644)?;
+        let (source, path) = LID_POLICY;
+        self.write_system(path, &fs::read(self.source.join(source))?, 0o644)?;
         self.note(format_args!(
-            "Wrote {PATH}. Lid switch changes will apply after reboot."
+            "Wrote {path}. Lid switch changes will apply after reboot."
         ));
         Ok(())
     }
@@ -1061,16 +1066,17 @@ impl Installer {
     }
 
     fn filter_warp_logs(&self) -> Result<()> {
-        if fs::read(self.system(WARP_LOG_FILTER)).is_ok_and(|current| current == WARP_LOG_CONTENTS)
-        {
+        let (source, destination) = WARP_LOG_FILTER;
+        let contents = fs::read(self.source.join(source))?;
+        if fs::read(self.system(destination)).is_ok_and(|current| current == contents) {
             return Ok(());
         }
-        self.write_system(WARP_LOG_FILTER, WARP_LOG_CONTENTS, 0o644)?;
+        self.write_system(destination, &contents, 0o644)?;
         let applied = self
             .command("sudo", &["systemctl", "daemon-reload"])
             .and_then(|()| self.command("sudo", &["systemctl", "try-restart", "warp-svc"]));
         if applied.is_err() {
-            let _ = self.remove_system(WARP_LOG_FILTER);
+            let _ = self.remove_system(destination);
         }
         applied
     }

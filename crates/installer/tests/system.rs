@@ -239,6 +239,16 @@ impl Fixture {
                 .collect(),
             ),
         };
+        for shipped in [
+            "system/logind.conf.d/10-hype-niri-lid.conf",
+            "system/systemd/warp-svc.service.d/60-hype-niri.conf",
+        ] {
+            let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            put(
+                &installer.source.join(shipped),
+                fs::read(repository.join(shipped)).unwrap(),
+            );
+        }
         Self {
             _dir: dir,
             calls,
