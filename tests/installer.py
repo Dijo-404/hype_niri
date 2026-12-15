@@ -400,16 +400,26 @@ esac
         self.assertIn("/tools/install.sh", calls)
         self.assertNotIn("sudo", calls)
 
-    def test_running_installation_stops_before_the_menu(self):
+    def hold_install_lock(self):
         lock = os.open(
             self.root / "runtime/hype-niri-install.lock", os.O_CREAT | os.O_RDWR, 0o600
         )
         self.addCleanup(os.close, lock)
         fcntl.flock(lock, fcntl.LOCK_EX)
+
+    def test_running_installation_stops_before_the_menu(self):
+        self.hold_install_lock()
         process, _, _ = self.start()
         self.expect("Another Hype Niri installation is already running")
         self.assertEqual(process.wait(timeout=5), 1)
         self.assertNotIn("Install Hype Niri", self.output.decode(errors="ignore"))
+
+    def test_running_installation_stops_plain_update_before_its_first_question(self):
+        self.hold_install_lock()
+        process, _, _ = self.start("update", "--plain", source=None)
+        self.expect("Another Hype Niri installation is already running")
+        self.assertEqual(process.wait(timeout=5), 1)
+        self.assertNotIn("Also refresh", self.output.decode(errors="ignore"))
 
     def test_plain_package_update_defaults_to_yes(self):
         self.tool("sudo", 'printf "sudo %s\\n" "$*" >> "$HYPE_TEST_CALLS"')

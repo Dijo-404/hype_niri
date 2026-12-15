@@ -203,6 +203,7 @@ fn entry() -> Result<()> {
             if !options.plain && tui::available() {
                 return tui::run(installer, direct, local_source, fetched);
             }
+            let _lock = InstallLock::acquire(&runtime_directory()?)?;
             let action = if direct == Some(tui::Action::Update)
                 && !installer.confirm("Also refresh Hype Niri desktop files?")?
             {
@@ -215,7 +216,6 @@ fn entry() -> Result<()> {
             } else {
                 None
             };
-            let _lock = InstallLock::acquire(&runtime_directory()?)?;
             if action == tui::Action::Packages {
                 installer.run_plain_package_update()
             } else if action == tui::Action::Update {
