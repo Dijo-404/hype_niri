@@ -634,6 +634,7 @@ fn apply(path: &Path, outputs: &[BgInfo], animate: bool) -> Result<bool> {
     }
     let path = path.canonicalize()?;
     let (image, orientation) = decode(&path)?;
+    // Lock-copy names use the source size; restored_from_cache recomputes it from the file.
     let dim = (image.width(), image.height());
     let image = cover(image, outputs);
     let (request, animated) = build_request(&path, &image, outputs, animate)?;
