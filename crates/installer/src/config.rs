@@ -1114,18 +1114,28 @@ impl Installer {
 
     fn configure_blueman_wrapper(&self) -> Result<()> {
         const OLD_WRAPPER: &str = "/.config/scripts/blueman-manager.py";
+        let applet_module = format!("Environment=GTK3_MODULES=%h/.config/scripts/{BLUEMAN_KEYS}");
         let entry = self.user(".local/share/applications/blueman-manager.desktop");
-        let dir = ".config/systemd/user/blueman-manager.service.d";
-        let dropin = self.user(dir);
-        let override_path = dropin.join("hype-niri.conf");
+        let dropins = [
+            (
+                ".config/systemd/user/blueman-manager.service.d",
+                "[Service]\nExecStart=\nExecStart=%h/.config/scripts/hype-control blueman-manager\n"
+                    .to_owned(),
+            ),
+            (
+                ".config/systemd/user/blueman-applet.service.d",
+                format!("[Service]\n{applet_module}\n"),
+            ),
+        ];
         let owns = |path: &Path| {
             fs::symlink_metadata(path).is_ok_and(|entry| entry.is_file())
                 && fs::read_to_string(path).is_ok_and(|contents| {
                     contents.lines().any(|line| {
-                        (line.starts_with("Exec=") || line.starts_with("ExecStart="))
-                            && (line.contains(OLD_WRAPPER)
-                                || (line.contains("/.config/scripts/hype-control")
-                                    && line.ends_with(" blueman-manager")))
+                        line == applet_module
+                            || ((line.starts_with("Exec=") || line.starts_with("ExecStart="))
+                                && (line.contains(OLD_WRAPPER)
+                                    || (line.contains("/.config/scripts/hype-control")
+                                        && line.ends_with(" blueman-manager"))))
                     })
                 })
         };
@@ -1136,9 +1146,10 @@ impl Installer {
                 self.prepare_user_directory(".local/share/applications")?;
                 remove_file(&entry)?;
             }
-            if owns(&override_path) {
-                self.prepare_user_directory(dir)?;
-                remove_file(&override_path)?;
+            for (dir, _) in &dropins {
+                if owns(&self.user(dir).join("hype-niri.conf")) {
+                    remove_file(&self.prepare_user_directory(dir)?.join("hype-niri.conf"))?;
+                }
             }
             return Ok(());
         }
@@ -1176,11 +1187,13 @@ impl Installer {
                 write_file(&entry, result.as_bytes(), 0o644)?;
             }
         }
-        if owns(&override_path) || metadata(&override_path)?.is_none() {
-            self.prepare_user_directory(dir)?;
-            let contents = b"[Service]\nExecStart=\nExecStart=%h/.config/scripts/hype-control blueman-manager\n";
-            if !fs::read(&override_path).is_ok_and(|current| current == contents) {
-                write_file(&override_path, contents, 0o644)?;
+        for (dir, contents) in &dropins {
+            let override_path = self.user(dir).join("hype-niri.conf");
+            if owns(&override_path) || metadata(&override_path)?.is_none() {
+                self.prepare_user_directory(dir)?;
+                if !fs::read_to_string(&override_path).is_ok_and(|current| current == *contents) {
+                    write_file(&override_path, contents.as_bytes(), 0o644)?;
+                }
             }
         }
         Ok(())

@@ -1133,10 +1133,16 @@ fn blueman_cleanup_removes_old_wrappers_and_keeps_user_overrides() {
         dropin.join("hype-niri.conf"),
         "[Service]\nExecStart=\nExecStart=/usr/bin/python3 %h/.config/scripts/blueman-manager.py\n",
     );
+    let applet = installer.user(".config/systemd/user/blueman-applet.service.d/hype-niri.conf");
+    write(
+        applet.clone(),
+        "[Service]\nEnvironment=GTK3_MODULES=%h/.config/scripts/libhype_blueman_keys.so\n",
+    );
     installer.optional_groups = Some(Vec::new());
     installer.setup_desktop_integrations().unwrap();
     assert!(!entry.exists());
     assert!(!dropin.join("hype-niri.conf").exists());
+    assert!(!applet.exists());
     assert!(!fake.called(
         "gsettings",
         &["set", "org.blueman.general", "notification-daemon", "false"]
@@ -1184,6 +1190,11 @@ fn existing_blueman_gains_native_escape_when_extra_is_skipped() {
         fs::read_to_string(dropin)
             .unwrap()
             .contains("%h/.config/scripts/hype-control blueman-manager")
+    );
+    let applet = installer.user(".config/systemd/user/blueman-applet.service.d/hype-niri.conf");
+    assert_eq!(
+        fs::read_to_string(applet).unwrap(),
+        format!("[Service]\nEnvironment=GTK3_MODULES=%h/.config/scripts/{BLUEMAN_KEYS}\n")
     );
 }
 
