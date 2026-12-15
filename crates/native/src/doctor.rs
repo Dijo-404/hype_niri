@@ -1,4 +1,4 @@
-use crate::{Result, runtime};
+use crate::{Result, runtime, scope};
 use gtk::glib;
 use std::{
     collections::HashSet,
@@ -35,17 +35,12 @@ pub fn run() -> Result<()> {
         "{:>7} {:<15} {:>8} {:>8} {:>8} {:>7} {:>8} {:>8}  UNIT",
         "PID", "NAME", "PSS", "DIRTY", "SWAP", "THREADS", "GPU", "GPU-SHR"
     );
-    for pid in fs::read_dir("/proc")?
-        .flatten()
-        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
-    {
+    for pid in runtime::pids().filter_map(|pid| u32::try_from(pid).ok()) {
         let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) else {
             continue;
         };
         let name = value(&status, "Name").unwrap_or_default();
-        let owner = value(&status, "Uid")
-            .and_then(|ids| ids.split_whitespace().nth(1)?.parse::<u32>().ok());
-        if pid == me || owner != Some(uid) || !named(name, COMPONENTS) {
+        if pid == me || runtime::status_uid(&status, 1) != Some(uid) || !named(name, COMPONENTS) {
             continue;
         }
         let rollup = fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).unwrap_or_default();
@@ -58,14 +53,7 @@ pub fn run() -> Result<()> {
                 .filter_map(|entry| fs::read_to_string(entry.path()).ok()),
             &mut clients,
         );
-        let cgroup = fs::read_to_string(format!("/proc/{pid}/cgroup"))
-            .ok()
-            .and_then(|text| {
-                text.lines()
-                    .find_map(|line| line.strip_prefix("0::"))
-                    .map(str::to_owned)
-            })
-            .unwrap_or_default();
+        let cgroup = scope::cgroup_of(pid).unwrap_or_default();
         println!(
             "{pid:>7} {name:<15} {:>8} {:>8} {:>8} {:>7} {:>8} {:>8}  {}",
             mib(smaps("Pss")),
@@ -266,9 +254,6 @@ mod tests {
 
     #[test]
     fn only_unreadable_icon_caches_are_reported() {
-        if unsafe { libc::geteuid() } == 0 {
-            return;
-        }
         let icons = tempfile::tempdir().unwrap();
         for (theme, mode) in [("Readable", 0o644), ("Hidden", 0o000)] {
             let cache = icons.path().join(theme).join("icon-theme.cache");
@@ -278,9 +263,14 @@ mod tests {
         }
         fs::create_dir(icons.path().join("Uncached")).unwrap();
         let hidden = icons.path().join("Hidden/icon-theme.cache");
+        let expected = if crate::runtime::uid() == 0 {
+            vec![]
+        } else {
+            vec![hidden]
+        };
         assert_eq!(
             unreadable_icon_caches(&[icons.path().into(), icons.path().join("missing")]),
-            [hidden]
+            expected
         );
     }
 
