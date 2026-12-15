@@ -1,6 +1,6 @@
 use crate::{
     Result, bus, err,
-    network::{self, Manager, ObjectPath, Settings},
+    network::{self, ACTIVE, CONNECTION, DEVICE, DEVICE_WIFI, Manager, ObjectPath, Settings},
     runtime,
 };
 use gtk::{gio, glib, prelude::*};
@@ -18,19 +18,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-const DEVICE: &str = "org.freedesktop.NetworkManager.Device";
-const ACTIVE: &str = "org.freedesktop.NetworkManager.Connection.Active";
-const CONNECTION: &str = "org.freedesktop.NetworkManager.Settings.Connection";
 const WIFI: &str = "802-11-wireless";
 const CHECK_URL: &str = "https://check.torproject.org/api/ip";
 const SERVICE: &str = "stealth.service";
 const NM_DEVICE_TYPE_ETHERNET: u32 = 1;
-const NM_DEVICE_TYPE_WIFI: u32 = 2;
 const NM_DEVICE_STATE_UNAVAILABLE: u32 = 20;
 const NM_DEVICE_STATE_DISCONNECTED: u32 = 30;
 const NM_DEVICE_STATE_ACTIVATED: u32 = 100;
 const NFT_CTX_OUTPUT_JSON: u32 = 1 << 4;
 const NM_RELOAD_CONF: u32 = 1;
+const NM_TERNARY_FALSE: i32 = 0;
 const NM_DEFAULTS: &str = "/run/NetworkManager/conf.d/stealth.conf";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -663,7 +660,10 @@ fn clone_settings(settings: &mut Settings, state: &State) {
     for family in ["ipv4", "ipv6"] {
         let ip = settings.entry(family.into()).or_default();
         ip.insert("dhcp-send-hostname".into(), false.to_variant());
-        ip.insert("dhcp-send-hostname-v2".into(), 0_i32.to_variant());
+        ip.insert(
+            "dhcp-send-hostname-v2".into(),
+            NM_TERNARY_FALSE.to_variant(),
+        );
     }
     settings
         .entry("ipv4".into())
@@ -817,7 +817,7 @@ impl Platform for Native {
             .await?;
         let link = match kind {
             NM_DEVICE_TYPE_ETHERNET => Link::Ethernet,
-            NM_DEVICE_TYPE_WIFI
+            DEVICE_WIFI
                 if Path::new("/sys/class/net")
                     .join(interface)
                     .join("wireless")

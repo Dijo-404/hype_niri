@@ -16,14 +16,15 @@ pub const NM: &str = "org.freedesktop.NetworkManager";
 pub const ROOT: &str = "/org/freedesktop/NetworkManager";
 pub const SETTINGS: &str = "/org/freedesktop/NetworkManager/Settings";
 const SETTINGS_INTERFACE: &str = "org.freedesktop.NetworkManager.Settings";
-const CONNECTION: &str = "org.freedesktop.NetworkManager.Settings.Connection";
-const ACTIVE: &str = "org.freedesktop.NetworkManager.Connection.Active";
-const DEVICE: &str = "org.freedesktop.NetworkManager.Device";
+pub(crate) const CONNECTION: &str = "org.freedesktop.NetworkManager.Settings.Connection";
+pub(crate) const ACTIVE: &str = "org.freedesktop.NetworkManager.Connection.Active";
+pub(crate) const DEVICE: &str = "org.freedesktop.NetworkManager.Device";
 const WIRELESS: &str = "org.freedesktop.NetworkManager.Device.Wireless";
 const ACTIVATED: u32 = 2;
 const DEACTIVATING: u32 = 3;
 const DEACTIVATED: u32 = 4;
-const DEVICE_WIFI: u32 = 2;
+pub(crate) const DEVICE_WIFI: u32 = 2;
+const PMF_OPTIONAL: i32 = 2;
 const CAP_AP: u32 = 0x40;
 const CAP_5GHZ: u32 = 0x400;
 pub type Settings = HashMap<String, Properties>;
@@ -244,7 +245,7 @@ fn secure_hotspot(settings: &mut Settings, band: &str, channel: u32) {
     set(settings, "802-11-wireless", "channel", channel);
     set(settings, "802-11-wireless-security", "key-mgmt", "wpa-psk");
     set(settings, "802-11-wireless-security", "proto", vec!["rsn"]);
-    set(settings, "802-11-wireless-security", "pmf", 2_i32);
+    set(settings, "802-11-wireless-security", "pmf", PMF_OPTIONAL);
     set(
         settings,
         "802-11-wireless-security",
