@@ -99,7 +99,8 @@ fn owned_dir(path: &Path) -> bool {
         .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink() && m.uid() == uid())
 }
 fn private_dir(path: &Path) -> bool {
-    owned_dir(path) && fs::symlink_metadata(path).is_ok_and(|metadata| metadata.mode() & 0o077 == 0)
+    owned_dir(path)
+        && fs::symlink_metadata(path).is_ok_and(|metadata| metadata.mode() & 0o777 == 0o700)
 }
 pub fn dir() -> Result<PathBuf> {
     let preferred = std::env::var_os("XDG_RUNTIME_DIR")
@@ -111,10 +112,7 @@ pub fn dir() -> Result<PathBuf> {
     )
 }
 fn resolve_dir(preferred: &Path, fallback: &Path) -> Result<PathBuf> {
-    if preferred.is_absolute()
-        && private_dir(preferred)
-        && tempfile::NamedTempFile::new_in(preferred).is_ok()
-    {
+    if preferred.is_absolute() && private_dir(preferred) {
         return Ok(preferred.into());
     }
     fallback_dir(fallback)
@@ -365,7 +363,7 @@ mod tests {
         let preferred = temp.path().join("preferred");
         fs::create_dir(&preferred).unwrap();
         let fallback = temp.path().join("fallback");
-        for mode in [0o777, 0o770, 0o755, 0o750] {
+        for mode in [0o777, 0o770, 0o755, 0o750, 0o500] {
             fs::set_permissions(&preferred, fs::Permissions::from_mode(mode)).unwrap();
             assert_eq!(resolve_dir(&preferred, &fallback).unwrap(), fallback);
             assert_eq!(fs::metadata(&preferred).unwrap().mode() & 0o777, mode);
