@@ -350,14 +350,7 @@ impl Installer {
         let (target, _lease) = self.cargo_cache(".cache/hype-niri/cargo-target")?;
         let host = self.cargo_host()?;
         let manifest = self.source.join("Cargo.toml");
-        let jobs = cargo_jobs(
-            &fs::read_to_string("/proc/meminfo").unwrap_or_default(),
-            std::thread::available_parallelism().map_or(2, usize::from),
-            std::env::var("CARGO_BUILD_JOBS")
-                .ok()
-                .and_then(|jobs| jobs.parse().ok()),
-        )
-        .map(|jobs| format!("--jobs={jobs}"));
+        let jobs = cargo_jobs_arg();
         // An inherited build.target must not redirect the build away from the binaries we publish.
         let mut args = vec!["build", "--release", "--locked", "--target", &host];
         args.extend(jobs.as_deref());
@@ -1302,6 +1295,17 @@ impl Installer {
         }
         Ok(directory)
     }
+}
+
+pub(crate) fn cargo_jobs_arg() -> Option<String> {
+    cargo_jobs(
+        &fs::read_to_string("/proc/meminfo").unwrap_or_default(),
+        std::thread::available_parallelism().map_or(2, usize::from),
+        std::env::var("CARGO_BUILD_JOBS")
+            .ok()
+            .and_then(|jobs| jobs.parse().ok()),
+    )
+    .map(|jobs| format!("--jobs={jobs}"))
 }
 
 fn cargo_jobs(meminfo: &str, cpus: usize, configured: Option<usize>) -> Option<usize> {

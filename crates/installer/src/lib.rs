@@ -241,7 +241,11 @@ impl Runner for ProcessRunner {
     fn run_logged(&self, program: &str, args: &[&str], log: &Path) -> Result<()> {
         use std::{
             fs::OpenOptions,
-            sync::{Arc, Mutex},
+            sync::{
+                Arc, Mutex,
+                mpsc::{RecvTimeoutError, channel},
+            },
+            time::{Duration, Instant},
         };
         let file = Arc::new(Mutex::new(
             OpenOptions::new().create(true).append(true).open(log)?,
@@ -258,14 +262,22 @@ impl Runner for ProcessRunner {
             .stderr
             .take()
             .ok_or_else(|| error("Missing command stderr"))?;
+        let (done, finished) = channel();
         let log_out = file.clone();
-        let out = std::thread::spawn(move || copy_output(stdout, io::stdout(), log_out));
-        let err = std::thread::spawn(move || copy_output(stderr, io::stderr(), file));
+        let done_out = done.clone();
+        std::thread::spawn(move || done_out.send(copy_output(stdout, io::stdout(), log_out)));
+        std::thread::spawn(move || done.send(copy_output(stderr, io::stderr(), file)));
         let status = child.wait()?;
-        for thread in [out, err] {
-            thread
-                .join()
-                .map_err(|_| error("Command log reader failed"))??;
+        // A daemon the command started may keep the pipes open long after it exits.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        for _ in 0..2 {
+            match finished.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(copied) => copied?,
+                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(error("Command log reader failed"));
+                }
+            }
         }
         if status.success() {
             Ok(())
@@ -324,17 +336,20 @@ impl Runner for ProcessRunner {
     }
 }
 pub fn available(program: &str) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    let executable = |p: PathBuf| {
-        p.is_file()
-            && p.metadata()
-                .is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
-    };
     if program.contains('/') {
-        return executable(PathBuf::from(program));
+        return executable(Path::new(program));
     }
     std::env::var_os("PATH")
-        .is_some_and(|paths| std::env::split_paths(&paths).any(|p| executable(p.join(program))))
+        .is_some_and(|paths| std::env::split_paths(&paths).any(|p| executable(&p.join(program))))
+}
+pub(crate) fn executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+pub fn effective_uid() -> u32 {
+    // SAFETY: geteuid has no preconditions.
+    unsafe { libc::geteuid() }
 }
 pub struct NvidiaNotice {
     pub message: String,
@@ -390,7 +405,7 @@ impl Installer {
     pub fn write_system(&self, absolute: &str, contents: &[u8], mode: u32) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let destination = self.system(absolute);
-        if self.root != Path::new("/") || unsafe { libc::geteuid() } == 0 {
+        if self.root != Path::new("/") || effective_uid() == 0 {
             if let Some(parent) = destination.parent() {
                 std::fs::create_dir_all(parent)?;
             }
@@ -403,26 +418,28 @@ impl Installer {
             staged
                 .as_file()
                 .set_permissions(std::fs::Permissions::from_mode(mode))?;
+            staged.as_file().sync_all()?;
             staged.persist(&destination).map_err(|e| e.error)?;
             return Ok(());
         }
         let mut staged = tempfile::NamedTempFile::new()?;
         staged.write_all(contents)?;
+        let source = staged
+            .path()
+            .to_str()
+            .ok_or_else(|| error("Invalid staging path"))?;
+        let destination = destination
+            .to_str()
+            .ok_or_else(|| error("Invalid destination"))?;
+        let replacement = format!("{destination}.hype-new");
+        // install unlinks and recreates the target; a synced rename never leaves it empty.
+        let mode = format!("{mode:o}");
         self.command(
             "sudo",
-            &[
-                "install",
-                "-Dm",
-                &format!("{mode:o}"),
-                staged
-                    .path()
-                    .to_str()
-                    .ok_or_else(|| error("Invalid staging path"))?,
-                destination
-                    .to_str()
-                    .ok_or_else(|| error("Invalid destination"))?,
-            ],
-        )
+            &["install", "-Dm", &mode, "--", source, &replacement],
+        )?;
+        self.command("sudo", &["sync", "--", &replacement])?;
+        self.command("sudo", &["mv", "-f", "--", &replacement, destination])
     }
 }
 
@@ -462,6 +479,21 @@ mod tests {
         let output = vec![b'x'; 64 * 1024];
         copy_output(output.as_slice(), Gone, file).unwrap();
         assert_eq!(std::fs::read(log.path()).unwrap(), output);
+    }
+    #[test]
+    fn logged_command_returns_when_it_exits_even_if_a_daemon_keeps_its_output() {
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let pid = tempfile::NamedTempFile::new().unwrap();
+        let script = format!("sleep 30 & echo $! > {}; echo done", pid.path().display());
+        let started = std::time::Instant::now();
+        ProcessRunner
+            .run_logged("sh", &["-c", &script], log.path())
+            .unwrap();
+        let elapsed = started.elapsed();
+        let daemon = std::fs::read_to_string(pid.path()).unwrap();
+        unsafe { libc::kill(daemon.trim().parse().unwrap(), libc::SIGTERM) };
+        assert!(elapsed < std::time::Duration::from_secs(10), "{elapsed:?}");
+        assert_eq!(std::fs::read_to_string(log.path()).unwrap(), "done\n");
     }
     #[test]
     fn shielded_run_does_not_write_to_the_terminal_directly() {
@@ -539,6 +571,66 @@ mod tests {
             }
             .success()
         );
+    }
+    #[test]
+    fn system_write_replaces_the_file_in_one_step() {
+        struct WithoutSudo(std::rc::Rc<std::cell::RefCell<Vec<String>>>);
+        impl Runner for WithoutSudo {
+            fn output(&self, _: &str, _: &[&str]) -> Result<CommandOutput> {
+                unreachable!()
+            }
+            fn run(&self, program: &str, args: &[&str]) -> Result<()> {
+                assert_eq!(program, "sudo");
+                self.0.borrow_mut().push(args.join(" "));
+                ProcessRunner.run(args[0], &args[1..])
+            }
+            fn confirm(&self, _: &str) -> Result<bool> {
+                unreachable!()
+            }
+            fn input(&self, _: &str) -> Result<String> {
+                unreachable!()
+            }
+            fn available(&self, _: &str) -> bool {
+                false
+            }
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let calls = std::rc::Rc::default();
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("etc/new.conf");
+        let installer = Installer {
+            source: PathBuf::new(),
+            home: PathBuf::new(),
+            root: PathBuf::from("/"),
+            backup: None,
+            runner: Box::new(WithoutSudo(std::rc::Rc::clone(&calls))),
+            optional_groups: None,
+            build_dir: None,
+            nvidia: None,
+        };
+        for contents in ["old\n", "new\n"] {
+            installer
+                .write_system(target.to_str().unwrap(), contents.as_bytes(), 0o640)
+                .unwrap();
+        }
+        let target_name = target.to_str().unwrap();
+        let calls = calls.borrow();
+        assert_eq!(calls.len(), 6);
+        assert!(calls[3].starts_with("install -Dm 640 -- "));
+        assert!(calls[3].ends_with(&format!(" {target_name}.hype-new")));
+        assert_eq!(calls[4], format!("sync -- {target_name}.hype-new"));
+        assert_eq!(
+            calls[5],
+            format!("mv -f -- {target_name}.hype-new {target_name}")
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new\n");
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o640);
+        let names: Vec<_> = std::fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["new.conf"]);
     }
     #[test]
     fn explicit_confirm_accepts_only_yes() {

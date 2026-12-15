@@ -1,11 +1,8 @@
-use crate::{CommandOutput, Installer, Result, error};
+use crate::{CommandOutput, Installer, Result, config::path_arg, effective_uid, error, executable};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read},
-    os::{
-        fd::AsRawFd,
-        unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
-    },
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -85,12 +82,19 @@ const GRUB_CONFIG: &str = "/boot/grub/grub.cfg";
 const LOADER_ENTRIES: &str = "/boot/loader/entries";
 const CRYPTTAB_INITRAMFS: &str = "/etc/crypttab.initramfs";
 type TrimEdit = (String, String, String, u32);
-const WARP_LOG_FILTER: &str = "/etc/systemd/system/warp-svc.service.d/60-hype-niri.conf";
-const WARP_LOG_CONTENTS: &[u8] = b"# warp-svc logs DEBUG lines every few seconds; /var/log/cloudflare-warp keeps them.\n[Service]\nLogFilterPatterns=~DEBUG\nLogFilterPatterns=~^NewNeighbour\n";
+pub(crate) const WARP_LOG_FILTER: (&str, &str) = (
+    "system/systemd/warp-svc.service.d/60-hype-niri.conf",
+    "/etc/systemd/system/warp-svc.service.d/60-hype-niri.conf",
+);
+pub(crate) const LID_POLICY: (&str, &str) = (
+    "system/logind.conf.d/10-hype-niri-lid.conf",
+    "/etc/systemd/logind.conf.d/10-hype-niri-lid.conf",
+);
 const OOM_PROPERTIES: &[(&str, &str)] = &[
     ("MemoryAccounting", "yes"),
     ("ManagedOOMMemoryPressure", "kill"),
     ("ManagedOOMSwap", "kill"),
+    // 40% of 2^32, the fixed-point form systemctl show prints for the drop-in's percentage.
     ("ManagedOOMMemoryPressureLimit", "1717986918"),
     ("ManagedOOMMemoryPressureDurationUSec", "10s"),
 ];
@@ -99,6 +103,7 @@ const STEALTH_BINARY: &str = "/usr/local/bin/stealth";
 const STEALTH_UNIT: &str = "/etc/systemd/system/stealth.service";
 const STEALTH_RULES: &str = "/etc/stealth.nft";
 const TORRC: &str = "/etc/tor/torrc";
+const STEALTH_SERVICES: [&str; 3] = ["stealth.service", "privacy-shield.service", "tor.service"];
 const TOR_DROPIN: &str = "/etc/tor/torrc.d/stealth.conf";
 const TOR_UNIT_DROPIN: &str = "/etc/systemd/system/tor.service.d/stealth.conf";
 const SUDOERS: &str = "/etc/sudoers.d/stealth";
@@ -294,23 +299,17 @@ impl Installer {
                 lines.insert(options + 1, directive);
             }
         }
-        let prefix = if lines
+        if !lines
             .iter()
-            .any(|line| line.starts_with("#ParallelDownloads"))
+            .any(|line| line.starts_with("ParallelDownloads"))
         {
-            "#ParallelDownloads"
-        } else {
-            "ParallelDownloads"
-        };
-        let mut found = false;
-        for line in &mut lines {
-            if line.starts_with(prefix) {
-                *line = "ParallelDownloads = 6";
-                found = true;
+            match lines
+                .iter()
+                .position(|line| line.starts_with("#ParallelDownloads"))
+            {
+                Some(commented) => lines[commented] = "ParallelDownloads = 6",
+                None => lines.insert(options + 1, "ParallelDownloads = 6"),
             }
-        }
-        if !found {
-            lines.insert(options + 1, "ParallelDownloads = 6");
         }
         if !lines.contains(&"ILoveCandy") {
             lines.insert(options + 1, "ILoveCandy");
@@ -376,12 +375,8 @@ impl Installer {
         if self.succeeded("systemctl", &["is-enabled", "--quiet", "docker.service"]) {
             if self.succeeded("systemctl", &["is-active", "--quiet", "docker.service"]) {
                 let containers = self.checked_output(
-                    "env",
+                    "sudo",
                     &[
-                        "-u",
-                        "DOCKER_HOST",
-                        "-u",
-                        "DOCKER_CONTEXT",
                         "docker",
                         "--host",
                         "unix:///run/docker.sock",
@@ -472,6 +467,15 @@ impl Installer {
         for (source, destination) in OOM_FILES {
             let contents = fs::read(self.source.join(source))?;
             self.write_system(destination, &contents, 0o644)?;
+            let (parent, _) = destination.rsplit_once('/').unwrap_or_default();
+            // A former `sudo hype-install --setup-oomd` left these 0700, hidden from the user manager.
+            if self
+                .system(parent)
+                .metadata()
+                .is_ok_and(|meta| meta.permissions().mode() & 0o005 != 0o005)
+            {
+                self.privileged("chmod", &["go+rx", parent])?;
+            }
         }
         self.privileged("systemctl", &["enable", "--now", OOMD])?;
         self.reload_user_manager("The app OOM policy");
@@ -483,7 +487,12 @@ impl Installer {
         self.note(format_args!(
             "systemd-oomd enabled and running. Monitored groups:"
         ));
-        self.command("oomctl", &["--no-pager"])
+        if let Err(cause) = self.command("oomctl", &["--no-pager"]) {
+            self.warn(format_args!(
+                "Warning: could not list the monitored groups: {cause}"
+            ));
+        }
+        Ok(())
     }
 
     fn privileged(&self, program: &str, args: &[&str]) -> Result<()> {
@@ -506,11 +515,7 @@ impl Installer {
     }
 
     fn user_systemctl(&self, args: &[&str]) -> Result<CommandOutput> {
-        let full = user_systemctl_args(effective_uid(), std::env::var("SUDO_USER").ok(), args);
-        self.checked_output(
-            "systemctl",
-            &full.iter().map(String::as_str).collect::<Vec<_>>(),
-        )
+        self.checked_output("systemctl", &[&["--user"], args].concat())
     }
 
     fn reload_user_manager(&self, change: &str) {
@@ -772,7 +777,7 @@ impl Installer {
         for path in self.list_system(CMDLINE_DIR)? {
             uki |= edit(&path, cmdline_discards)?;
         }
-        if !uki {
+        if !uki || (!self.boot_loader_interface() && self.read_system(GRUB_CONFIG)?.is_some()) {
             edit(GRUB_DEFAULTS, grub_discards)?;
         }
         for entry in self.list_system(LOADER_ENTRIES)? {
@@ -780,6 +785,16 @@ impl Installer {
         }
         edit(CRYPTTAB_INITRAMFS, crypttab_discards)?;
         Ok((edits, names))
+    }
+
+    // systemd-boot and systemd-stub export these; GRUB exports neither.
+    fn boot_loader_interface(&self) -> bool {
+        ["LoaderInfo", "StubInfo"].iter().any(|name| {
+            self.system(&format!(
+                "/sys/firmware/efi/efivars/{name}-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+            ))
+            .exists()
+        })
     }
 
     fn apply_trim(&self, edits: &[TrimEdit]) -> Result<()> {
@@ -801,10 +816,12 @@ impl Installer {
             )));
         }
         let seconds = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        let mut backed_up = 0;
         let applied = (|| -> Result<()> {
             for (path, old, new, mode) in &changed {
                 let backup = format!("{path}.hype-niri-{seconds}.bak");
                 self.write_system(&backup, old.as_bytes(), *mode)?;
+                backed_up += 1;
                 self.write_system(path, new.as_bytes(), *mode)?;
                 self.note(format_args!(
                     "Allowed TRIM in {path}; the previous file is {backup}"
@@ -819,12 +836,20 @@ impl Installer {
             Ok(())
         })();
         if let Err(cause) = applied {
-            for (path, old, _, mode) in &changed {
-                self.write_system(path, old.as_bytes(), *mode)?;
+            let mut failed = Vec::new();
+            for (path, old, _, mode) in &changed[..backed_up] {
+                if let Err(restore) = self.write_system(path, old.as_bytes(), *mode) {
+                    failed.push(format!("{path}.hype-niri-{seconds}.bak ({restore})"));
+                }
             }
-            return Err(error(format!(
-                "{cause}; restored the previous boot configuration"
-            )));
+            return Err(error(if failed.is_empty() {
+                format!("{cause}; restored the previous boot configuration")
+            } else {
+                format!(
+                    "{cause}. Could not restore every file; copy these backups back by hand: {}",
+                    failed.join(", ")
+                )
+            }));
         }
         Ok(())
     }
@@ -834,11 +859,10 @@ impl Installer {
             self.note(format_args!("Lid switch setup skipped"));
             return Ok(());
         }
-        const PATH: &str = "/etc/systemd/logind.conf.d/10-hype-niri-lid.conf";
-        const CONTENTS: &[u8] = b"[Login]\nHandleLidSwitch=suspend\nHandleLidSwitchExternalPower=suspend\nHandleLidSwitchDocked=ignore\nLidSwitchIgnoreInhibited=yes\nHoldoffTimeoutSec=0s\nInhibitDelayMaxSec=15\n";
-        self.write_system(PATH, CONTENTS, 0o644)?;
+        let (source, path) = LID_POLICY;
+        self.write_system(path, &fs::read(self.source.join(source))?, 0o644)?;
         self.note(format_args!(
-            "Wrote {PATH}. Lid switch changes will apply after reboot."
+            "Wrote {path}. Lid switch changes will apply after reboot."
         ));
         Ok(())
     }
@@ -852,7 +876,7 @@ impl Installer {
             return Ok(());
         }
         if !self.confirm_explicit(
-            "Configure ufw with desktop defaults (deny incoming, allow outgoing)?",
+            "Configure ufw (deny incoming, allow outgoing and forwarded traffic, open DHCP/DNS on Wi-Fi for hotspot sharing)?",
         )? {
             self.note(format_args!(
                 "Firewall setup skipped. You can run 'sudo ufw enable' later."
@@ -946,9 +970,9 @@ impl Installer {
             ));
             return Ok(());
         }
-        if !self
-            .confirm("Set up Cloudflare WARP (DNS-over-HTTPS by default, full VPN optional)?")?
-        {
+        if !self.confirm_explicit(
+            "Set up Cloudflare WARP and accept its terms of service (DNS-over-HTTPS or full VPN)?",
+        )? {
             self.note(format_args!("Cloudflare WARP setup skipped"));
             return Ok(());
         }
@@ -980,7 +1004,8 @@ impl Installer {
                 Err(_) => thread::sleep(Duration::from_secs(1)),
             }
         }
-        if !self.succeeded("warp-cli", &["--accept-tos", "registration", "show"]) {
+        let registered = self.succeeded("warp-cli", &["--accept-tos", "registration", "show"]);
+        if !registered {
             if let Err(cause) =
                 warp_result(self.output("warp-cli", &["--accept-tos", "registration", "new"]))
             {
@@ -996,13 +1021,18 @@ impl Installer {
             }
             self.note(format_args!("Device registered with Cloudflare"));
         }
-        let selection = self.runner.input(
-            "Choose WARP mode:\n  1) DNS-over-HTTPS only [default]\n  2) Full WARP VPN (encrypted tunnel)\n  3) Preserve the current mode and connection\nMode [1/2/3]: ",
-        )?;
-        let (mode, description) = match selection.trim() {
-            "1" | "" => ("doh", "DoH"),
-            "2" => ("warp", "WARP (VPN)"),
-            "3" => {
+        let (doh, keep) = if registered {
+            ("", " [default]")
+        } else {
+            (" [default]", "")
+        };
+        let selection = self.runner.input(&format!(
+            "Choose WARP mode:\n  1) DNS-over-HTTPS only{doh}\n  2) Full WARP VPN (encrypted tunnel)\n  3) Preserve the current mode and connection{keep}\nMode [1/2/3]: "
+        ))?;
+        let (mode, description) = match (selection.trim(), registered) {
+            ("1", _) | ("", false) => ("doh", "DoH"),
+            ("2", _) => ("warp", "WARP (VPN)"),
+            ("3", _) | ("", true) => {
                 self.note(format_args!("WARP mode and connection preserved"));
                 return Ok(());
             }
@@ -1037,33 +1067,20 @@ impl Installer {
     }
 
     fn filter_warp_logs(&self) -> Result<()> {
-        if fs::read(self.system(WARP_LOG_FILTER)).is_ok_and(|current| current == WARP_LOG_CONTENTS)
-        {
+        let (source, destination) = WARP_LOG_FILTER;
+        let contents = fs::read(self.source.join(source))?;
+        if fs::read(self.system(destination)).is_ok_and(|current| current == contents) {
             return Ok(());
         }
-        self.write_system(WARP_LOG_FILTER, WARP_LOG_CONTENTS, 0o644)?;
+        self.write_system(destination, &contents, 0o644)?;
         let applied = self
             .command("sudo", &["systemctl", "daemon-reload"])
             .and_then(|()| self.command("sudo", &["systemctl", "try-restart", "warp-svc"]));
         if applied.is_err() {
-            let _ = self.remove_system(WARP_LOG_FILTER);
+            let _ = self.remove_system(destination);
         }
         applied
     }
-}
-
-fn effective_uid() -> u32 {
-    // SAFETY: geteuid has no preconditions.
-    unsafe { libc::geteuid() }
-}
-
-fn user_systemctl_args(euid: u32, sudo_user: Option<String>, args: &[&str]) -> Vec<String> {
-    let mut full = vec!["--user".to_owned()];
-    if let Some(user) = sudo_user.filter(|_| euid == 0) {
-        full.extend(["-M".to_owned(), format!("{user}@")]);
-    }
-    full.extend(args.iter().map(|arg| (*arg).to_owned()));
-    full
 }
 
 fn warp_result(output: Result<CommandOutput>) -> std::result::Result<(), String> {
@@ -1090,11 +1107,6 @@ fn warn_warp(installer: &Installer, message: &str, diagnostics: &str) {
     installer.warn(format_args!(
         "Inspect WARP logs with: journalctl -u warp-svc"
     ));
-}
-
-fn path_arg(path: &Path) -> Result<&str> {
-    path.to_str()
-        .ok_or_else(|| error(format!("Path is not valid UTF-8: {}", path.display())))
 }
 
 fn add_option(list: &str, option: &str) -> String {
@@ -1335,16 +1347,16 @@ impl Installer {
         }
 
         self.validate_fonts();
-        for (unit, required) in SYSTEM_REQUIRED.iter().map(|unit| (*unit, true)).chain(
+        for unit in SYSTEM_REQUIRED.iter().copied().chain(
             [
                 ("bluetooth", "bluetooth.service"),
                 ("docker", "docker.socket"),
             ]
             .into_iter()
             .filter(|(group, _)| self.selected(group))
-            .map(|(_, unit)| (unit, self.optional_groups.is_some())),
+            .map(|(_, unit)| unit),
         ) {
-            all_ok &= self.validate_unit(unit, false, required, true);
+            all_ok &= self.validate_unit(unit, false, true, true);
         }
         if self.succeeded("systemctl", &["is-enabled", "--quiet", OOMD])
             && self.succeeded("systemctl", &["is-active", "--quiet", OOMD])
@@ -1474,11 +1486,11 @@ impl Installer {
             "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/session.slice/niri.service/cgroup.procs"
         ));
         if let Ok(procs) = fs::read_to_string(procs)
-            && procs.lines().count() > 5
+            && let count = procs.lines().count()
+            && count > 5
         {
             self.warn(format_args!(
-                "Warning: niri.service holds {} processes, and systemd-oomd never closes them. Find the launcher that skips app scopes.",
-                procs.lines().count()
+                "Warning: niri.service holds {count} processes, and systemd-oomd never closes them. Find the launcher that skips app scopes."
             ));
         }
     }
@@ -1572,6 +1584,24 @@ impl Installer {
         if !self.selected("stealth") {
             return Ok(());
         }
+        if let Some(missing) = ["tor", "nft", "pkexec"]
+            .into_iter()
+            .find(|command| !self.runner.available(command))
+        {
+            self.note(format_args!(
+                "{missing} is unavailable; install the stealth package group to use Stealth"
+            ));
+            return Ok(());
+        }
+        if let Some(unit) = STEALTH_SERVICES
+            .into_iter()
+            .find(|unit| self.succeeded("systemctl", &["is-active", "--quiet", unit]))
+        {
+            self.warn(format_args!(
+                "Warning: Stealth was not updated because {unit} is running; run 'hype-install --phase stealth' after stopping it"
+            ));
+            return Ok(());
+        }
         if !self.confirm("Install Stealth routing? It stays off until stealth-start and supports NetworkManager Wi-Fi or Ethernet.")? {
             self.note(format_args!("Stealth installation skipped"));
             return Ok(());
@@ -1588,19 +1618,6 @@ impl Installer {
                 self.source.display()
             )));
         }
-        self.command(
-            "sudo",
-            &[
-                "pacman",
-                "-S",
-                "--needed",
-                "--noconfirm",
-                "tor",
-                "nftables",
-                "polkit",
-            ],
-        )?;
-
         let build = self.build_stealth()?;
         let binary = build.path().join("stealth");
         let share = self.user(".local/share");
@@ -1610,7 +1627,9 @@ impl Installer {
             .tempdir_in(&share)?;
         let staged = temporary.path().join("payload");
         fs::create_dir(&staged)?;
-        fs::copy(aliases, staged.join("stealth.zsh"))?;
+        let commands = temporary.path().join("commands");
+        fs::create_dir(&commands)?;
+        fs::copy(aliases, commands.join("stealth.zsh"))?;
         for (name, _, _) in STEALTH_CONFIG {
             fs::copy(assets.join(name), staged.join(name))?;
         }
@@ -1633,7 +1652,7 @@ impl Installer {
                 "Stealth installation failed; previous user commands were retained: {cause}"
             ))
         })?;
-        crate::config::replace_directory(&staged, &share.join("stealth"))?;
+        crate::config::replace_directory(&commands, &share.join("stealth"))?;
         let previous = share.join("privacy-shield");
         if path_exists(&previous)? {
             if fs::symlink_metadata(&previous)?.is_dir() {
@@ -1643,7 +1662,7 @@ impl Installer {
             }
         }
         self.note(format_args!(
-            "Stealth service installed and inactive. Open a new terminal to use stealth-start, stealth-status, or stealth-stop."
+            "Stealth commands installed. Open a new terminal to use stealth-start, stealth-status, or stealth-stop."
         ));
         Ok(())
     }
@@ -1724,7 +1743,6 @@ impl Installer {
                 torrc_path.display()
             )));
         }
-        self.check_stealth_inactive()?;
 
         // Snapshot the unprivileged payload before validating or publishing its contents.
         for (name, _, _) in STEALTH_CONFIG {
@@ -1734,6 +1752,21 @@ impl Installer {
         }
         let torrc = fs::read_to_string(&torrc_path)?;
         let base = without_stealth_includes(&torrc);
+        let rewritten = format!("{}\n\n%include {TOR_DROPIN}\n", base.trim_end_matches('\n'));
+        let same = |path: &str, new: &[u8]| fs::read(self.system(path)).is_ok_and(|old| old == new);
+        if torrc == rewritten
+            && same(STEALTH_BINARY, &snapshot)
+            && STEALTH_CONFIG.iter().all(|(name, path, _)| {
+                fs::read(stage.path().join(name)).is_ok_and(|new| same(path, &new))
+            })
+            && LEGACY_FILES
+                .iter()
+                .all(|(path, _)| fs::symlink_metadata(self.system(path)).is_err())
+        {
+            self.note(format_args!("Stealth backend is already up to date"));
+            return Ok(());
+        }
+        self.check_stealth_inactive()?;
         let preview = stage.path().join("torrc.preview");
         let mut preview_contents = base.as_bytes().to_vec();
         preview_contents.extend(fs::read(stage.path().join("torrc.conf"))?);
@@ -1767,7 +1800,6 @@ impl Installer {
                 "systemctl",
                 &["is-enabled", "--quiet", "privacy-shield.service"],
             );
-        let rewritten = format!("{}\n\n%include {TOR_DROPIN}\n", base.trim_end_matches('\n'));
         let install = self
             .publish_stealth(stage.path(), &snapshot, &rewritten, old_unit_enabled)
             .and_then(|()| {
@@ -1804,7 +1836,7 @@ impl Installer {
     }
 
     fn check_stealth_inactive(&self) -> Result<()> {
-        for service in ["stealth.service", "privacy-shield.service", "tor.service"] {
+        for service in STEALTH_SERVICES {
             if self.succeeded("systemctl", &["is-active", "--quiet", service]) {
                 return Err(error(format!("Stop {service} before installing Stealth.")));
             }
@@ -1931,7 +1963,11 @@ impl Installer {
         self.command("tor", &verify_tor)?;
         self.command(
             "systemd-analyze",
-            &["verify", path_arg(&self.system(STEALTH_UNIT))?],
+            &[
+                "verify",
+                path_arg(&self.system(STEALTH_UNIT))?,
+                "tor.service",
+            ],
         )?;
         if old_unit_enabled {
             self.command("systemctl", &["disable", "privacy-shield.service"])?;
@@ -1960,11 +1996,6 @@ impl Installer {
     }
 }
 
-fn executable(path: &Path) -> bool {
-    path.metadata()
-        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-}
-
 fn path_exists(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
@@ -1991,9 +2022,7 @@ struct StealthLock(File);
 impl Drop for StealthLock {
     fn drop(&mut self) {
         // An unrelated child fork may briefly retain the fd before exec closes it.
-        unsafe {
-            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
-        }
+        let _ = self.0.unlock();
     }
 }
 
@@ -2012,15 +2041,15 @@ fn lock_stealth(path: &Path, create: bool, conflict: &str) -> Result<StealthLock
             path.display()
         )));
     }
-    // SAFETY: file owns its open fd until the installer returns.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let cause = io::Error::last_os_error();
-        return Err(error(format!("{conflict} ({cause})")));
-    }
+    file.try_lock()
+        .map_err(|cause| error(format!("{conflict} ({cause})")))?;
     Ok(StealthLock(file))
 }
 
 fn create_directory(path: &Path, mode: u32) -> io::Result<()> {
+    if path.is_dir() {
+        return Ok(());
+    }
     fs::create_dir_all(path)?;
     fs::set_permissions(path, fs::Permissions::from_mode(mode))
 }
@@ -2061,18 +2090,25 @@ mod lock_tests {
 }
 
 #[cfg(test)]
-mod user_manager_tests {
+mod tests {
     use super::*;
     #[test]
-    fn user_manager_is_reached_through_sudo_user_only_as_root() {
-        let args = |euid, user: Option<&str>| {
-            user_systemctl_args(euid, user.map(str::to_owned), &["show", "app.slice"])
-        };
-        assert_eq!(
-            args(0, Some("dj")),
-            ["--user", "-M", "dj@", "show", "app.slice"]
-        );
-        assert_eq!(args(1000, Some("dj")), ["--user", "show", "app.slice"]);
-        assert_eq!(args(0, None), ["--user", "show", "app.slice"]);
+    fn oom_limit_matches_the_shipped_drop_in_percentage() {
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let drop_in = fs::read_to_string(repository.join(OOM_FILES[0].0)).unwrap();
+        let percent: u64 = drop_in
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("ManagedOOMMemoryPressureLimit=")?
+                    .strip_suffix('%')?
+                    .parse()
+                    .ok()
+            })
+            .unwrap();
+        let (_, limit) = OOM_PROPERTIES
+            .iter()
+            .find(|(name, _)| *name == "ManagedOOMMemoryPressureLimit")
+            .unwrap();
+        assert_eq!(*limit, (percent * (1 << 32) / 100).to_string());
     }
 }

@@ -1,5 +1,11 @@
 use crate::{Installer, Result, error};
-use std::{collections::HashSet, fs, io::Write};
+use std::{
+    collections::HashSet,
+    ffi::OsString,
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 pub(crate) const AUR_ANSWERS: &[&str] = &[
     "--noconfirm",
@@ -33,11 +39,8 @@ impl Installer {
         if !self.runner.available("yay") {
             self.install_yay()?;
         }
-        let yay_config = std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|dir| !dir.is_empty())
-            .map_or_else(|| self.user(".config"), std::path::PathBuf::from)
-            .join("yay/config.json");
-        if !fs::read_to_string(yay_config).is_ok_and(|config| config.contains("\"cleanAfter\""))
+        let config = yay_config(&self.home, std::env::var_os("XDG_CONFIG_HOME"));
+        if !fs::read_to_string(config).is_ok_and(|config| config.contains("\"cleanAfter\""))
             && !self
                 .output("yay", &["-Y", "--cleanafter", "--save"])
                 .is_ok_and(|saved| saved.success())
@@ -263,7 +266,7 @@ impl Installer {
             }
         }
         if !official.is_empty() {
-            let mut args = vec!["pacman", "-S", "--needed", "--noconfirm"];
+            let mut args = [&["pacman", "-S", "--needed"][..], self.noconfirm()].concat();
             args.extend(official);
             if let Err(failure) = self.runner.run_logged("sudo", &args, log.path()) {
                 return Err(self.package_failure(
@@ -319,6 +322,13 @@ impl Installer {
             Err(failure) => error(format!("{message}. Could not preserve log: {failure}")),
         }
     }
+}
+
+fn yay_config(home: &Path, xdg_config_home: Option<OsString>) -> PathBuf {
+    xdg_config_home
+        .filter(|dir| !dir.is_empty())
+        .map_or_else(|| home.join(".config"), PathBuf::from)
+        .join("yay/config.json")
 }
 
 fn package_lines(contents: &str) -> Result<Vec<String>> {
@@ -404,6 +414,7 @@ mod tests {
         install_fails: bool,
         verification_fails: bool,
         yay_available: bool,
+        unattended: bool,
         answers: RefCell<VecDeque<String>>,
     }
     impl Runner for Fake {
@@ -461,6 +472,9 @@ mod tests {
         fn available(&self, command: &str) -> bool {
             command != "yay" || self.yay_available
         }
+        fn unattended(&self) -> bool {
+            self.unattended
+        }
     }
     fn fixture(
         metadata_fails: bool,
@@ -494,6 +508,7 @@ mod tests {
                 install_fails,
                 verification_fails,
                 yay_available: true,
+                unattended: false,
                 answers: RefCell::default(),
             }),
         };
@@ -529,6 +544,7 @@ mod tests {
             install_fails: false,
             verification_fails: false,
             yay_available: false,
+            unattended: false,
             answers: RefCell::new(["n".into()].into()),
         });
         installer.install_packages().unwrap();
@@ -559,6 +575,7 @@ mod tests {
             install_fails: false,
             verification_fails: false,
             yay_available: true,
+            unattended: false,
             answers: RefCell::new(["custom".into(), "1".into()].into()),
         });
         installer.install_packages().unwrap();
@@ -594,6 +611,7 @@ mod tests {
             install_fails: false,
             verification_fails: false,
             yay_available: true,
+            unattended: false,
             answers: RefCell::new([String::new()].into()),
         });
         installer.install_packages().unwrap();
@@ -625,6 +643,7 @@ mod tests {
             install_fails: false,
             verification_fails: false,
             yay_available: false,
+            unattended: false,
             answers: RefCell::new(["y".into()].into()),
         });
         assert!(
@@ -679,7 +698,7 @@ mod tests {
         assert!(
             calls
                 .iter()
-                .any(|c| c == "sudo pacman -S --needed --noconfirm official")
+                .any(|c| c == "sudo pacman -S --needed official")
         );
         assert!(calls.iter().any(|c| c == "yay -Si --aur aur/missing"));
         assert!(
@@ -698,6 +717,26 @@ mod tests {
         );
     }
     #[test]
+    fn unattended_repository_install_answers_pacman_prompts() {
+        let (_root, mut installer, calls) = fixture(false, false, false);
+        installer.runner = Box::new(Fake {
+            calls: calls.clone(),
+            metadata_fails: false,
+            install_fails: false,
+            verification_fails: false,
+            yay_available: true,
+            unattended: true,
+            answers: RefCell::default(),
+        });
+        installer.install_packages().unwrap();
+        assert!(
+            calls
+                .borrow()
+                .iter()
+                .any(|c| c == "sudo pacman -S --needed --noconfirm official")
+        );
+    }
+    #[test]
     fn official_package_satisfied_by_a_provider_is_not_installed() {
         let (root, mut installer, calls) = fixture(false, false, false);
         fs::write(root.path().join("packages/core.txt"), "official\nrust\n").unwrap();
@@ -706,7 +745,7 @@ mod tests {
         assert!(
             calls
                 .iter()
-                .any(|c| c == "sudo pacman -S --needed --noconfirm official")
+                .any(|c| c == "sudo pacman -S --needed official")
         );
         assert!(
             !calls
@@ -736,8 +775,34 @@ mod tests {
         assert!(installer.install_packages().is_err());
     }
     #[test]
+    fn yay_config_follows_xdg_config_home() {
+        let home = Path::new("/home/user");
+        let default = home.join(".config/yay/config.json");
+        assert_eq!(yay_config(home, None), default);
+        assert_eq!(yay_config(home, Some("".into())), default);
+        assert_eq!(
+            yay_config(home, Some("/elsewhere".into())),
+            Path::new("/elsewhere/yay/config.json")
+        );
+    }
+    #[test]
     fn aur_upgrade_saves_cleanafter_once_and_keeps_a_saved_choice() {
-        if std::env::var_os("XDG_CONFIG_HOME").is_some_and(|dir| !dir.is_empty()) {
+        if std::env::var_os("XDG_CONFIG_HOME").is_some() {
+            // The real yay config must not decide this test; rerun it without the variable.
+            let rerun = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "packages::tests::aur_upgrade_saves_cleanafter_once_and_keeps_a_saved_choice",
+                ])
+                .env_remove("XDG_CONFIG_HOME")
+                .output()
+                .unwrap();
+            assert!(
+                rerun.status.success()
+                    && String::from_utf8_lossy(&rerun.stdout).contains("1 passed"),
+                "{}",
+                String::from_utf8_lossy(&rerun.stdout)
+            );
             return;
         }
         let (_root, mut installer, calls) = fixture(false, false, false);

@@ -1,7 +1,7 @@
 use hype_install::{
     Installer, ProcessRunner, Result,
     core::{InstallLock, runtime_directory},
-    error,
+    effective_uid, error,
 };
 use std::{io::Write, os::fd::AsRawFd, path::PathBuf};
 mod tui;
@@ -123,6 +123,14 @@ fn relaunches(launched_as_hype: bool, options: &Options) -> bool {
         && !options.source_seen
         && matches!(options.mode, Mode::Menu | Mode::Install | Mode::Update)
 }
+fn wrong_user(mode: &Mode, root: bool) -> Option<&'static str> {
+    let stealth = matches!(mode, Mode::Stealth(_));
+    (stealth != root).then_some(if stealth {
+        "Stealth installation requires sudo"
+    } else {
+        "Run as your regular user; this installer uses sudo when required"
+    })
+}
 fn entry() -> Result<()> {
     let mut args = std::env::args();
     let launched_as_hype = args
@@ -136,18 +144,8 @@ fn entry() -> Result<()> {
         );
         return Ok(());
     }
-    let uid = unsafe { libc::geteuid() };
-    if matches!(
-        options.mode,
-        Mode::Menu | Mode::Install | Mode::Update | Mode::SetupCli | Mode::Phase(_)
-    ) && uid == 0
-    {
-        return Err(error(
-            "Run as your regular user; this installer uses sudo when required",
-        ));
-    }
-    if matches!(options.mode, Mode::Stealth(_)) && uid != 0 {
-        return Err(error("Stealth installation requires sudo"));
+    if let Some(message) = wrong_user(&options.mode, effective_uid() == 0) {
+        return Err(error(message));
     }
     unsafe {
         libc::umask(0o077);
@@ -234,7 +232,10 @@ fn entry() -> Result<()> {
             println!("Installed {}", launcher.display());
             Ok(())
         }
-        Mode::Oomd => installer.setup_oomd(),
+        Mode::Oomd => {
+            let _lock = InstallLock::acquire(&runtime_directory()?)?;
+            installer.setup_oomd()
+        }
         Mode::Stealth(payload) => installer.install_stealth(&payload),
         Mode::Phase(name) => {
             let _lock = InstallLock::acquire(&runtime_directory()?)?;
@@ -318,6 +319,24 @@ mod tests {
         assert_eq!(parse(&arguments(&["install"])).unwrap().mode, Mode::Install);
         assert_eq!(parse(&arguments(&["update"])).unwrap().mode, Mode::Update);
         assert!(parse(&arguments(&["install", "update"])).is_err());
+    }
+
+    #[test]
+    fn only_stealth_installation_runs_as_root() {
+        for mode in [
+            Mode::Menu,
+            Mode::Install,
+            Mode::Update,
+            Mode::SetupCli,
+            Mode::Oomd,
+            Mode::Phase("system".into()),
+        ] {
+            assert!(wrong_user(&mode, true).is_some(), "{mode:?}");
+            assert!(wrong_user(&mode, false).is_none(), "{mode:?}");
+        }
+        let stealth = Mode::Stealth(PathBuf::from("/tmp/payload"));
+        assert!(wrong_user(&stealth, false).is_some());
+        assert!(wrong_user(&stealth, true).is_none());
     }
 
     #[test]

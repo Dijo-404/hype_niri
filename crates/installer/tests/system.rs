@@ -239,6 +239,16 @@ impl Fixture {
                 .collect(),
             ),
         };
+        for shipped in [
+            "system/logind.conf.d/10-hype-niri-lid.conf",
+            "system/systemd/warp-svc.service.d/60-hype-niri.conf",
+        ] {
+            let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            put(
+                &installer.source.join(shipped),
+                fs::read(repository.join(shipped)).unwrap(),
+            );
+        }
         Self {
             _dir: dir,
             calls,
@@ -438,6 +448,24 @@ fn rejects_unusable_pacman_config_before_services() {
 }
 
 #[test]
+fn pacman_tuning_keeps_a_chosen_parallel_download_count() {
+    let mut f = Fixture::new();
+    f.prepare_system();
+    let pacman = f.installer.system("/etc/pacman.conf");
+    put(
+        &pacman,
+        "[options]\n#ParallelDownloads = 5\nParallelDownloads = 10\n",
+    );
+    f.installer.setup_system().unwrap();
+    let config = fs::read_to_string(&pacman).unwrap();
+    let directives: Vec<_> = config
+        .lines()
+        .filter(|line| line.starts_with("ParallelDownloads"))
+        .collect();
+    assert_eq!(directives, ["ParallelDownloads = 10"]);
+}
+
+#[test]
 fn ly_enable_failure_keeps_previous_manager() {
     let mut f = Fixture::new();
     f.prepare_system();
@@ -511,7 +539,7 @@ fn docker_retains_daemon_when_containers_are_running_or_cannot_be_inspected() {
         f.prepare_system();
         f.override_call("systemctl is-enabled --quiet docker.service", &[(0, "")]);
         f.override_call(
-            "env -u DOCKER_HOST -u DOCKER_CONTEXT docker --host unix:///run/docker.sock ps --quiet",
+            "sudo docker --host unix:///run/docker.sock ps --quiet",
             &[output],
         );
         f.installer.setup_system().unwrap();
@@ -560,7 +588,13 @@ fn oomd_setup_moves_the_policy_to_app_slice_and_reloads_the_user_manager() {
         "[Service]\nManagedOOMSwap=kill\n",
     );
     f.override_call("systemctl --user show-environment", &[(0, "")]);
+    f.override_call("oomctl --no-pager", &[(1, "")]);
     f.installer.setup_oomd().unwrap();
+    assert!(
+        f.messages()
+            .iter()
+            .any(|line| line.contains("could not list the monitored groups"))
+    );
     for (source, destination) in OOM_FILES {
         assert_eq!(
             fs::read(f.installer.system(destination)).unwrap(),
@@ -575,6 +609,28 @@ fn oomd_setup_moves_the_policy_to_app_slice_and_reloads_the_user_manager() {
         position("sudo systemctl enable --now systemd-oomd.service")
             < position("sudo systemctl daemon-reload")
     );
+}
+
+#[test]
+fn oomd_setup_reopens_drop_in_directories_a_root_run_hid_from_the_user_manager() {
+    let mut f = Fixture::new();
+    f.prepare_oom();
+    for (dir, mode) in [
+        ("/etc/systemd/user/app.slice.d", 0o700),
+        ("/etc/systemd/user/niri.service.d", 0o755),
+        ("/etc/systemd/user.conf.d", 0o755),
+    ] {
+        let path = f.installer.system(dir);
+        fs::create_dir_all(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    f.installer.setup_oomd().unwrap();
+    let chmods: Vec<_> = f
+        .log()
+        .into_iter()
+        .filter(|call| call.contains("chmod"))
+        .collect();
+    assert_eq!(chmods, ["sudo chmod go+rx /etc/systemd/user/app.slice.d"]);
 }
 
 #[test]
@@ -904,6 +960,9 @@ fn stealth_rolls_back_after_live_visudo_or_final_tor_check_fails() {
 fn stealth_migrates_existing_files_and_reinstalls_without_duplicate_tor_includes() {
     let mut f = Fixture::new();
     let payload = f.prepare_stealth();
+    let tor_dropins = f.installer.system("/etc/systemd/system/tor.service.d");
+    fs::create_dir_all(&tor_dropins).unwrap();
+    fs::set_permissions(&tor_dropins, fs::Permissions::from_mode(0o750)).unwrap();
     for _ in 0..2 {
         f.installer.install_stealth(&payload).unwrap();
         for (path, mode) in [
@@ -946,11 +1005,33 @@ fn stealth_migrates_existing_files_and_reinstalls_without_duplicate_tor_includes
                 .exists()
         );
     }
-    assert_eq!(
+    let backups = |f: &Fixture| {
         fs::read_dir(f.installer.system("/var/backups/stealth"))
             .unwrap()
-            .count(),
-        2
+            .count()
+    };
+    let tor_checks = |f: &Fixture| {
+        f.log()
+            .iter()
+            .filter(|call| *call == "systemctl is-active --quiet tor.service")
+            .count()
+    };
+    assert_eq!((backups(&f), tor_checks(&f)), (1, 1));
+    assert_eq!(
+        fs::metadata(&tor_dropins).unwrap().permissions().mode() & 0o777,
+        0o750
+    );
+    assert!(
+        f.messages()
+            .iter()
+            .any(|line| line.contains("already up to date"))
+    );
+    put(&payload.join("stealth.nft"), "# changed rules\n");
+    f.installer.install_stealth(&payload).unwrap();
+    assert_eq!((backups(&f), tor_checks(&f)), (2, 2));
+    assert_eq!(
+        fs::read_to_string(f.installer.system("/etc/stealth.nft")).unwrap(),
+        "# changed rules\n"
     );
     assert!(
         !f.log()
@@ -1108,6 +1189,25 @@ fn validation_warns_about_unapplied_tuning_and_processes_leaked_into_niri() {
 }
 
 #[test]
+fn warp_asks_without_a_default_and_enter_keeps_a_registered_setup() {
+    let mut f = Fixture::new();
+    f.calls.borrow_mut().interrupt = Some("Cloudflare WARP");
+    assert!(f.installer.setup_cloudflare().is_err());
+    assert!(f.log().is_empty());
+
+    let mut f = Fixture::new();
+    f.installer.setup_cloudflare().unwrap();
+    assert!(!f.log().iter().any(|call| call.contains("registration new")
+        || call.contains(" mode ")
+        || call.ends_with(" connect")));
+    assert!(
+        f.messages()
+            .iter()
+            .any(|line| line.contains("mode and connection preserved"))
+    );
+}
+
+#[test]
 fn warp_waits_before_registration_and_respects_skip_connection() {
     let mut f = Fixture::new();
     f.calls.borrow_mut().answer = "3".into();
@@ -1207,28 +1307,44 @@ fn stealth_publishes_only_rust_payload_after_elevated_install_succeeds() {
     assert!(legacy.is_dir());
 
     f.installer.setup_stealth().unwrap();
-    let mut names = fs::read_dir(destination)
+    let names = fs::read_dir(destination)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect::<Vec<_>>();
-    names.sort();
-    assert_eq!(
-        names,
-        [
-            "stealth",
-            "stealth.nft",
-            "stealth.service",
-            "stealth.sudoers",
-            "stealth.zsh",
-            "tor-waybar.conf",
-            "torrc.conf"
-        ]
-    );
+    assert_eq!(names, ["stealth.zsh"]);
     assert!(!legacy.exists());
+    assert!(!f.log().iter().any(|call| call.contains("pacman")));
+}
+
+#[test]
+fn stealth_is_left_alone_while_tor_runs() {
+    let mut f = Fixture::new();
+    f.override_call("systemctl is-active --quiet tor.service", &[(0, "")]);
+    f.installer.setup_stealth().unwrap();
     assert!(
-        f.log()
+        !f.log()
             .iter()
-            .any(|call| call == "sudo pacman -S --needed --noconfirm tor nftables polkit")
+            .any(|call| call.starts_with("cargo") || call.starts_with("sudo"))
+    );
+    assert!(f.calls.borrow().prompts.is_empty());
+    assert!(
+        f.messages()
+            .iter()
+            .any(|line| line.contains("not updated because tor.service is running"))
+    );
+}
+
+#[test]
+fn stealth_without_its_packages_is_skipped_before_building() {
+    let mut f = Fixture::new();
+    f.calls.borrow_mut().unavailable.push("tor".into());
+    f.installer.setup_stealth().unwrap();
+    assert!(f.log().is_empty());
+    assert!(f.calls.borrow().prompts.is_empty());
+    assert!(
+        f.messages()
+            .iter()
+            .any(|line| line.contains("install the stealth package group"))
     );
 }
 
@@ -1376,6 +1492,12 @@ fn trim_leaves_grub_alone_when_the_kernel_cmdline_carries_the_encryption_options
     for cmdline in ["/etc/kernel/cmdline", "/etc/cmdline.d/root.conf"] {
         let f = Fixture::new();
         crypt_disk(&f, "CRYPT-LUKS2-abc-root", "0");
+        put(
+            &f.installer.system(
+                "/sys/firmware/efi/efivars/LoaderInfo-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f",
+            ),
+            "",
+        );
         let grub = "GRUB_CMDLINE_LINUX=\"cryptdevice=UUID=abc:root\"\n";
         put(&f.installer.system("/etc/default/grub"), grub);
         put(&f.installer.system("/boot/grub/grub.cfg"), "");
@@ -1400,6 +1522,83 @@ fn trim_leaves_grub_alone_when_the_kernel_cmdline_carries_the_encryption_options
         assert!(!f.log().iter().any(|call| call.contains("grub-mkconfig")));
         assert!(f.log().contains(&"sudo mkinitcpio -P".into()));
     }
+}
+
+#[test]
+fn trim_edits_grub_too_when_grub_boots_beside_a_stale_kernel_cmdline() {
+    let f = Fixture::new();
+    crypt_disk(&f, "CRYPT-LUKS2-abc-root", "0");
+    put(
+        &f.installer.system("/etc/kernel/cmdline"),
+        "cryptdevice=UUID=abc:root\n",
+    );
+    put(
+        &f.installer.system("/etc/default/grub"),
+        "GRUB_CMDLINE_LINUX=\"cryptdevice=UUID=abc:root\"\n",
+    );
+    put(&f.installer.system("/boot/grub/grub.cfg"), "");
+    f.installer.setup_trim().unwrap();
+    assert_eq!(
+        fs::read_to_string(f.installer.system("/etc/default/grub")).unwrap(),
+        "GRUB_CMDLINE_LINUX=\"cryptdevice=UUID=abc:root:allow-discards\"\n"
+    );
+    let log = f.log();
+    assert!(log.contains(&"sudo mkinitcpio -P".into()));
+    assert!(log.contains(&"sudo grub-mkconfig -o /boot/grub/grub.cfg".into()));
+}
+
+#[test]
+fn trim_ignores_stale_grub_defaults_without_a_grub_config() {
+    let f = Fixture::new();
+    crypt_disk(&f, "CRYPT-LUKS2-abc-root", "0");
+    put(
+        &f.installer.system("/etc/kernel/cmdline"),
+        "cryptdevice=UUID=abc:root\n",
+    );
+    let grub = "GRUB_CMDLINE_LINUX=\"cryptdevice=UUID=abc:root\"\n";
+    put(&f.installer.system("/etc/default/grub"), grub);
+    f.installer.setup_trim().unwrap();
+    assert_eq!(
+        fs::read_to_string(f.installer.system("/etc/kernel/cmdline")).unwrap(),
+        "cryptdevice=UUID=abc:root:allow-discards\n"
+    );
+    assert_eq!(
+        fs::read_to_string(f.installer.system("/etc/default/grub")).unwrap(),
+        grub
+    );
+    assert!(f.log().contains(&"sudo mkinitcpio -P".into()));
+    assert!(!f.log().iter().any(|call| call.contains("grub-mkconfig")));
+    assert!(
+        !f.messages()
+            .iter()
+            .any(|line| line.contains("TRIM setup is incomplete"))
+    );
+}
+
+#[test]
+fn trim_failure_restores_only_files_it_backed_up_and_keeps_the_cause() {
+    let f = Fixture::new();
+    crypt_disk(&f, "CRYPT-LUKS2-abc-root", "0");
+    let cmdline = "cryptdevice=UUID=abc:root\n";
+    put(&f.installer.system("/etc/kernel/cmdline"), cmdline);
+    put(
+        &f.installer.system("/etc/crypttab.initramfs"),
+        "root UUID=abc none luks\n",
+    );
+    let etc = f.installer.system("/etc");
+    fs::set_permissions(&etc, fs::Permissions::from_mode(0o555)).unwrap();
+    f.installer.setup_trim().unwrap();
+    fs::set_permissions(&etc, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        fs::read_to_string(f.installer.system("/etc/kernel/cmdline")).unwrap(),
+        cmdline
+    );
+    assert!(f.messages().iter().any(|line| {
+        line.contains("TRIM setup is incomplete")
+            && line.contains("Permission denied")
+            && line.contains("restored the previous boot configuration")
+    }));
+    assert!(!f.log().iter().any(|call| call.contains("mkinitcpio")));
 }
 
 #[test]
