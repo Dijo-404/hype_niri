@@ -37,6 +37,7 @@ const OWNER_TOKEN_PREFIX: &str = "application/x-hype-clipboard-";
 const LEGACY_MAGIC: &[u8] = b"HYPECLIP1";
 const MAGIC: &[u8] = b"HYPECLIP2";
 const BLOB_BYTES: usize = 64 * 1024;
+const SEND_STALL: Duration = Duration::from_secs(10);
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Entry {
     mime: String,
@@ -847,6 +848,10 @@ fn start_owner(entry: &Entry, blobs: &Path) -> Result<()> {
         }
     }
 }
+fn in_write(task: libc::pid_t) -> bool {
+    fs::read_to_string(format!("/proc/self/task/{task}/syscall"))
+        .is_ok_and(|call| call.split(' ').next() == Some(libc::SYS_write.to_string().as_str()))
+}
 pub fn owner(token: &str) -> Result<()> {
     if !token
         .strip_prefix(OWNER_TOKEN_PREFIX)
@@ -884,6 +889,20 @@ pub fn owner(token: &str) -> Result<()> {
                 let _ = socket.write_all(&[1]);
                 break;
             }
+        }
+    });
+    // wl-clipboard-rs writes each paste synchronously, so one reader that never drains its
+    // pipe would block every later paste from this selection.
+    let serving = unsafe { libc::gettid() };
+    std::thread::spawn(move || {
+        let mut writing = false;
+        loop {
+            std::thread::sleep(SEND_STALL);
+            let still = in_write(serving);
+            if writing && still {
+                std::process::exit(1);
+            }
+            writing = still;
         }
     });
     let mut options = copy::Options::new();
@@ -1328,6 +1347,24 @@ mod tests {
             assert!(Instant::now() < deadline, "cliphist grandchild survived");
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+    #[test]
+    fn a_paste_blocked_on_a_full_pipe_is_detected() {
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let (sender, task) = std::sync::mpsc::channel();
+        let blocked = std::thread::spawn(move || {
+            sender.send(unsafe { libc::gettid() }).unwrap();
+            let _ = writer.write_all(&vec![0; 1024 * 1024]);
+        });
+        let task = task.recv().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !in_write(task) {
+            assert!(Instant::now() < deadline, "blocked write was not detected");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!in_write(unsafe { libc::gettid() }));
+        drop(reader);
+        blocked.join().unwrap();
     }
     #[test]
     fn sensitive_hints_and_unsupported_mimes_are_never_saved() {
