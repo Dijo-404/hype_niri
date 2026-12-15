@@ -3,6 +3,7 @@ use gtk::glib;
 use std::{
     collections::HashSet,
     fs,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -99,12 +100,14 @@ pub fn run() -> Result<()> {
         );
     }
 
-    let home = glib::home_dir();
-    let mut roots = vec![home.join(".icons"), glib::user_data_dir().join("icons")];
+    let mut roots = vec![
+        glib::home_dir().join(".icons"),
+        glib::user_data_dir().join("icons"),
+    ];
     roots.extend(glib::system_data_dirs().iter().map(|dir| dir.join("icons")));
     let caches = unreadable_icon_caches(&roots);
     if !caches.is_empty() {
-        let (paths, fix) = chmod_hint(&caches, &home);
+        let (paths, fix) = chmod_hint(&caches);
         println!(
             "\nWarning: GTK apps cannot read {paths}, so each one scans every icon and keeps about 40 MiB more. Fix: {fix}"
         );
@@ -142,13 +145,16 @@ fn unreadable_icon_caches(roots: &[PathBuf]) -> Vec<PathBuf> {
         .collect()
 }
 
-fn chmod_hint(caches: &[PathBuf], home: &Path) -> (String, String) {
+fn chmod_hint(caches: &[PathBuf]) -> (String, String) {
     let paths = caches
         .iter()
         .map(|cache| format!("'{}'", cache.display().to_string().replace('\'', r"'\''")))
         .collect::<Vec<_>>()
         .join(" ");
-    let sudo = if caches.iter().all(|cache| cache.starts_with(home)) {
+    let sudo = if caches
+        .iter()
+        .all(|cache| fs::metadata(cache).is_ok_and(|m| m.uid() == runtime::uid()))
+    {
         ""
     } else {
         "sudo "
@@ -235,7 +241,7 @@ mod tests {
         COMPONENTS, NIRI_SERVICE, bytes, chmod_hint, drm_clients, named, strays,
         unreadable_icon_caches, value,
     };
-    use std::{collections::HashSet, fs, os::unix::fs::PermissionsExt, path::Path};
+    use std::{collections::HashSet, fs, os::unix::fs::PermissionsExt};
 
     #[test]
     fn values_match_whole_keys_only() {
@@ -279,18 +285,22 @@ mod tests {
     }
 
     #[test]
-    fn icon_cache_fix_quotes_paths_and_uses_sudo_only_outside_home() {
-        let home = Path::new("/home/user");
-        let own = home.join(".local/share/icons/My Theme/icon-theme.cache");
-        let quoted = "'/home/user/.local/share/icons/My Theme/icon-theme.cache'";
+    fn icon_cache_fix_quotes_paths_and_uses_sudo_only_for_foreign_files() {
+        let icons = tempfile::tempdir().unwrap();
+        let own = icons.path().join("it's mine");
+        fs::write(&own, "cache").unwrap();
+        let quoted = format!("'{}/it'\\''s mine'", icons.path().display());
         assert_eq!(
-            chmod_hint(std::slice::from_ref(&own), home),
-            (quoted.to_owned(), format!("chmod 0644 {quoted}"))
+            chmod_hint(std::slice::from_ref(&own)),
+            (quoted.clone(), format!("chmod 0644 {quoted}"))
         );
-        let system = Path::new("/usr/share/icons/it's/icon-theme.cache").to_path_buf();
+        let foreign = icons.path().join("missing");
         assert_eq!(
-            chmod_hint(&[own, system], home).1,
-            format!("sudo chmod 0644 {quoted} '/usr/share/icons/it'\\''s/icon-theme.cache'")
+            chmod_hint(&[own, foreign]).1,
+            format!(
+                "sudo chmod 0644 {quoted} '{}/missing'",
+                icons.path().display()
+            )
         );
     }
 
