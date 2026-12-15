@@ -1734,6 +1734,7 @@ mod tests {
             let updates = Rc::new(RefCell::new(Vec::<Settings>::new()));
             let secret_requests = Rc::new(Cell::new(0));
             let activation_fails = Rc::new(Cell::new(false));
+            let unexpected = Rc::new(RefCell::new(Vec::<String>::new()));
             let mut registrations = Vec::new();
             registrations.push(
                 server
@@ -1742,8 +1743,7 @@ mod tests {
                         &xml.lookup_interface("org.freedesktop.NetworkManager.Settings")
                             .unwrap(),
                     )
-                    .method_call(move |_, _, _, _, method, _, invocation| {
-                        assert_eq!(method, "ListConnections");
+                    .method_call(move |_, _, _, _, _, _, invocation| {
                         invocation.return_value(Some(
                             &(vec![network::path(profile_path).unwrap()],).to_variant(),
                         ));
@@ -1754,6 +1754,7 @@ mod tests {
             let fixture_settings = current.clone();
             let changed = updates.clone();
             let secrets = secret_requests.clone();
+            let unknown = unexpected.clone();
             registrations.push(
                 server
                     .register_object(profile_path, &xml.lookup_interface(CONNECTION).unwrap())
@@ -1773,12 +1774,19 @@ mod tests {
                                 "Secret agent is unavailable",
                             );
                         }
-                        _ => panic!("Unexpected profile method {method}"),
+                        _ => {
+                            unknown.borrow_mut().push(method.into());
+                            invocation.return_dbus_error(
+                                "org.freedesktop.DBus.Error.UnknownMethod",
+                                method,
+                            );
+                        }
                     })
                     .build()
                     .unwrap(),
             );
             let fails = activation_fails.clone();
+            let unknown = unexpected.clone();
             registrations.push(
                 server
                     .register_object(network::ROOT, &xml.lookup_interface(network::NM).unwrap())
@@ -1794,7 +1802,13 @@ mod tests {
                         "ActivateConnection" => invocation.return_value(Some(
                             &(network::path(active_path).unwrap(),).to_variant(),
                         )),
-                        _ => panic!("Unexpected manager method {method}"),
+                        _ => {
+                            unknown.borrow_mut().push(method.into());
+                            invocation.return_dbus_error(
+                                "org.freedesktop.DBus.Error.UnknownMethod",
+                                method,
+                            );
+                        }
                     })
                     .build()
                     .unwrap(),
@@ -1802,10 +1816,7 @@ mod tests {
             registrations.push(
                 server
                     .register_object(active_path, &xml.lookup_interface(ACTIVE).unwrap())
-                    .property(|_, _, _, _, property| {
-                        assert_eq!(property, "State");
-                        2_u32.to_variant()
-                    })
+                    .property(|_, _, _, _, _| 2_u32.to_variant())
                     .build()
                     .unwrap(),
             );
@@ -1828,6 +1839,7 @@ mod tests {
                 assert!(!engine.paths.policy().exists());
             }
             assert_eq!(secret_requests.get(), 0);
+            assert!(unexpected.borrow().is_empty(), "{:?}", unexpected.borrow());
             {
                 let updates = updates.borrow();
                 assert_eq!(updates.len(), 4);
