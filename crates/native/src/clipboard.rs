@@ -1491,11 +1491,11 @@ mod protocol_tests {
                 .unwrap()
                 .success()
         );
-        let image = b"\x89PNG\r\n\x1a\n\0\xffopaque binary fixture";
+        let image = &[b"\x89PNG\r\n\x1a\n\0\xff".as_slice(), &[7; BLOB_BYTES]].concat();
         offer("image/png", image, false);
         until(|| {
             snapshot().unwrap().0.entries.first().is_some_and(|entry| {
-                entry.mime == "image/png" && entry.data == Data::Inline(image.to_vec())
+                entry.mime == "image/png" && entry.data == Data::new(image.clone())
             })
         });
         let saved_image = snapshot().unwrap().0.entries[0].clone();
@@ -1547,9 +1547,9 @@ mod protocol_tests {
             )
             .is_ok()
         );
-        assert_eq!(contents("image/png"), image);
+        assert_eq!(&contents("image/png"), image);
         // The selecting process has exited; the retained owner must still serve multiple requests.
-        assert_eq!(contents("image/png"), image);
+        assert_eq!(&contents("image/png"), image);
         until(|| snapshot().unwrap().0.entries[0] == saved_image);
         assert_eq!(
             snapshot()
