@@ -179,7 +179,8 @@ class PrivateBus:
                 conn,
                 SESSION_PATH,
                 LOGIN + ".Session",
-                '<property name="LockedHint" type="b" access="read"/>',
+                '<property name="LockedHint" type="b" access="read"/>'
+                '<property name="Type" type="s" access="read"/>',
             )
             self.loop = GLib.MainLoop.new(context, False)
             self.conn = conn
@@ -210,7 +211,7 @@ class PrivateBus:
                     return
                 invocation.return_value(GLib.Variant("(o)", (path,)))
             elif method == "GetSession":
-                assert args.unpack() == ("auto",), args
+                assert args.unpack() == ("test-session",), args
                 if (self.root / "no-session").exists():
                     invocation.return_dbus_error(
                         LOGIN + ".NoSuchSession", "No session for this caller"
@@ -245,6 +246,9 @@ class PrivateBus:
         try:
             if (interface, name) == (LOGIN + ".Session", "LockedHint"):
                 return GLib.Variant("b", (self.root / "locked").exists())
+            if (interface, name) == (LOGIN + ".Session", "Type"):
+                tty = (self.root / "tty-session").exists()
+                return GLib.Variant("s", "tty" if tty else "wayland")
             assert (interface, name) == (SYSTEMD + ".Unit", "ActiveState")
             unit = next(unit for unit, key in UNIT_NAMES.items() if key == path)
             return GLib.Variant("s", (self.root / unit).read_text())

@@ -36,6 +36,16 @@ class MonitorTests(RuntimeFixture):
             'control prepare-sleep && exit 1\nwait_for "$FIXTURE_ROOT/locker-started"'
         )
 
+    def test_sleep_lock_rejects_a_non_wayland_session_and_still_locks(self):
+        (self.root / "tty-session").touch()
+        self.mock(
+            "hyprlock",
+            'touch "$FIXTURE_ROOT/locker-started"\nwhile :; do sleep 0.05; done',
+        )
+        self.isolated(
+            'control prepare-sleep && exit 1\nwait_for "$FIXTURE_ROOT/locker-started"'
+        )
+
     def test_sleep_watcher_preserves_caffeine_and_blanks_before_releasing_delay(self):
         scripts = self.home / ".config/scripts"
         scripts.mkdir(parents=True)

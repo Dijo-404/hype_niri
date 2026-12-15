@@ -59,25 +59,35 @@ fn ready(hint: bool, locker: bool) -> bool {
 }
 
 fn locker_running() -> bool {
-    runtime::named_processes("hyprlock").next().is_some()
+    runtime::named_processes("hyprlock").any(runtime::same_session)
 }
 
 async fn session_path(conn: &gio::DBusConnection) -> Result<String> {
+    let id = std::env::var("XDG_SESSION_ID")
+        .ok()
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| "auto".into());
     let reply = bus::call(
         conn,
         LOGIN,
         LOGIN_PATH,
         LOGIN_MANAGER,
         "GetSession",
-        Some(&("auto",).to_variant()),
+        Some(&(id.as_str(),).to_variant()),
         2_000,
     )
     .await?;
-    reply
+    let path = reply
         .try_child_value(0)
         .and_then(|v| v.get::<glib::variant::ObjectPath>())
         .map(|p| p.to_string())
-        .ok_or_else(|| err("logind returned an invalid session path"))
+        .ok_or_else(|| err("logind returned an invalid session path"))?;
+    let kind: String =
+        bus::property(conn, LOGIN, &path, "org.freedesktop.login1.Session", "Type").await?;
+    if kind != "wayland" {
+        return Err(err(format!("logind session {id} is {kind}, not Wayland")));
+    }
+    Ok(path)
 }
 async fn session_hint(conn: &gio::DBusConnection, session: &str) -> Result<bool> {
     bus::property(
@@ -463,7 +473,6 @@ pub async fn watch_sleep() -> Result<()> {
         return Ok(());
     };
     let conn = bus::system().await?;
-    // logind suspends once InhibitDelayMaxUSec (default 5 s) runs out, locked or not.
     let budget = bus::property::<u64>(
         &conn,
         LOGIN,
