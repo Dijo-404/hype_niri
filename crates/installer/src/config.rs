@@ -1386,7 +1386,13 @@ fn prepare_generated_directory(directory: &Path) -> io::Result<()> {
     let staged = stage.path().join("directory");
     fs::create_dir(&staged)?;
     match fs::metadata(directory) {
-        Ok(metadata) if metadata.is_dir() => copy_contents(directory, &staged, false)?,
+        Ok(metadata) if metadata.is_dir() => {
+            let target = fs::canonicalize(directory)?;
+            for entry in fs::read_dir(&target)? {
+                let name = entry?.file_name();
+                symlink(target.join(&name), staged.join(name))?;
+            }
+        }
         Ok(_) => {
             return Err(io::Error::other(format!(
                 "Expected a configuration directory: {}",

@@ -754,9 +754,16 @@ fn top_level_config_symlink_target_remains_untouched() {
     let external = temp.path().join("external-dotfiles");
     write(external.join("niri/config.kdl"), "external Niri");
     write(external.join("sentinel"), "unrelated settings");
+    write(external.join("browser/profile"), "large profile");
+    let fifo = CString::new(external.join("app.fifo").as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
     symlink(&external, installer.user(".config")).unwrap();
     installer.backup_configs().unwrap();
     installer.copy_configs().unwrap();
+    assert_eq!(
+        fs::read_link(installer.user(".config/browser")).unwrap(),
+        external.join("browser")
+    );
     assert_eq!(
         fs::read_to_string(external.join("niri/config.kdl")).unwrap(),
         "external Niri"
