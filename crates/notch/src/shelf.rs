@@ -3,9 +3,12 @@ use std::{
     cell::{OnceCell, RefCell},
     ffi::OsStr,
     fs, io,
-    os::unix::{
-        ffi::OsStrExt,
-        fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    os::{
+        fd::AsRawFd,
+        unix::{
+            ffi::OsStrExt,
+            fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+        },
     },
     path::{Path, PathBuf},
     rc::Rc,
@@ -14,6 +17,7 @@ use std::{
 
 pub const LIFETIME: Duration = Duration::from_secs(10 * 60);
 pub const MAX_ITEMS: usize = 64;
+const MAX_COPY: u64 = 64 << 20;
 const ITEM_PREFIX: &str = "item-";
 const MARKER: &str = ".hype-shelf-item";
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
@@ -53,6 +57,19 @@ fn complete(path: &Path, write: impl FnOnce(&Path) -> io::Result<()>) -> io::Res
     write(partial.path())?;
     partial.persist(path)?;
     Ok(())
+}
+
+fn copy_or_link(from: &Path, to: &Path) -> io::Result<()> {
+    let source = fs::File::open(from)?;
+    if source.metadata()?.len() <= MAX_COPY {
+        return fs::copy(from, to).map(drop);
+    }
+    let target = fs::OpenOptions::new().write(true).open(to)?;
+    if unsafe { libc::ioctl(target.as_raw_fd(), libc::FICLONE, source.as_raw_fd()) } == 0 {
+        return target.set_permissions(source.metadata()?.permissions());
+    }
+    fs::remove_file(to)?;
+    std::os::unix::fs::symlink(from, to)
 }
 
 fn open_directory(path: &Path) -> io::Result<fs::File> {
@@ -201,7 +218,7 @@ impl CachedFile {
         let name = name.to_owned();
         let from = source.clone();
         Self::store(root, &name, Some(source), |partial| {
-            fs::copy(from, partial).map(drop)
+            copy_or_link(&from, partial)
         })
     }
 
@@ -479,6 +496,36 @@ mod tests {
             .collect();
         shelf.keep();
         assert!(kept.iter().all(|path| path.is_file()));
+    }
+
+    #[test]
+    fn large_files_from_another_filesystem_are_linked_instead_of_copied() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("cache");
+        let other = tempfile::tempdir_in("/dev/shm").unwrap();
+        let small = other.path().join("small.txt");
+        fs::write(&small, "copied").unwrap();
+        let large = other.path().join("large.iso");
+        fs::File::create(&large)
+            .unwrap()
+            .set_len(MAX_COPY + 1)
+            .unwrap();
+        let copied = CachedFile::copy(&root, small.clone()).unwrap();
+        let linked = CachedFile::copy(&root, large.clone()).unwrap();
+        assert!(fs::symlink_metadata(copied.path()).unwrap().is_file());
+        assert_eq!(fs::read_link(linked.path()).unwrap(), large);
+        assert_eq!(fs::metadata(linked.path()).unwrap().len(), MAX_COPY + 1);
+        let path = linked.path().to_path_buf();
+        exit(linked);
+        let restored = prune(&root, SystemTime::now()).unwrap();
+        let [(linked, _)] = <[_; 1]>::try_from(restored).ok().unwrap();
+        assert_eq!(linked.path(), path);
+        assert_eq!(linked.source.as_deref(), Some(large.as_path()));
+        drop(linked);
+        assert!(!path.exists());
+        assert!(large.is_file());
+        drop(copied);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
     }
 
     #[test]
