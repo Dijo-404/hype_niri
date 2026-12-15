@@ -56,11 +56,19 @@ case $scenario in
     missing-kernel-rollback) setup='sudo mkdir -p /usr/lib/modules/9.9.9-arch1-1 && echo linux | sudo tee /usr/lib/modules/9.9.9-arch1-1/pkgbase >/dev/null;' ;;
     *) setup='' ;;
 esac
+built='dkms status | grep -q ": installed"'
+case $scenario in
+    fake-turing | rerun-skip) expect="pacman -Q nvidia-open-dkms >/dev/null && $built" ;;
+    fake-pascal) expect="pacman -Q nvidia-580xx-dkms >/dev/null && $built" ;;
+    fake-kepler | missing-kernel-rollback | tostop-rollback) expect="! pacman -Qq | grep -q '^nvidia'" ;;
+    *) expect="! pacman -Qq | grep -q '^nvidia' || $built" ;;
+esac
+check="if $expect; then echo '=== PASS'; else echo '=== FAIL: unexpected driver state'; exit 1; fi"
 if [[ $scenario == ctrl-c-rollback ]]; then
-    cmd="set -m; { $phase; exit \$code; } & job=\$!; until pgrep -x cc1 >/dev/null || ! kill -0 \$job 2>/dev/null; do sleep 1; done; sleep 3; echo '>>> Ctrl+C sent'; sudo pkill -INT -g \$job; sleep 2; echo '>>> Ctrl+C sent again'; sudo pkill -INT -g \$job; wait \$job; code=\$?; $report; exit \$code"
+    cmd="set -m; { $phase; exit \$code; } & job=\$!; until pgrep -x cc1 >/dev/null || ! kill -0 \$job 2>/dev/null; do sleep 1; done; sleep 3; echo '>>> Ctrl+C sent'; sudo pkill -INT -g \$job; sleep 2; echo '>>> Ctrl+C sent again'; sudo pkill -INT -g \$job; wait \$job; $report; $check"
 elif [[ $scenario == hangup-during-build ]]; then
-    cmd="script -qfc 'hype-install --source /src --phase nvidia' /tmp/term.log & term=\$!; until pgrep -x cc1 >/dev/null || ! kill -0 \$term 2>/dev/null; do sleep 1; done; sleep 3; echo '>>> terminal closed'; kill -9 \$term; sleep 1; while pgrep -x hype-install >/dev/null; do sleep 2; done; echo '>>> installer exited'; $report"
+    cmd="script -qfc 'hype-install --source /src --phase nvidia' /tmp/term.log & term=\$!; until pgrep -x cc1 >/dev/null || ! kill -0 \$term 2>/dev/null; do sleep 1; done; sleep 3; echo '>>> terminal closed'; kill -9 \$term; sleep 1; while pgrep -x hype-install >/dev/null; do sleep 2; done; echo '>>> installer exited'; $report; $check"
 else
-    cmd="$setup $phase; $report; exit \$code"
+    cmd="$setup $phase; $report; $check"
 fi
 docker run "${args[@]}" hype-nvidia-sim bash -c "sudo pacman -Syu --noconfirm >/dev/null 2>&1; $cmd"
