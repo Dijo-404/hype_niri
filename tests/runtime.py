@@ -165,6 +165,22 @@ class RuntimeTests(RuntimeFixture):
                     running.result(timeout=0.25)
             self.assertTrue(running.result(timeout=5).stderr)
 
+    def test_audio_rejects_unknown_actions(self):
+        for args in (("volume", "bogus"), ("mic", "up")):
+            failed = self.control(
+                *args,
+                status=1,
+                extra_env={"PULSE_SERVER": f"unix:{self.root}/absent-pulse"},
+            )
+            self.assertIn("Usage", failed.stderr)
+
+    def test_wallpaper_ensure_does_not_wait_for_a_running_change(self):
+        with (self.runtime / "hype-wallpaper.lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            began = time.monotonic()
+            self.control("wallpaper", "ensure")
+        self.assertLess(time.monotonic() - began, 1)
+
     def test_waybar_keeps_single_instance_with_hotplug_capable_config(self):
         config = self.waybar_fixture()
         self.mock(
