@@ -23,6 +23,7 @@ const ACTIVE: &str = "org.freedesktop.NetworkManager.Connection.Active";
 const CONNECTION: &str = "org.freedesktop.NetworkManager.Settings.Connection";
 const WIFI: &str = "802-11-wireless";
 const CHECK_URL: &str = "https://check.torproject.org/api/ip";
+const SERVICE: &str = "stealth.service";
 const NM_DEVICE_TYPE_ETHERNET: u32 = 1;
 const NM_DEVICE_TYPE_WIFI: u32 = 2;
 const NM_DEVICE_STATE_UNAVAILABLE: u32 = 20;
@@ -374,9 +375,6 @@ impl Nft {
                 .is_some_and(|table| table["family"] == "inet" && table["name"] == "stealth")
         }))
     }
-}
-pub fn firewall_present() -> Result<bool> {
-    Nft::new()?.present()
 }
 
 fn interface_for_route_reply(data: &[u8]) -> Result<u32> {
@@ -1288,8 +1286,8 @@ impl<P: Platform> Engine<P> {
         }
         Ok(())
     }
-    async fn status(&mut self) -> Result<()> {
-        let service = self.platform.unit_state("stealth.service").await?;
+    async fn status(&mut self, check_tor: bool) -> Result<()> {
+        let service = self.platform.unit_state(SERVICE).await?;
         let tor = self.platform.unit_state("tor.service").await?;
         let default = self.platform.interface().await.unwrap_or_default();
         let saved = if self.paths.state().exists() {
@@ -1352,7 +1350,10 @@ impl<P: Platform> Engine<P> {
                 println!("Warning: Stealth routing is not confirmed active.");
                 healthy = false;
             }
-            if tor == "active" && self.platform.listeners().await? {
+            if !(tor == "active" && self.platform.listeners().await?) {
+                println!("Transparent Tor check: unavailable; traffic remains blocked");
+                healthy = false;
+            } else if check_tor {
                 match self.platform.verify(Duration::ZERO).await {
                     Ok(ip) => println!("Transparent Tor check: verified ({ip})"),
                     Err(_) => {
@@ -1360,9 +1361,6 @@ impl<P: Platform> Engine<P> {
                         healthy = false;
                     }
                 }
-            } else {
-                println!("Transparent Tor check: unavailable; traffic remains blocked");
-                healthy = false;
             }
         } else {
             println!("Fail-closed firewall: inactive");
@@ -1424,12 +1422,22 @@ pub async fn run(args: &[String]) -> Result<()> {
         runtime::signal_user_waybars(18);
         return Ok(());
     }
-    if !matches!(action, "start" | "stop" | "status") {
+    if !matches!(
+        action,
+        "start" | "stop" | "status" | "manage-start" | "manage-stop"
+    ) {
         return Err(err("Usage: stealth {start|stop|status}"));
     }
     if unsafe { libc::geteuid() } != 0 {
         return Err(err("Run this command with elevated privileges"));
     }
+    match action {
+        "manage-start" => manage(true).await,
+        "manage-stop" => manage(false).await,
+        _ => execute(action, true).await,
+    }
+}
+async fn execute(action: &str, check_tor: bool) -> Result<()> {
     let paths = Paths::system();
     let log = OpenOptions::new()
         .create(true)
@@ -1466,7 +1474,7 @@ pub async fn run(args: &[String]) -> Result<()> {
         match action {
             "start" => engine.start().await,
             "stop" => engine.stop().await,
-            _ => engine.status().await,
+            _ => engine.status(check_tor).await,
         }
     }
     .await;
@@ -1477,6 +1485,58 @@ pub async fn run(args: &[String]) -> Result<()> {
         runtime::signal_user_waybars(18);
     }
     result
+}
+async fn manage(start: bool) -> Result<()> {
+    let connection = bus::system().await?;
+    if start {
+        let paths = Paths::system();
+        if paths.active().exists() || paths.state().exists() || Nft::new()?.present()? {
+            return execute("status", true).await;
+        }
+        if bus::unit_state(&connection, SERVICE).await? == "active" {
+            change_service(&connection, false).await?;
+        }
+        change_service(&connection, true).await?;
+        execute("status", false).await?;
+        println!("✓ Stealth enabled");
+        return Ok(());
+    }
+    if bus::unit_state(&connection, SERVICE).await? == "activating" {
+        // The running start holds the lock; stopping its job interrupts it and rolls it back.
+        bus::unit_change(&connection, SERVICE, false, Duration::from_secs(120)).await?;
+    }
+    execute("stop", true).await?;
+    let current = bus::unit_state(&connection, SERVICE).await?;
+    if current != "inactive" && current != "failed" {
+        change_service(&connection, false).await?;
+    }
+    if bus::unit_state(&connection, SERVICE).await? == "failed" {
+        bus::call(
+            &connection,
+            bus::SYSTEMD,
+            bus::SYSTEMD_PATH,
+            bus::SYSTEMD_MANAGER,
+            "ResetFailedUnit",
+            Some(&(SERVICE,).to_variant()),
+            5000,
+        )
+        .await?;
+    }
+    println!("✓ Stealth disabled");
+    Ok(())
+}
+async fn change_service(connection: &gio::DBusConnection, start: bool) -> Result<()> {
+    let timeout = Duration::from_secs(if start { 240 } else { 120 });
+    let status = bus::unit_change(connection, SERVICE, start, timeout).await?;
+    if status == if start { "active" } else { "inactive" } {
+        return Ok(());
+    }
+    if status == "failed" {
+        return Err(err(
+            "Stealth service failed; inspect its status before retrying",
+        ));
+    }
+    Err(err("Stealth service operation timed out"))
 }
 
 #[cfg(test)]
@@ -2183,6 +2243,18 @@ mod tests {
             assert!(engine.paths.state().is_file());
             assert!(!engine.paths.active().exists());
             assert_eq!(engine.platform.events.len(), started);
+        });
+    }
+    #[test]
+    fn status_after_start_can_skip_the_live_tor_check() {
+        run(async {
+            let (_root, mut engine) = fixture(Link::Wifi);
+            engine.start().await.unwrap();
+            engine.platform.events.clear();
+            engine.status(false).await.unwrap();
+            assert!(engine.platform.events.is_empty());
+            engine.status(true).await.unwrap();
+            assert_eq!(engine.platform.events, ["verify"]);
         });
     }
     #[test]
