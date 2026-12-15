@@ -811,6 +811,13 @@ fn firewall_preserves_rules_and_adds_hotspot_ports_only_to_ap_capable_wifi() {
         let rule = format!("sudo ufw allow in on wlan0 to any port {port} proto {protocol}");
         assert!(log.iter().any(|call| call.starts_with(&rule)));
     }
+    assert!(log.contains(&"sudo ufw default deny routed".into()));
+    assert!(!log.iter().any(|call| call.contains("allow routed")));
+    let routes: Vec<_> = log.iter().filter(|call| call.contains(" route ")).collect();
+    assert_eq!(
+        routes,
+        ["sudo ufw route allow in on wlan0 from 10.42.0.0/16 comment Hype hotspot sharing"]
+    );
 }
 
 #[test]

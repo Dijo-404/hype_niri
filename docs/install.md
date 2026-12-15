@@ -340,12 +340,12 @@ The default extras include UFW, Cloudflare WARP, and Stealth dependencies. The i
 
 #### Firewall (ufw)
 
-Standard desktop defaults: deny incoming, allow outgoing, allow loopback.
+Standard desktop defaults: deny incoming and forwarded traffic, allow outgoing, allow loopback.
 
 ```bash
 sudo ufw default deny incoming
 sudo ufw default allow outgoing
-sudo ufw default allow routed
+sudo ufw default deny routed
 sudo ufw allow in on lo
 sudo ufw allow out on lo
 sudo ufw logging low
@@ -353,13 +353,24 @@ sudo ufw --force enable
 sudo systemctl enable ufw.service
 ```
 
+For hotspot sharing, the installer also opens DHCP and DNS and forwards traffic from hotspot clients, which NetworkManager addresses in `10.42.0.0/16`, on each Wi-Fi device that can run an access point (`nmcli -g WIFI-PROPERTIES.AP device show <device>` prints `yes`). Replies reach the clients through ufw's connection tracking. Replace `wlan0` with your device:
+
+```bash
+sudo ufw allow in on wlan0 to any port 67 proto udp comment 'Hype hotspot DHCP'
+sudo ufw allow in on wlan0 to any port 53 proto udp comment 'Hype hotspot DNS'
+sudo ufw allow in on wlan0 to any port 53 proto tcp comment 'Hype hotspot DNS'
+sudo ufw route allow in on wlan0 from 10.42.0.0/16 comment 'Hype hotspot sharing'
+```
+
+Nothing listens on those ports outside hotspot mode. Docker adds its own forwarding rules for its containers.
+
 Verify:
 
 ```bash
 sudo ufw status verbose
 ```
 
-Disable later with `sudo ufw disable`. The installer never opens SSH or any other port — if you need SSH, add `sudo ufw allow ssh` yourself.
+Disable later with `sudo ufw disable`. Apart from the hotspot rules, the installer opens no port. If you need SSH, add `sudo ufw allow ssh` yourself.
 
 #### Cloudflare WARP
 

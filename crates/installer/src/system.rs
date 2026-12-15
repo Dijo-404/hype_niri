@@ -873,7 +873,7 @@ impl Installer {
             return Ok(());
         }
         if !self.confirm_explicit(
-            "Configure ufw (deny incoming, allow outgoing and forwarded traffic, open DHCP/DNS on Wi-Fi for hotspot sharing)?",
+            "Configure ufw (deny incoming and forwarded traffic, allow outgoing, let Wi-Fi hotspot clients use DHCP, DNS and the internet connection)?",
         )? {
             self.note(format_args!(
                 "Firewall setup skipped. You can run 'sudo ufw enable' later."
@@ -883,7 +883,7 @@ impl Installer {
         for args in [
             ["ufw", "default", "deny", "incoming"].as_slice(),
             &["ufw", "default", "allow", "outgoing"],
-            &["ufw", "default", "allow", "routed"],
+            &["ufw", "default", "deny", "routed"],
             &["ufw", "allow", "in", "on", "lo"],
             &["ufw", "allow", "out", "on", "lo"],
         ] {
@@ -916,6 +916,21 @@ impl Installer {
                             ],
                         )?;
                     }
+                    self.checked_output(
+                        "sudo",
+                        &[
+                            "ufw",
+                            "route",
+                            "allow",
+                            "in",
+                            "on",
+                            &device,
+                            "from",
+                            "10.42.0.0/16",
+                            "comment",
+                            "Hype hotspot sharing",
+                        ],
+                    )?;
                 }
             }
         }
