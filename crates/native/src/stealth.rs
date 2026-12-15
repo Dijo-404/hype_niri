@@ -548,7 +548,7 @@ fn restore_link_mac(interface: &str, mac: &str) -> Result<()> {
     request.ifr_ifru.ifru_hwaddr = address;
     let result = unsafe { libc::ioctl(descriptor.as_raw_fd(), libc::SIOCSIFHWADDR, &request) };
     let error = std::io::Error::last_os_error();
-    request.ifr_ifru.ifru_flags = original_flags | libc::IFF_UP as i16;
+    request.ifr_ifru.ifru_flags = original_flags;
     let up = unsafe { libc::ioctl(descriptor.as_raw_fd(), libc::SIOCSIFFLAGS, &request) };
     if result < 0 {
         return Err(error.into());
@@ -654,6 +654,7 @@ trait Platform {
     async fn remove_firewall(&mut self) -> Result<()>;
     async fn interface(&mut self) -> Result<String>;
     async fn connection(&mut self, interface: &str) -> Result<(Link, String)>;
+    fn present(&self, interface: &str) -> bool;
     async fn mac(&mut self, interface: &str) -> Result<String>;
     async fn wifi_clone(&mut self, state: &State) -> Result<Settings>;
     async fn add_clone(&mut self, settings: &Settings) -> Result<()>;
@@ -663,6 +664,7 @@ trait Platform {
     async fn wait_network(&mut self, interface: &str, uuid: &str) -> Result<()>;
     async fn restore(&mut self, state: &State, require_network: bool) -> Result<Restored>;
     async fn delete_clone(&mut self, state: &State) -> Result<()>;
+    async fn shutting_down(&mut self) -> bool;
     async fn unit_state(&mut self, unit: &str) -> Result<String>;
     async fn unit_change(&mut self, unit: &str, start: bool) -> Result<()>;
     async fn listeners(&mut self) -> Result<bool>;
@@ -803,6 +805,9 @@ impl Platform for Native {
             return Err(err("Invalid active NetworkManager connection UUID"));
         }
         Ok((link, uuid))
+    }
+    fn present(&self, interface: &str) -> bool {
+        Path::new("/sys/class/net").join(interface).exists()
     }
     async fn mac(&mut self, interface: &str) -> Result<String> {
         current_mac(interface)
@@ -989,6 +994,17 @@ impl Platform for Native {
             }
         }
         Ok(())
+    }
+    async fn shutting_down(&mut self) -> bool {
+        bus::property::<String>(
+            &self.manager.connection,
+            bus::SYSTEMD,
+            bus::SYSTEMD_PATH,
+            bus::SYSTEMD_MANAGER,
+            "SystemState",
+        )
+        .await
+        .is_ok_and(|state| state == "stopping")
     }
     async fn unit_state(&mut self, unit: &str) -> Result<String> {
         bus::unit_state(&self.manager.connection, unit).await
@@ -1186,6 +1202,11 @@ impl<P: Platform> Engine<P> {
             return Ok(());
         }
         remove_if_exists(&self.paths.active())?;
+        if self.platform.shutting_down().await {
+            self.paths
+                .log("System shutdown: the firewall stays until power-off.");
+            return Ok(());
+        }
         let state = self.paths.read_state().map_err(|e| {
             err(format!(
                 "{e}; keeping the firewall active to avoid an unsafe restore"
@@ -1193,11 +1214,22 @@ impl<P: Platform> Engine<P> {
         })?;
         let restored = if state.link == Link::Wifi {
             self.platform.anonymize(None).await?;
-            self.paths.log(&format!(
-                "Restoring {} to its saved MAC {}.",
-                state.interface, state.original_mac
-            ));
-            let restored = self.platform.restore(&state, false).await?;
+            let restored = if self.platform.present(&state.interface) {
+                self.paths.log(&format!(
+                    "Restoring {} to its saved MAC {}.",
+                    state.interface, state.original_mac
+                ));
+                self.platform.restore(&state, false).await?
+            } else {
+                self.paths.log(&format!(
+                    "{} is gone; it returns with its permanent MAC.",
+                    state.interface
+                ));
+                Restored {
+                    network: false,
+                    unmanaged: false,
+                }
+            };
             self.checkpoint()?;
             self.platform.delete_clone(&state).await?;
             restored
@@ -1785,6 +1817,8 @@ mod tests {
         events: Vec<String>,
         fail: Option<&'static str>,
         offline: bool,
+        gone: bool,
+        shutdown: bool,
         interrupted: bool,
         interrupt_after_install: bool,
     }
@@ -1801,6 +1835,8 @@ mod tests {
                 events: Vec::new(),
                 fail: None,
                 offline: false,
+                gone: false,
+                shutdown: false,
                 interrupted: false,
                 interrupt_after_install: false,
             }
@@ -1844,6 +1880,9 @@ mod tests {
         }
         async fn connection(&mut self, _: &str) -> Result<(Link, String)> {
             Ok((self.link, UUID.into()))
+        }
+        fn present(&self, _: &str) -> bool {
+            !self.gone
         }
         async fn mac(&mut self, _: &str) -> Result<String> {
             Ok(self.mac.clone())
@@ -1893,6 +1932,9 @@ mod tests {
             self.event("delete-clone")?;
             self.clone = false;
             Ok(())
+        }
+        async fn shutting_down(&mut self) -> bool {
+            self.shutdown
         }
         async fn unit_state(&mut self, unit: &str) -> Result<String> {
             Ok(if unit == "tor.service" && self.tor {
@@ -2062,6 +2104,34 @@ mod tests {
             assert!(!engine.platform.firewall);
             assert_eq!(engine.platform.mac, ORIGINAL);
             assert!(!engine.paths.state().exists());
+        });
+    }
+    #[test]
+    fn stop_without_the_wifi_adapter_still_removes_the_firewall() {
+        run(async {
+            let (_root, mut engine) = fixture(Link::Wifi);
+            engine.start().await.unwrap();
+            engine.platform.gone = true;
+            engine.stop().await.unwrap();
+            assert!(!engine.platform.firewall);
+            assert!(!engine.platform.clone);
+            assert!(!engine.platform.anonymized);
+            assert!(!engine.paths.state().exists());
+            assert!(!engine.platform.events.contains(&"restore".into()));
+        });
+    }
+    #[test]
+    fn shutdown_stop_keeps_the_firewall_without_reconnecting() {
+        run(async {
+            let (_root, mut engine) = fixture(Link::Wifi);
+            engine.start().await.unwrap();
+            let started = engine.platform.events.len();
+            engine.platform.shutdown = true;
+            engine.stop().await.unwrap();
+            assert!(engine.platform.firewall);
+            assert!(engine.paths.state().is_file());
+            assert!(!engine.paths.active().exists());
+            assert_eq!(engine.platform.events.len(), started);
         });
     }
     #[test]
