@@ -126,7 +126,12 @@ impl Controller {
             if let Some(this) = weak.upgrade() {
                 this.sync_monitors();
                 if added > 0 {
-                    glib::timeout_add_local_once(OUTPUT_SETTLE, sync_wallpaper);
+                    let weak = weak.clone();
+                    glib::timeout_add_local_once(OUTPUT_SETTLE, move || {
+                        if weak.upgrade().is_some() {
+                            sync_wallpaper();
+                        }
+                    });
                 }
             }
         });

@@ -1,6 +1,7 @@
 use super::*;
 use std::{
     collections::HashMap,
+    os::unix::fs::PermissionsExt,
     time::{Duration, Instant},
 };
 
@@ -821,12 +822,24 @@ fn gtk4_parity_and_native_dbus() {
     until(|| shared.views.borrow().len() == 1);
     assert!(removed.upgrade().is_none());
     assert!(Rc::ptr_eq(&shared.views.borrow()[0], &view));
+    let fake = std::env::current_exe()
+        .unwrap()
+        .with_file_name("hype-control");
+    let synced = glib::user_runtime_dir().join("wallpaper-sync");
+    std::fs::write(
+        &fake,
+        format!("#!/bin/sh\necho \"$@\" > '{}'\n", synced.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
     sway(&format!("output {output} enable"));
     until(|| shared.views.borrow().len() == 2);
     let added = shared.views.borrow()[1].clone();
     assert_eq!(added.monitor.connector().as_deref(), Some(output.as_str()));
     until(|| added.window.is_mapped());
     drop(added);
+    until(|| std::fs::read_to_string(&synced).is_ok_and(|args| args == "wallpaper sync\n"));
+    std::fs::remove_file(&synced).unwrap();
     let kept = fixture.path().join("kept.txt");
     std::fs::write(&kept, "kept").unwrap();
     view.store_paths(vec![kept], 1);
@@ -862,6 +875,13 @@ fn gtk4_parity_and_native_dbus() {
     });
     shared.clear_files();
     assert!(!cached.exists());
+    sway(&format!("output {output} disable"));
+    until(|| shared.views.borrow().len() == 1);
+    sway(&format!("output {output} enable"));
+    until(|| shared.views.borrow().len() == 2);
     drop(shared);
+    std::thread::sleep(Duration::from_secs(1));
     settle();
+    assert!(!synced.exists());
+    std::fs::remove_file(fake).unwrap();
 }
