@@ -682,7 +682,7 @@ pub async fn run(args: &[String]) -> Result<()> {
                 outputs(Duration::from_millis(200)).ok()
             })?;
         }
-        "init" | "current" | "sync" => {
+        "init" | "sync" => {
             if current.is_file() {
                 let (started, outputs) = daemon().await?;
                 let restored = action == "init"
@@ -751,7 +751,7 @@ pub async fn run(args: &[String]) -> Result<()> {
             let image = Path::new(path);
             if !image.is_file() {
                 return Err(err(
-                    "Usage: hype-control wallpaper {ensure|init|current|sync|random|select|<path>}",
+                    "Usage: hype-control wallpaper {ensure|init|sync|random|select|<path>}",
                 ));
             }
             let (_, outputs) = daemon().await?;
