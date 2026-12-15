@@ -77,6 +77,7 @@ impl InstallLock {
                 "Installer runtime directory is not an owned real directory",
             ));
         }
+        let path = directory.join("hype-niri-install.lock");
         let file = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -84,12 +85,16 @@ impl InstallLock {
             .write(true)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(directory.join("hype-niri-install.lock"))?;
+            .open(&path)?;
         let meta = file.metadata()?;
         if !meta.is_file() || meta.uid() != effective_uid() {
             return Err(error("Installer lock is not an owned regular file"));
         }
-        Self::lock(file, "Another Hype Niri installation is already running")
+        Self::lock(
+            file,
+            &path,
+            "Another Hype Niri installation is already running",
+        )
     }
 
     pub(crate) fn lock_source(directory: &Path) -> Result<Self> {
@@ -99,15 +104,18 @@ impl InstallLock {
             .open(directory)?;
         Self::lock(
             file,
+            directory,
             "Another Hype Niri operation is using the downloaded checkout",
         )
     }
 
-    fn lock(file: fs::File, busy: &str) -> Result<Self> {
+    fn lock(file: fs::File, path: &Path, busy: &str) -> Result<Self> {
         match file.try_lock() {
             Ok(()) => Ok(Self { _file: file }),
             Err(fs::TryLockError::WouldBlock) => Err(error(busy)),
-            Err(fs::TryLockError::Error(cause)) => Err(cause.into()),
+            Err(fs::TryLockError::Error(cause)) => {
+                Err(error(format!("Could not lock {}: {cause}", path.display())))
+            }
         }
     }
 }

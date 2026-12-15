@@ -575,7 +575,7 @@ fn binaries_are_executable_and_legacy_links_retire_after_publish() {
         "new idle",
     );
     installer.copy_configs().unwrap();
-    let uid = unsafe { libc::getuid() }.to_string();
+    let uid = effective_uid().to_string();
     assert!(fake.called("pkill", &["-USR2", "-x", "-U", &uid, "waybar"]));
     let scripts = installer.user(".config/scripts");
     assert_ne!(

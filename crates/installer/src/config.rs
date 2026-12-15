@@ -588,7 +588,7 @@ impl Installer {
             .map_err(|cause| error(format!("Staged Niri configuration is invalid: {cause}")))?;
         let config = self.prepare_user_directory(".config")?;
         publish_config_dirs(stage, &config, DESKTOP_DIRS)?;
-        let uid = unsafe { libc::getuid() }.to_string();
+        let uid = effective_uid().to_string();
         let _ = self.command("pkill", &["-USR2", "-x", "-U", &uid, "waybar"]);
         self.configure_blueman_wrapper()?;
         for dir in DESKTOP_DIRS {
@@ -769,7 +769,7 @@ impl Installer {
                 true,
             )?;
         }
-        let uid = unsafe { libc::getuid() }.to_string();
+        let uid = effective_uid().to_string();
         let account = self.output("getent", &["passwd", &uid])?;
         let fields: Vec<_> = account.stdout.trim_end().split(':').collect();
         let (true, &[name, .., shell]) = (account.success(), &fields[..]) else {
