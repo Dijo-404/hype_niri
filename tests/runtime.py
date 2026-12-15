@@ -3,6 +3,7 @@
 
 import fcntl
 import json
+import os
 import shutil
 import time
 import unittest
@@ -160,9 +161,24 @@ class RuntimeTests(RuntimeFixture):
             result = running.result(timeout=4)
         self.assertEqual(json.loads(result.stdout)["class"], "activated")
 
+    @staticmethod
+    def opened_elsewhere(path):
+        target = path.stat()
+        for fd in Path("/proc").glob("[0-9]*/fd/*"):
+            if fd.parts[2] == str(os.getpid()):
+                continue
+            try:
+                opened = fd.stat()
+            except OSError:
+                continue
+            if (opened.st_dev, opened.st_ino) == (target.st_dev, target.st_ino):
+                return True
+        return False
+
     def test_volume_waits_for_inflight_update(self):
+        path = self.runtime / "hype-volume-control.lock"
         with ThreadPoolExecutor(max_workers=1) as worker:
-            with (self.runtime / "hype-volume-control.lock").open("w") as lock:
+            with path.open("w") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 running = worker.submit(
                     self.control,
@@ -170,6 +186,11 @@ class RuntimeTests(RuntimeFixture):
                     "up",
                     extra_env={"PULSE_SERVER": f"unix:{self.root}/absent-pulse"},
                 )
+                deadline = time.monotonic() + 5
+                while not self.opened_elsewhere(path):
+                    self.assertFalse(running.done())
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.01)
                 with self.assertRaises(TimeoutError):
                     running.result(timeout=0.25)
             self.assertTrue(running.result(timeout=5).stderr)
@@ -293,19 +314,35 @@ class RuntimeTests(RuntimeFixture):
         config.parent.mkdir(parents=True, exist_ok=True)
         config.write_text("\n".join(groups) + "\n")
 
-    def test_tray_launcher_defaults_to_network_only(self):
+    def started_applets(self, expected):
         for name in ("nm-applet", "blueman-applet", "warp-taskbar"):
-            self.mock(name, 'printf "%s\\n" "${0##*/}" >> "$FIXTURE_LOG"')
-        self.isolated('control start-tray-applets\nwait_for "$FIXTURE_LOG"\nsleep 0.1')
-        self.assertEqual(self.log.read_text().splitlines(), ["nm-applet"])
+            self.mock(
+                name,
+                'printf "%s\\n" "${0##*/}" >> "$FIXTURE_LOG"\n'
+                'touch "$FIXTURE_ROOT/${0##*/}.started"',
+            )
+        self.isolated(
+            "control start-tray-applets\n"
+            + "".join(f'wait_for "$FIXTURE_ROOT/{name}.started"\n' for name in expected)
+        )
+        # An applet is spawned only after its lock exists, so the launcher skipped every other one.
+        self.assertCountEqual(
+            [path.name for path in self.runtime.glob("hype-tray-*.lock")],
+            [
+                "hype-tray-applets.lock",
+                *(f"hype-tray-{name}.lock" for name in expected),
+            ],
+        )
+        return self.log.read_text().splitlines()
+
+    def test_tray_launcher_defaults_to_network_only(self):
+        self.assertEqual(self.started_applets(["nm-applet"]), ["nm-applet"])
 
     def test_tray_launcher_only_enables_selected_bluetooth_integration(self):
         self.optional_groups(["bluetooth"])
-        for name in ("nm-applet", "blueman-applet", "warp-taskbar"):
-            self.mock(name, 'printf "%s\\n" "${0##*/}" >> "$FIXTURE_LOG"')
-        self.isolated('control start-tray-applets\nwait_for "$FIXTURE_LOG"\nsleep 0.1')
         self.assertCountEqual(
-            self.log.read_text().splitlines(), ["nm-applet", "blueman-applet"]
+            self.started_applets(["nm-applet", "blueman-applet"]),
+            ["nm-applet", "blueman-applet"],
         )
 
     def test_tray_launcher_keeps_background_instances_without_process_discovery(self):
