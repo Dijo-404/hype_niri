@@ -412,17 +412,26 @@ impl Installer {
         {
             return Err(error("Unsafe Cargo build cache directory"));
         }
+        let lock = target.join(CACHE_LOCK);
         let lease = fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(target.join(CACHE_LOCK))?;
+            .open(&lock)?;
         if !lease.metadata()?.is_file() {
             return Err(error("Unsafe Cargo build cache lock"));
         }
-        lease.lock()?;
+        loop {
+            match lease.try_lock() {
+                Err(fs::TryLockError::WouldBlock) => {
+                    self.note(format_args!("Waiting for another Hype build to finish"));
+                    self.command("flock", &[path_arg(&lock)?, "true"])?;
+                }
+                result => break result?,
+            }
+        }
         if let Ok(rustc) = self.output("rustc", &["-vV"])
             && rustc.success()
             && rustc.stdout.starts_with("rustc ")

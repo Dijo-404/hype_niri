@@ -116,6 +116,7 @@ impl Runner for Rc<Fake> {
                 }
                 Ok(())
             }
+            ("flock", [path, "true"]) => Ok(fs::File::open(path)?.lock()?),
             ("git", _) if self.clone_fails => Err(error("git clone failed")),
             ("git", ["init", "--quiet", repo]) => Ok(fs::create_dir_all(repo)?),
             (
@@ -1537,6 +1538,24 @@ fn login_shell_comes_from_passwd_and_a_decline_is_remembered() {
     write(installer.user(".config/hype-niri/zsh-declined"), "");
     installer.setup_shell().unwrap();
     assert!(!fake.calls.borrow().iter().any(|call| call[0] == "sudo"));
+}
+
+#[test]
+fn busy_cargo_cache_waits_through_the_runner() {
+    let (_temp, installer, fake) = fixture(Fake::default());
+    let (target, lease) = installer
+        .cargo_cache(".cache/hype-niri/cargo-target")
+        .unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        drop(lease);
+    });
+    installer
+        .cargo_cache(".cache/hype-niri/cargo-target")
+        .unwrap();
+    release.join().unwrap();
+    let lock = target.join(CACHE_LOCK);
+    assert!(fake.called("flock", &[lock.to_str().unwrap(), "true"]));
 }
 
 #[test]
