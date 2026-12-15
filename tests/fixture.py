@@ -427,7 +427,7 @@ class RuntimeFixture(unittest.TestCase):
                 visible = [
                     node
                     for node in windows(json.loads(tree))
-                    if node.get("app_id") == "dev.hype_niri.Control"
+                    if (node.get("app_id") or "").startswith("dev.hype_niri.Control")
                 ]
                 if visible:
                     if title:

@@ -7,7 +7,7 @@ use std::{
     cell::Cell,
     collections::HashMap,
     fs,
-    path::PathBuf,
+    path::Path,
     rc::Rc,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -53,10 +53,7 @@ async fn brightness(action: &str) -> Result<()> {
     let Some(lock) = runtime::lock("brightness-control.lock", Duration::ZERO)? else {
         return Ok(());
     };
-    let root = std::env::var_os("BACKLIGHT_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| "/sys/class/backlight".into());
-    let Some(light) = backlight::find(&root) else {
+    let Some(light) = backlight::find(Path::new("/sys/class/backlight")) else {
         return Ok(());
     };
     let target = brightness_target(light.current, light.maximum, action == "up");
@@ -99,12 +96,10 @@ fn change_audio(mic: bool, action: &str) -> Result<Device> {
     let mut state = pulse.read(mic)?;
     if action == "mute" {
         pulse.set_mute(mic, state.index, !state.muted)?;
-    } else if !mic && matches!(action, "up" | "down") {
+    } else {
         let target = volume_target(state.channels.max().0, action == "up");
         state.channels.scale(Volume(target));
         pulse.set_sink_volume(state.index, &state.channels)?;
-    } else {
-        return Ok(state);
     }
     Ok(pulse.read(mic)?)
 }
@@ -137,7 +132,6 @@ fn audio_notification(mic: bool, state: &Device) -> (String, Option<i32>) {
     if state.muted {
         return ("󰝟  Muted".into(), None);
     }
-    // wpctl prints two decimal places before the old script converts to a percentage.
     let percent =
         (f64::from(state.channels.max().0) * 100.0 / f64::from(Volume::NORMAL.0)).round() as i32;
     let icon = if percent < 30 {
@@ -151,6 +145,12 @@ fn audio_notification(mic: bool, state: &Device) -> (String, Option<i32>) {
 }
 
 async fn audio(mic: bool, action: &str) -> Result<()> {
+    if mic && action != "mute" {
+        return Err(err("Usage: hype-control mic mute"));
+    }
+    if !matches!(action, "up" | "down" | "mute") {
+        return Err(err("Usage: hype-control volume {up|down|mute}"));
+    }
     let name = if mic {
         "hype-mic-control.lock"
     } else {
@@ -163,6 +163,13 @@ async fn audio(mic: bool, action: &str) -> Result<()> {
         Ok(state) => state,
         Err(error) => {
             eprintln!("{error}");
+            let (id, device) = if mic {
+                (2003, "Microphone")
+            } else {
+                (2001, "Volume")
+            };
+            let title = format!("Could not change {device}");
+            let _ = notify::send(id, &title, &error.to_string(), None, "").await;
             return Ok(());
         }
     };
@@ -202,13 +209,32 @@ async fn set_profile(connection: &gio::DBusConnection, profile: &str) -> Result<
 
 async fn power_profile_menu() -> Result<()> {
     let connection = bus::system().await?;
-    let order = ["performance", "balanced", "power-saver"];
-    let choices = order.map(|profile| {
-        let (icon, name) = profile_label(profile);
-        format!("{icon} {name}")
-    });
-    let selected = dialog::choose("Power Profile", &choices).await?;
-    apply_profile(&connection, selected.map(|index| order[index]), None).await
+    let mut order = match read_available_profiles(&connection).await {
+        Ok(order) => order,
+        Err(error) => {
+            let _ = notify::send(
+                2004,
+                "Could not set Power Mode",
+                &error.to_string(),
+                None,
+                "",
+            )
+            .await;
+            return Err(error);
+        }
+    };
+    order.reverse();
+    let choices: Vec<_> = order
+        .iter()
+        .map(|profile| {
+            let (icon, name) = profile_label(profile);
+            format!("{icon} {name}")
+        })
+        .collect();
+    let Some(index) = dialog::choose("Power Profile", &choices).await? else {
+        return Ok(());
+    };
+    apply_profile(&connection, Some(&order[index]), None).await
 }
 
 async fn power_profile(action: &str) -> Result<()> {

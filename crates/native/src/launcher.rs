@@ -26,6 +26,9 @@ async fn choose(title: &str, apps: &[gio::AppInfo]) -> Result<()> {
 }
 
 pub async fn run() -> Result<()> {
+    if !dialog::claim()? {
+        return Ok(());
+    }
     choose("Applications", &applications(None)).await
 }
 
