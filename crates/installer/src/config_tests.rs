@@ -237,17 +237,7 @@ fn fixture(fake: Fake) -> (TempDir, Installer, Rc<Fake>) {
         )
         .unwrap();
     }
-    for icon in [
-        "blueman-tray",
-        "blueman-disabled",
-        "blueman-active",
-        "nm-signal-00",
-        "nm-signal-25",
-        "nm-signal-50",
-        "nm-signal-75",
-        "nm-signal-100",
-        "nm-no-connection",
-    ] {
+    for icon in TRAY_ICONS {
         fs::write(
             installer
                 .source

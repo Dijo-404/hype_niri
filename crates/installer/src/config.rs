@@ -22,6 +22,17 @@ const PAPIRUS_FOLDERS: &str = "umask 022 && exec papirus-folders \"$@\"";
 const REPOSITORY: &str = "https://github.com/Dijo-404/hype_niri.git";
 const CACHE_LOCK: &str = "hype-install.lock";
 
+pub(crate) const TRAY_ICONS: &[&str] = &[
+    "blueman-tray",
+    "blueman-disabled",
+    "blueman-active",
+    "nm-signal-00",
+    "nm-signal-25",
+    "nm-signal-50",
+    "nm-signal-75",
+    "nm-signal-100",
+    "nm-no-connection",
+];
 const DESKTOP_DIRS: &[&str] = &[
     "scripts",
     "niri",
@@ -71,7 +82,7 @@ const XDG_USER_DIRS: &[(&str, &str, &str)] = &[
     ("VIDEOS", "videos", "Videos"),
     ("PROJECTS", "projects", "Projects"),
 ];
-const BRAVE_DEFAULTS: &[&str] = &[
+const BROWSER_MIME_TYPES: &[&str] = &[
     "text/html",
     "application/xhtml+xml",
     "x-scheme-handler/http",
@@ -79,13 +90,10 @@ const BRAVE_DEFAULTS: &[&str] = &[
     "x-scheme-handler/about",
     "x-scheme-handler/unknown",
 ];
-const GTK_SETTINGS: &[u8] = b"[Settings]\n\
-gtk-theme-name=Adwaita-dark\n\
-gtk-icon-theme-name=Papirus-Dark\n\
-gtk-cursor-theme-name=Bibata-Modern-Ice\n\
-gtk-cursor-theme-size=24\n\
-gtk-font-name=JetBrains Mono 10\n\
-gtk-application-prefer-dark-theme=true\n";
+const GTK_THEME: &str = "Adwaita-dark";
+const ICON_THEME: &str = "Papirus-Dark";
+const CURSOR_SIZE: &str = "24";
+const FONT: &str = "JetBrains Mono 10";
 
 // Old user units execute this through Bash until their replacement has been reloaded.
 const AUTO_POWER_TRANSITION: &[u8] =
@@ -785,8 +793,15 @@ impl Installer {
         } else {
             "Adwaita"
         };
-        let settings_contents =
-            String::from_utf8_lossy(GTK_SETTINGS).replace("Bibata-Modern-Ice", cursor);
+        let settings_contents = format!(
+            "[Settings]\n\
+             gtk-theme-name={GTK_THEME}\n\
+             gtk-icon-theme-name={ICON_THEME}\n\
+             gtk-cursor-theme-name={cursor}\n\
+             gtk-cursor-theme-size={CURSOR_SIZE}\n\
+             gtk-font-name={FONT}\n\
+             gtk-application-prefer-dark-theme=true\n"
+        );
         for dir in [".config/gtk-3.0", ".config/gtk-4.0"] {
             let settings = self.prepare_user_directory(dir)?.join("settings.ini");
             write_file(&settings, settings_contents.as_bytes(), 0o644)?;
@@ -867,13 +882,13 @@ impl Installer {
         }
         for (key, value) in [
             ("color-scheme", "prefer-dark"),
-            ("gtk-theme", "Adwaita-dark"),
-            ("icon-theme", "Papirus-Dark"),
+            ("gtk-theme", GTK_THEME),
+            ("icon-theme", ICON_THEME),
             ("cursor-theme", cursor),
-            ("cursor-size", "24"),
-            ("font-name", "JetBrains Mono 10"),
-            ("monospace-font-name", "JetBrains Mono 10"),
-            ("document-font-name", "JetBrains Mono 10"),
+            ("cursor-size", CURSOR_SIZE),
+            ("font-name", FONT),
+            ("monospace-font-name", FONT),
+            ("document-font-name", FONT),
         ] {
             let output = if dconf {
                 let value = if key == "cursor-size" {
@@ -930,17 +945,7 @@ impl Installer {
             prepare_generated_directory(&size_dir)?;
             let panel = size_dir.join("panel");
             prepare_generated_directory(&panel)?;
-            for icon in [
-                "blueman-tray",
-                "blueman-disabled",
-                "blueman-active",
-                "nm-signal-00",
-                "nm-signal-25",
-                "nm-signal-50",
-                "nm-signal-75",
-                "nm-signal-100",
-                "nm-no-connection",
-            ] {
+            for icon in TRAY_ICONS {
                 let icon = format!("{icon}.svg");
                 let source = self
                     .source
@@ -1206,7 +1211,7 @@ impl Installer {
             } else if in_defaults
                 && trimmed
                     .split_once('=')
-                    .is_some_and(|(key, _)| BRAVE_DEFAULTS.contains(&key.trim()))
+                    .is_some_and(|(key, _)| BROWSER_MIME_TYPES.contains(&key.trim()))
             {
                 continue;
             }
@@ -1636,7 +1641,7 @@ fn first_wallpaper(directory: &Path) -> io::Result<Option<PathBuf>> {
 }
 
 fn append_browser_defaults(destination: &mut String, browser: &str) {
-    for mime in BRAVE_DEFAULTS {
+    for mime in BROWSER_MIME_TYPES {
         destination.push_str(mime);
         destination.push('=');
         destination.push_str(browser);

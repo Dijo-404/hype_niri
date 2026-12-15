@@ -1,4 +1,8 @@
-use crate::{Installer, NvidiaNotice, Result, error, terminal_color};
+use crate::{
+    Installer, NvidiaNotice, Result,
+    config::{TRAY_ICONS, path_arg},
+    error, terminal_color,
+};
 use std::os::unix::fs::DirBuilderExt;
 use std::{
     fs,
@@ -188,17 +192,7 @@ impl Installer {
             fs::File::open(self.source.join(file))
                 .map_err(|e| error(format!("Required source file {file}: {e}")))?;
         }
-        for icon in [
-            "blueman-tray",
-            "blueman-disabled",
-            "blueman-active",
-            "nm-signal-00",
-            "nm-signal-25",
-            "nm-signal-50",
-            "nm-signal-75",
-            "nm-signal-100",
-            "nm-no-connection",
-        ] {
+        for icon in TRAY_ICONS {
             let asset = format!("config/waybar/icons/16x16/panel/{icon}.svg");
             fs::File::open(self.source.join(&asset))
                 .map_err(|cause| error(format!("Required source asset {asset}: {cause}")))?;
@@ -270,10 +264,7 @@ impl Installer {
                         "--sort",
                         "rate",
                         "--save",
-                        stage
-                            .path()
-                            .to_str()
-                            .ok_or_else(|| error("Invalid temporary mirror path"))?,
+                        path_arg(stage.path())?,
                     ],
                 )
                 .is_ok()
@@ -638,16 +629,7 @@ mod tests {
             )
             .unwrap();
         }
-        for name in [
-            "blueman-tray",
-            "blueman-disabled",
-            "blueman-active",
-            "nm-signal-00",
-            "nm-signal-25",
-            "nm-signal-50",
-            "nm-signal-75",
-            "nm-no-connection",
-        ] {
+        for name in TRAY_ICONS.iter().filter(|name| **name != "nm-signal-100") {
             fs::write(panel.join(format!("{name}.svg")), b"fixture").unwrap();
         }
         let failure = installer.preflight().unwrap_err().to_string();
