@@ -1,4 +1,6 @@
-use crate::{Context, Result, bus, caffeine, dialog, err, ipc, launcher, runtime, scope, session};
+use crate::{
+    Context, Result, bus, caffeine, dialog, err, ipc, launcher, runtime, scope, session, watchers,
+};
 use gtk::prelude::*;
 use serde_json::json;
 use std::{
@@ -364,14 +366,8 @@ pub async fn run(command: &str, args: &[OsString]) -> Result<Option<i32>> {
         "start-idle" if args.is_empty() => {
             // Keep the start synchronous so fallback only runs when the service fails.
             let _ = Command::new("dbus-update-activation-environment")
-                .args([
-                    "--systemd",
-                    "WAYLAND_DISPLAY",
-                    "XDG_CURRENT_DESKTOP",
-                    "XDG_SESSION_TYPE",
-                    "XDG_SESSION_ID",
-                    "NIRI_SOCKET",
-                ])
+                .arg("--systemd")
+                .args(watchers::USER_ENV)
                 .status();
             if !Command::new("systemctl")
                 .args(["--user", "start", "hypridle.service"])

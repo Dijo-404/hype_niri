@@ -47,13 +47,20 @@ class RuntimeTests(RuntimeFixture):
             'exit "${FIXTURE_RESTART_STATUS:-0}"',
         )
         self.mock("hypridle", 'printf "hypridle\n" >> "$FIXTURE_LOG"')
-        self.control("start-idle")
+        names = "WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SESSION_ID"
+        session = dict.fromkeys(names.split(), "fixture")
+        self.control("start-watchers", extra_env=session)
+        imported = self.take_lines(self.log)[0].removeprefix(
+            "systemctl --user import-environment "
+        )
+        self.assertIn("WAYLAND_DISPLAY", imported.split())
+        self.control("start-idle", extra_env=session)
         expected = [
-            "env --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SESSION_ID NIRI_SOCKET",
+            f"env --systemd {imported}",
             "systemctl --user start hypridle.service",
         ]
         self.assertEqual(self.log.read_text().splitlines(), expected)
-        self.control("start-idle", extra_env={"FIXTURE_RESTART_STATUS": "1"})
+        self.control("start-idle", extra_env=session | {"FIXTURE_RESTART_STATUS": "1"})
         self.assertEqual(
             self.log.read_text().splitlines(), [*expected, *expected, "hypridle"]
         )
