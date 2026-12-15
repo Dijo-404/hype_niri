@@ -237,7 +237,7 @@ pub async fn run(args: &[String]) -> Result<()> {
         return Err(err("Usage: hype-control emoji"));
     }
     let target = if std::env::var_os("NIRI_SOCKET").is_some() {
-        Some(focused_window()?)
+        Some(focused_window()?.ok_or_else(|| err("No focused application to receive the emoji"))?)
     } else {
         None
     };
@@ -255,7 +255,6 @@ pub async fn run(args: &[String]) -> Result<()> {
         display.sync();
     }
     if let Some(target) = target {
-        let target = target.ok_or_else(|| err("No focused application to receive the emoji"))?;
         let deadline = Instant::now() + Duration::from_secs(1);
         while focused_window()? != Some(target) {
             if Instant::now() >= deadline {
