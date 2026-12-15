@@ -78,9 +78,8 @@ fn outputs_path() -> PathBuf {
 }
 fn read(path: &Path) -> Result<String> {
     match fs::read_to_string(path) {
-        Ok(s) => Ok(s),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        Err(e) => Err(e.into()),
+        result => Ok(result.context(path.display())?),
     }
 }
 fn doc(text: &str) -> Result<KdlDocument> {
@@ -616,5 +615,15 @@ mod tests {
         for value in ["0.95", "01", "1e0", "1.", "1.0 // comment"] {
             assert!(!opaque(&format!("opacity {value}")));
         }
+    }
+    #[test]
+    fn read_errors_name_the_path() {
+        let temp = tempfile::tempdir().unwrap();
+        assert_eq!(read(&temp.path().join("missing")).unwrap(), "");
+        let error = read(temp.path()).unwrap_err().to_string();
+        assert!(
+            error.starts_with(&format!("{}: ", temp.path().display())),
+            "{error}"
+        );
     }
 }

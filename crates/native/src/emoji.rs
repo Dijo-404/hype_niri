@@ -143,12 +143,12 @@ fn custom_choices() -> Result<Vec<Choice>> {
     }
     let directory = option_path("BEMOJI_DB_LOCATION")
         .unwrap_or_else(|| gtk::glib::user_data_dir().join("bemoji"));
-    let mut paths = match fs::read_dir(directory) {
+    let mut paths = match fs::read_dir(&directory) {
         Ok(entries) => entries
             .filter_map(|entry| entry.ok().map(|entry| entry.path()))
             .collect::<Vec<_>>(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error.into()),
+        Err(error) => Err(error).context(directory.display())?,
     };
     paths.sort();
     let mut rows = Vec::new();

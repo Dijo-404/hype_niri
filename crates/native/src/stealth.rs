@@ -278,9 +278,8 @@ fn read_private(path: &Path) -> Result<String> {
 }
 fn remove_if_exists(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
-        Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e.into()),
+        result => Ok(result.context(path.display())?),
     }
 }
 
@@ -540,12 +539,16 @@ fn restore_link_mac(interface: &str, mac: &str) -> Result<()> {
         *slot = b as c_char;
     }
     if unsafe { libc::ioctl(descriptor.as_raw_fd(), libc::SIOCGIFFLAGS, &mut request) } < 0 {
-        return Err(std::io::Error::last_os_error().into());
+        return Err(std::io::Error::last_os_error())
+            .context(interface)
+            .map_err(Into::into);
     }
     let original_flags = unsafe { request.ifr_ifru.ifru_flags };
     request.ifr_ifru.ifru_flags = original_flags & !(libc::IFF_UP as i16);
     if unsafe { libc::ioctl(descriptor.as_raw_fd(), libc::SIOCSIFFLAGS, &request) } < 0 {
-        return Err(std::io::Error::last_os_error().into());
+        return Err(std::io::Error::last_os_error())
+            .context(interface)
+            .map_err(Into::into);
     }
     let mut address: libc::sockaddr = unsafe { std::mem::zeroed() };
     address.sa_family = libc::ARPHRD_ETHER;
@@ -558,10 +561,12 @@ fn restore_link_mac(interface: &str, mac: &str) -> Result<()> {
     request.ifr_ifru.ifru_flags = original_flags;
     let up = unsafe { libc::ioctl(descriptor.as_raw_fd(), libc::SIOCSIFFLAGS, &request) };
     if result < 0 {
-        return Err(error.into());
+        return Err(error).context(interface).map_err(Into::into);
     }
     if up < 0 {
-        return Err(std::io::Error::last_os_error().into());
+        return Err(std::io::Error::last_os_error())
+            .context(interface)
+            .map_err(Into::into);
     }
     Ok(())
 }
@@ -1704,7 +1709,8 @@ mod tests {
             let flags = u32::from_str_radix(flags.trim().trim_start_matches("0x"), 16).unwrap();
             assert_eq!(flags & libc::IFF_UP as u32 != 0, state == "up");
         }
-        assert!(restore_link_mac("hx1", SCAN_MAC).is_err());
+        let error = restore_link_mac("hx1", SCAN_MAC).unwrap_err().to_string();
+        assert!(error.starts_with("hx1: "), "{error}");
         assert!(current_mac("hx1").is_err());
     }
     #[test]
@@ -2551,5 +2557,15 @@ mod tests {
                 assert!(engine.platform.tor);
             }
         });
+    }
+    #[test]
+    fn removal_errors_name_the_path() {
+        let temp = tempfile::tempdir().unwrap();
+        remove_if_exists(&temp.path().join("missing")).unwrap();
+        let error = remove_if_exists(temp.path()).unwrap_err().to_string();
+        assert!(
+            error.starts_with(&format!("{}: ", temp.path().display())),
+            "{error}"
+        );
     }
 }

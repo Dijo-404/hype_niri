@@ -171,10 +171,10 @@ fn finish_handoff(unit: &str) -> Result<()> {
     let old_hook = scripts.join("prepare-sleep.sh");
     if unit == SLEEP
         && fs::read_link(&old_hook).is_ok_and(|target| target == Path::new("hype-control"))
-        && let Err(error) = fs::remove_file(old_hook)
+        && let Err(error) = fs::remove_file(&old_hook)
         && error.kind() != std::io::ErrorKind::NotFound
     {
-        return Err(error.into());
+        return Err(error).context(old_hook.display()).map_err(Into::into);
     }
     Ok(())
 }

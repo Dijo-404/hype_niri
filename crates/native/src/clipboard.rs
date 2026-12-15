@@ -564,7 +564,7 @@ fn legacy_output(
     {
         Ok(child) => child,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
+        Err(error) => Err(error).context(command.get_program().display())?,
     };
     let result = (|| {
         let output = if capture_stderr {
@@ -1349,6 +1349,13 @@ mod tests {
             )
             .unwrap()
             .is_none()
+        );
+        let error = legacy_output(&mut Command::new(temp.path()), 16, deadline, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with(&format!("{}: ", temp.path().display())),
+            "{error}"
         );
         let pid = temp.path().join("pid");
         let began = Instant::now();
