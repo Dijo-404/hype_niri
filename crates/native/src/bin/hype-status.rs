@@ -11,11 +11,11 @@ async fn run(args: &[String]) -> Result<()> {
         "temperature" => temperature::run("temperature", &["watch".into()]).await,
         "hotspot" => network::watch_status().await,
         "clipboard" if rest == ["watch"] => clipboard::watch().await,
-        "prepare-sleep" if rest == ["--watch"] => session::watch_sleep().await,
         "brightness" | "volume" | "mic" | "power-profile" | "auto-power-profile" => {
             controls::run_headless(command, rest).await
         }
         "caffeine" => caffeine::run(command, rest).await,
+        "prepare-sleep" if rest == ["--watch"] => session::watch_sleep().await,
         "media" => media::run(rest).await,
         "stealth-indicator" if rest.is_empty() => helpers::stealth_indicator().await,
         "--check" => Ok(()),
