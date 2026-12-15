@@ -41,9 +41,7 @@ class BootstrapTests(unittest.TestCase):
         }
         self.tool("pacman", "exit 0")
         self.tool("uname", "printf 'Linux\\n'")
-        self.tool(
-            "rustc", "printf 'rustc 1.0.0-test\\nhost: x86_64-test-linux-gnu\\n'"
-        )
+        self.tool("rustc", "printf 'rustc 1.0.0-test\\nhost: x86_64-test-linux-gnu\\n'")
         self.cache = self.home / ".cache/hype-niri/cargo-target"
         self.environment["BOOTSTRAP_LEASE"] = str(self.cache / "hype-install.lock")
         self.tool(

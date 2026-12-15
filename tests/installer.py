@@ -17,9 +17,7 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-BINARY = Path(
-    os.environ.get("HYPE_INSTALL_BINARY", REPO / "target/debug/hype-install")
-)
+BINARY = Path(os.environ.get("HYPE_INSTALL_BINARY", REPO / "target/debug/hype-install"))
 ROWS, COLUMNS = 27, 100
 TERMINAL_TOKEN = re.compile(r"\x1b\[([0-?]*)([ -/]*)([@-~])|([\s\S])")
 
@@ -173,9 +171,7 @@ exit 78
         texts = (text, *alternatives)
         deadline = time.monotonic() + 12
         screen = screen_text(self.output.decode(errors="ignore"))
-        while (
-            not any(text in screen for text in texts) and time.monotonic() < deadline
-        ):
+        while not any(text in screen for text in texts) and time.monotonic() < deadline:
             if select.select([self.master], [], [], 0.1)[0]:
                 try:
                     self.output.extend(os.read(self.master, 65536))
@@ -277,9 +273,7 @@ exit 78
 
     def privileged_calls(self):
         return [
-            call
-            for call in self.calls.read_text().splitlines()
-            if call != "sudo -n -v"
+            call for call in self.calls.read_text().splitlines() if call != "sudo -n -v"
         ]
 
     def test_sudo_password_popup_keeps_package_output_in_the_window(self):
@@ -361,8 +355,10 @@ esac
                 "sudo -n pacman -Sy --needed --noconfirm archlinux-keyring",
                 "sudo -n pacman -Syu --noconfirm",
                 "yay -Y --cleanafter --save",
-                "yay -Syu --sudoflags -n --aur --noconfirm --answerclean None"
-                " --answerdiff None --answeredit None",
+                (
+                    "yay -Syu --sudoflags -n --aur --noconfirm --answerclean None"
+                    " --answerdiff None --answeredit None"
+                ),
             ],
         )
 

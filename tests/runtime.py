@@ -536,7 +536,7 @@ class RuntimeTests(RuntimeFixture):
         (self.root / "layers").mkdir()
         self.mock(
             "waybar",
-            'if [[ $WAYLAND_DISPLAY == other ]]; then\n'
+            "if [[ $WAYLAND_DISPLAY == other ]]; then\n"
             '    printf "%s" "$$" > "$FIXTURE_ROOT/other.pid"\n'
             "else\n"
             "    trap 'rm -f \"$FIXTURE_ROOT/layers/waybar\"; exit 0' TERM\n"
@@ -547,7 +547,7 @@ class RuntimeTests(RuntimeFixture):
         )
         self.isolated(
             "control start-waybar &\n"
-            'WAYLAND_DISPLAY=other waybar &\n'
+            "WAYLAND_DISPLAY=other waybar &\n"
             'wait_for "$FIXTURE_ROOT/mine.pid"\n'
             'wait_for "$FIXTURE_ROOT/other.pid"\n'
             'other=$(cat "$FIXTURE_ROOT/other.pid")\n'
