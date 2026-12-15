@@ -1834,21 +1834,14 @@ fn trim_treats_the_discard_alias_as_allowed() {
 
 #[test]
 fn trim_fails_closed_when_a_boot_file_is_unreadable() {
-    for locked in [false, true] {
+    for directory in [false, true] {
         let f = Fixture::new();
         crypt_disk(&f, "CRYPT-LUKS2-abc-root", "0");
         let cmdline = f.installer.system("/etc/kernel/cmdline");
-        let contents: &[u8] = if locked {
-            b"cryptdevice=UUID=abc:root\n"
+        if directory {
+            fs::create_dir_all(&cmdline).unwrap();
         } else {
-            b"cryptdevice=UUID=abc:root\xff\n"
-        };
-        put(&cmdline, contents);
-        if locked {
-            fs::set_permissions(&cmdline, fs::Permissions::from_mode(0o000)).unwrap();
-            if fs::read(&cmdline).is_ok() {
-                continue;
-            }
+            put(&cmdline, b"cryptdevice=UUID=abc:root\xff\n");
         }
         let grub = "GRUB_CMDLINE_LINUX=\"cryptdevice=UUID=abc:root\"\n";
         put(&f.installer.system("/etc/default/grub"), grub);
