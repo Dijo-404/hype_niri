@@ -102,13 +102,16 @@ fn window(title: &str, width: i32, height: i32) -> Result<Option<gtk::Applicatio
         .resizable(false)
         .build();
     window.set_widget_name("hype-native-dialog");
-    let style = gtk::CssProvider::new();
-    style.load_from_string(STYLE);
-    gtk::style_context_add_provider_for_display(
-        &gtk::prelude::WidgetExt::display(&window),
-        &style,
-        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-    );
+    static STYLED: std::sync::Once = std::sync::Once::new();
+    STYLED.call_once(|| {
+        let style = gtk::CssProvider::new();
+        style.load_from_string(STYLE);
+        gtk::style_context_add_provider_for_display(
+            &gtk::prelude::WidgetExt::display(&window),
+            &style,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    });
     let key = gtk::EventControllerKey::new();
     let weak = window.downgrade();
     key.connect_key_pressed(move |_, key, _, _| {
@@ -404,19 +407,21 @@ async fn pick(
                     glib::spawn_future_local(async move {
                         let cancelled = cancel.clone();
                         let result = gio::spawn_blocking(move || {
+                            if cancelled.is_cancelled() {
+                                return None;
+                            }
                             // Cap concurrent decoding of full-sized source images.
                             let load = load.lock().ok()?;
                             if cancelled.is_cancelled() {
-                                None
-                            } else {
-                                load(&path)
+                                return None;
                             }
+                            gtk::gdk::Texture::from_filename(load(&path)?).ok()
                         })
                         .await;
                         if !cancel.is_cancelled()
-                            && let (Some(image), Ok(Some(path))) = (image.upgrade(), result)
+                            && let (Some(image), Ok(Some(texture))) = (image.upgrade(), result)
                         {
-                            image.set_from_file(Some(path));
+                            image.set_paintable(Some(&texture));
                         }
                     });
                 }
@@ -768,6 +773,7 @@ mod tests {
                 .unwrap(),
             Some(1)
         );
+        assert!(!control_name_owned());
         interact(|window| {
             use gtk::gdk::{Key, ModifierType};
             for key in [Key::n, Key::p, Key::n, Key::y] {
@@ -780,7 +786,6 @@ mod tests {
                 .unwrap(),
             Some(1)
         );
-        assert!(!control_name_owned());
         interact(|window| {
             use gtk::gdk::{Key, ModifierType};
             let search = widgets(window.upcast_ref())
