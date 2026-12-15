@@ -23,6 +23,7 @@ struct Fake {
     tracker_list: String,
     blueman_plugins: String,
     rustc: &'static str,
+    login_shell: &'static str,
     messages: RefCell<Vec<String>>,
 }
 
@@ -76,6 +77,10 @@ impl Runner for Rc<Fake> {
             {
                 success(self.blueman_plugins.clone())
             }
+            ("getent", ["passwd", _]) if !self.login_shell.is_empty() => success(format!(
+                "user:x:1000:1000::/home/user:{}\n",
+                self.login_shell
+            )),
             _ => Ok(CommandOutput {
                 code: 1,
                 ..Default::default()
@@ -1477,6 +1482,33 @@ fn optional_cursor_theme_is_applied_only_when_selected() {
             .unwrap()
             .contains("xcursor-theme \"Adwaita\"")
     );
+}
+
+#[test]
+fn login_shell_comes_from_passwd_and_a_decline_is_remembered() {
+    for (shell, decline, changed) in [
+        ("/usr/bin/zsh", false, false),
+        ("/bin/bash", false, true),
+        ("/bin/bash", true, false),
+    ] {
+        let (_temp, mut installer, fake) = fixture(Fake {
+            login_shell: shell,
+            decline,
+            ..Default::default()
+        });
+        installer.setup_shell().unwrap();
+        let chsh = ["chsh", "-s", "/usr/bin/zsh", "user"];
+        assert_eq!(fake.called("sudo", &chsh), changed, "{shell} {decline}");
+        let marker = installer.user(".config/hype-niri/zsh-declined");
+        assert_eq!(marker.exists(), decline, "{shell} {decline}");
+    }
+    let (_temp, mut installer, fake) = fixture(Fake {
+        login_shell: "/bin/bash",
+        ..Default::default()
+    });
+    write(installer.user(".config/hype-niri/zsh-declined"), "");
+    installer.setup_shell().unwrap();
+    assert!(!fake.calls.borrow().iter().any(|call| call[0] == "sudo"));
 }
 
 #[test]

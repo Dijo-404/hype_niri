@@ -328,7 +328,7 @@ To undo, restore the `.bak` copy, run the same rebuild command and reboot. For t
 
 ### 6. Shell Setup
 
-`fzf-tab` is installed from `packages/core.txt`; no manual plugin clone is needed.
+`fzf-tab` is installed from `packages/core.txt`; no manual plugin clone is needed. The installer asks once to make Zsh your login shell. If you decline, later runs keep your current shell.
 
 ```bash
 chsh -s /usr/bin/zsh

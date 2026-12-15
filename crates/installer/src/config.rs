@@ -764,22 +764,31 @@ impl Installer {
                 true,
             )?;
         }
-        let shell = std::env::var_os("SHELL").unwrap_or_default();
-        if Path::new(&shell)
+        let uid = unsafe { libc::getuid() }.to_string();
+        let account = self.output("getent", &["passwd", &uid])?;
+        let fields: Vec<_> = account.stdout.trim_end().split(':').collect();
+        let (true, &[name, .., shell]) = (account.success(), &fields[..]) else {
+            return Err(error("Could not read the login shell"));
+        };
+        let declined = self
+            .prepare_user_directory(".config/hype-niri")?
+            .join("zsh-declined");
+        if Path::new(shell)
             .file_name()
             .is_some_and(|name| name == "zsh")
         {
             self.note(format_args!("Zsh is already the default shell"));
+        } else if metadata(&declined)?.is_some() {
+            self.note(format_args!(
+                "Kept the {shell} login shell. Run chsh -s /usr/bin/zsh to switch."
+            ));
         } else if self.confirm("Change default shell to zsh?")? {
-            let user = self.output("id", &["-un"])?;
-            let name = user.stdout.trim();
-            if !user.success() || name.is_empty() {
-                return Err(error("Could not determine the current user for chsh"));
-            }
             self.command("sudo", &["chsh", "-s", "/usr/bin/zsh", name])?;
             self.note(format_args!(
                 "Default shell changed to zsh. Log out and back in for this to take effect."
             ));
+        } else {
+            write_file(&declined, b"", 0o600)?;
         }
         Ok(())
     }
