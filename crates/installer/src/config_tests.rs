@@ -18,6 +18,7 @@ struct Fake {
     clone_fails: bool,
     clone_incomplete: bool,
     pairing_fails: bool,
+    chmod_fails: bool,
     manager_running: bool,
     configured_dir: Option<PathBuf>,
     tracker_list: String,
@@ -117,6 +118,7 @@ impl Runner for Rc<Fake> {
                 Ok(())
             }
             ("flock", [path, "true"]) => Ok(fs::File::open(path)?.lock()?),
+            ("sudo", ["chmod", ..]) if self.chmod_fails => Err(error("chmod failed")),
             ("git", _) if self.clone_fails => Err(error("git clone failed")),
             ("git", ["init", "--quiet", repo]) => Ok(fs::create_dir_all(repo)?),
             (
@@ -885,6 +887,24 @@ fn papirus_folders_keeps_icon_caches_readable() {
             .borrow()
             .iter()
             .any(|call| call.join(" ").starts_with("sudo chmod"))
+    );
+}
+
+#[test]
+fn unreadable_papirus_caches_only_warn_when_sudo_chmod_fails() {
+    let (_temp, mut installer, fake) = fixture(Fake {
+        chmod_fails: true,
+        ..Fake::default()
+    });
+    let cache = installer.system("/usr/share/icons/Papirus-Dark/icon-theme.cache");
+    write(cache.clone(), "cache");
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o600)).unwrap();
+    installer.setup_gtk().unwrap();
+    assert!(fake.called("sudo", &["chmod", "0644", cache.to_str().unwrap()]));
+    assert!(
+        fake.messages.borrow().iter().any(|message| {
+            message.starts_with("Could not make the Papirus icon caches readable")
+        })
     );
 }
 

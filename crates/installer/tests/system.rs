@@ -1804,31 +1804,40 @@ fn trim_treats_the_discard_alias_as_allowed() {
 
 #[test]
 fn trim_fails_closed_when_a_boot_file_is_unreadable() {
-    let f = Fixture::new();
-    crypt_disk(&f, "CRYPT-LUKS2-abc-root", "0");
-    let cmdline = f.installer.system("/etc/kernel/cmdline");
-    put(&cmdline, "cryptdevice=UUID=abc:root\n");
-    fs::set_permissions(&cmdline, fs::Permissions::from_mode(0o000)).unwrap();
-    if fs::read(&cmdline).is_ok() {
-        return;
+    for locked in [false, true] {
+        let f = Fixture::new();
+        crypt_disk(&f, "CRYPT-LUKS2-abc-root", "0");
+        let cmdline = f.installer.system("/etc/kernel/cmdline");
+        let contents: &[u8] = if locked {
+            b"cryptdevice=UUID=abc:root\n"
+        } else {
+            b"cryptdevice=UUID=abc:root\xff\n"
+        };
+        put(&cmdline, contents);
+        if locked {
+            fs::set_permissions(&cmdline, fs::Permissions::from_mode(0o000)).unwrap();
+            if fs::read(&cmdline).is_ok() {
+                continue;
+            }
+        }
+        let grub = "GRUB_CMDLINE_LINUX=\"cryptdevice=UUID=abc:root\"\n";
+        put(&f.installer.system("/etc/default/grub"), grub);
+        put(&f.installer.system("/boot/grub/grub.cfg"), "");
+        f.installer.setup_trim().unwrap();
+        assert_eq!(
+            fs::read_to_string(f.installer.system("/etc/default/grub")).unwrap(),
+            grub
+        );
+        assert!(f.calls.borrow().prompts.is_empty());
+        assert!(
+            !f.log()
+                .iter()
+                .any(|call| call.contains("grub-mkconfig") || call.contains("mkinitcpio"))
+        );
+        assert!(f.messages().iter().any(|line| {
+            line.starts_with("Warning: TRIM setup skipped: cannot read /etc/kernel/cmdline")
+        }));
     }
-    let grub = "GRUB_CMDLINE_LINUX=\"cryptdevice=UUID=abc:root\"\n";
-    put(&f.installer.system("/etc/default/grub"), grub);
-    put(&f.installer.system("/boot/grub/grub.cfg"), "");
-    f.installer.setup_trim().unwrap();
-    assert_eq!(
-        fs::read_to_string(f.installer.system("/etc/default/grub")).unwrap(),
-        grub
-    );
-    assert!(f.calls.borrow().prompts.is_empty());
-    assert!(
-        !f.log()
-            .iter()
-            .any(|call| call.contains("grub-mkconfig") || call.contains("mkinitcpio"))
-    );
-    assert!(f.messages().iter().any(|line| {
-        line.starts_with("Warning: TRIM setup skipped: cannot read /etc/kernel/cmdline")
-    }));
 }
 
 #[test]

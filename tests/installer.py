@@ -17,7 +17,13 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-BINARY = Path(os.environ.get("HYPE_INSTALL_BINARY", REPO / "target/debug/hype-install"))
+BINARY = Path(
+    os.environ.get(
+        "HYPE_INSTALL_BINARY",
+        Path(os.environ.get("CARGO_TARGET_DIR", REPO / "target"))
+        / "debug/hype-install",
+    )
+)
 ROWS, COLUMNS = 27, 100
 TERMINAL_TOKEN = re.compile(r"\x1b\[([0-?]*)([ -/]*)([@-~])|([\s\S])")
 

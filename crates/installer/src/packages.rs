@@ -756,7 +756,11 @@ mod tests {
     #[test]
     fn failed_aur_preflight_stops_before_any_installation() {
         let (_root, mut installer, calls) = fixture(true, false, false);
-        assert!(installer.install_packages().is_err());
+        let failure = installer.install_packages().unwrap_err().to_string();
+        assert!(
+            failure.starts_with("AUR metadata lookup failed"),
+            "{failure}"
+        );
         assert!(
             !calls
                 .borrow()
@@ -767,12 +771,25 @@ mod tests {
     #[test]
     fn failed_aur_install_does_not_claim_success() {
         let (_root, mut installer, _) = fixture(false, true, false);
-        assert!(installer.install_packages().is_err());
+        let failure = installer.install_packages().unwrap_err().to_string();
+        assert!(
+            failure.starts_with("AUR installation failed: AUR fixture failed"),
+            "{failure}"
+        );
     }
     #[test]
     fn unsatisfied_packages_stop_even_after_successful_installs() {
         let (_root, mut installer, _) = fixture(false, false, true);
-        assert!(installer.install_packages().is_err());
+        let failure = installer.install_packages().unwrap_err().to_string();
+        let (message, log) = failure.split_once(". Full log: ").unwrap();
+        assert_eq!(message, "Required packages remain unsatisfied");
+        assert!(
+            fs::read_to_string(log)
+                .unwrap()
+                .lines()
+                .any(|line| line == "missing")
+        );
+        fs::remove_file(log).unwrap();
     }
     #[test]
     fn yay_config_follows_xdg_config_home() {
