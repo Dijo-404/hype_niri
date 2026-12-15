@@ -549,11 +549,11 @@ fn gtk4_parity_and_native_dbus() {
     *shared.timer.borrow_mut() = FocusTimer::default();
     shared.sync_clocks();
     assert!(failures.borrow().is_empty(), "{:?}", failures.borrow());
+    let [notifications, names @ ..] = names;
     for name in names {
         gio::bus_unown_name(name);
     }
     bus.unregister_object(device).unwrap();
-    bus.unregister_object(server).unwrap();
     let group = gio::SimpleActionGroup::new();
     let status = gio::SimpleAction::new_stateful(
         "status",
@@ -845,8 +845,9 @@ fn gtk4_parity_and_native_dbus() {
     view.store_paths(vec![kept], 1);
     until(|| shared.shelf_files().len() == 1);
     let cached = shared.shelf_files()[0].path().to_path_buf();
-    view.timers.start.emit_clicked();
-    view.timers.watch_start.emit_clicked();
+    let now = crate::model::now();
+    shared.timer.borrow_mut().toggle(now - 1_500_000_001);
+    shared.stopwatch.borrow_mut().toggle(now);
     let state = Rc::new(RefCell::new(Some(shared.clone())));
     let signals = crate::quit_on_signals(&app, state.clone());
     assert_eq!(unsafe { libc::raise(libc::SIGUSR1) }, 0);
@@ -861,11 +862,14 @@ fn gtk4_parity_and_native_dbus() {
     assert!(stopped.upgrade().is_none());
     settle();
     assert!(cached.is_file());
+    let shown = notices.borrow().len();
     let shared = Controller::new(&app);
     until(|| shared.shelf_files().len() == 1);
     assert_eq!(shared.shelf_files()[0].path(), cached);
-    assert!(shared.timer.borrow().running());
+    assert!(shared.timer.borrow().on_break);
     assert!(shared.stopwatch.borrow().running);
+    until(|| notices.borrow().len() == shown + 1);
+    assert_eq!(notices.borrow()[shown].1, "Focus complete");
     until(|| {
         shared
             .views
@@ -884,4 +888,7 @@ fn gtk4_parity_and_native_dbus() {
     settle();
     assert!(!synced.exists());
     std::fs::remove_file(fake).unwrap();
+    gio::bus_unown_name(notifications);
+    bus.unregister_object(server).unwrap();
+    assert!(failures.borrow().is_empty(), "{:?}", failures.borrow());
 }
