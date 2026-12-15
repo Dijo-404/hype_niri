@@ -54,7 +54,7 @@ sudo cp /etc/pacman.d/mirrorlist /etc/pacman.d/mirrorlist.hype-niri.bak
 sudo reflector --protocol https --latest 30 --sort rate --save /etc/pacman.d/mirrorlist
 ```
 
-If `reflector` is not installed yet, the automated installer can download a fresh HTTPS mirrorlist directly from Arch's mirror status service before package installation. The installer saves the original list once as `/etc/pacman.d/mirrorlist.hype-niri.bak`. When archlinux.org cannot be reached, it warns, keeps the current mirrors and continues.
+If `reflector` is not installed yet, the automated installer can download a fresh HTTPS mirrorlist directly from Arch's mirror status service before package installation. The installer saves the original list once as `/etc/pacman.d/mirrorlist.hype-niri.bak`. If Hype Niri or `reflector` ranked the current list in the last 7 days, the installer offers to keep it. When archlinux.org cannot be reached, it warns, keeps the current mirrors and continues.
 
 Then update the keyring and complete the full system upgrade before installing new packages:
 
