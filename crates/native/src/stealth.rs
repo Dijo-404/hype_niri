@@ -644,7 +644,8 @@ trait Platform {
     async fn interface(&mut self) -> Result<String>;
     async fn connection(&mut self, interface: &str) -> Result<(Link, String)>;
     async fn mac(&mut self, interface: &str) -> Result<String>;
-    async fn clone_wifi(&mut self, state: &State) -> Result<()>;
+    async fn wifi_clone(&mut self, state: &State) -> Result<Settings>;
+    async fn add_clone(&mut self, settings: &Settings) -> Result<()>;
     async fn disconnect(&mut self, interface: &str) -> Result<()>;
     async fn activate(&mut self, interface: &str, uuid: &str) -> Result<()>;
     async fn wait_network(&mut self, interface: &str, uuid: &str) -> Result<()>;
@@ -794,11 +795,14 @@ impl Platform for Native {
     async fn mac(&mut self, interface: &str) -> Result<String> {
         current_mac(interface)
     }
-    async fn clone_wifi(&mut self, state: &State) -> Result<()> {
+    async fn wifi_clone(&mut self, state: &State) -> Result<Settings> {
         let original = self.profile(&state.connection).await?;
         let mut settings = self.full_settings(original.as_str()).await?;
         clone_settings(&mut settings, state);
-        self.manager.add(&settings, true).await?;
+        Ok(settings)
+    }
+    async fn add_clone(&mut self, settings: &Settings) -> Result<()> {
+        self.manager.add(settings, true).await?;
         Ok(())
     }
     async fn disconnect(&mut self, interface: &str) -> Result<()> {
@@ -1071,6 +1075,11 @@ impl<P: Platform> Engine<P> {
                 String::new()
             },
         };
+        let clone = if link == Link::Wifi {
+            Some(self.platform.wifi_clone(&state).await?)
+        } else {
+            None
+        };
         self.paths.prepare()?;
         self.paths.write_state(&state)?;
         let mut mac_attempted = false;
@@ -1078,8 +1087,8 @@ impl<P: Platform> Engine<P> {
         let result=async{
             self.paths.log(&format!("Installing fail-closed firewall before changing {}.",state.interface));
             self.platform.install_firewall(&state.interface).await?;self.checkpoint()?;
-            if state.link==Link::Wifi{
-                self.platform.clone_wifi(&state).await?;self.checkpoint()?;
+            if let Some(clone)=&clone{
+                self.platform.add_clone(clone).await?;self.checkpoint()?;
                 mac_attempted=true;self.platform.disconnect(&state.interface).await?;self.checkpoint()?;
                 self.platform.activate(&state.interface,&state.clone_uuid).await?;self.checkpoint()?;
                 self.platform.wait_network(&state.interface,&state.clone_uuid).await?;
@@ -1794,10 +1803,14 @@ mod tests {
         async fn mac(&mut self, _: &str) -> Result<String> {
             Ok(self.mac.clone())
         }
-        async fn clone_wifi(&mut self, s: &State) -> Result<()> {
+        async fn wifi_clone(&mut self, s: &State) -> Result<Settings> {
+            self.event("prepare-clone")?;
+            self.pending_mac = s.spoof_mac.clone();
+            Ok(Settings::new())
+        }
+        async fn add_clone(&mut self, _: &Settings) -> Result<()> {
             self.event("clone")?;
             self.clone = true;
-            self.pending_mac = s.spoof_mac.clone();
             Ok(())
         }
         async fn disconnect(&mut self, _: &str) -> Result<()> {
@@ -1876,8 +1889,14 @@ mod tests {
             assert!(engine.paths.active().is_file());
             assert_eq!(engine.paths.read_state().unwrap().link, Link::Wifi);
             assert_eq!(
-                &engine.platform.events[..4],
-                ["firewall-install", "clone", "disconnect", "activate"]
+                &engine.platform.events[..5],
+                [
+                    "prepare-clone",
+                    "firewall-install",
+                    "clone",
+                    "disconnect",
+                    "activate"
+                ]
             );
             engine.stop().await.unwrap();
             assert!(!engine.paths.state().exists());
@@ -2002,9 +2021,23 @@ mod tests {
             assert!(engine.platform.firewall);
             assert!(engine.paths.state().is_file());
             assert!(!engine.paths.active().exists());
-            assert_eq!(engine.platform.events, ["firewall-install"]);
+            assert_eq!(
+                engine.platform.events,
+                ["prepare-clone", "firewall-install"]
+            );
             assert_eq!(engine.platform.mac, ORIGINAL);
             assert!(!engine.platform.tor);
+        });
+    }
+    #[test]
+    fn unreadable_wifi_secrets_fail_before_the_firewall() {
+        run(async {
+            let (_root, mut engine) = fixture(Link::Wifi);
+            engine.platform.fail = Some("prepare-clone");
+            assert!(engine.start().await.is_err());
+            assert!(!engine.platform.firewall);
+            assert!(!engine.paths.state().exists());
+            assert_eq!(engine.platform.events, ["prepare-clone"]);
         });
     }
     #[test]
