@@ -456,6 +456,7 @@ async fn pick(
     list.set_single_click_activate(true);
     let scroll = gtk::ScrolledWindow::builder()
         .vexpand(true)
+        .margin_top(if shortcuts.is_empty() { 0 } else { 19 })
         .hscrollbar_policy(gtk::PolicyType::Never)
         .vscrollbar_policy(gtk::PolicyType::External)
         .child(&list)
