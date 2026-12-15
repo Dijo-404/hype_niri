@@ -166,7 +166,7 @@ fn retire_previous(unit: &str, current_pid: u32, scripts: &Path) -> Result<()> {
 }
 
 fn finish_handoff(unit: &str) -> Result<()> {
-    let scripts = runtime::home()?.join(".config/scripts");
+    let scripts = gtk::glib::home_dir().join(".config/scripts");
     retire_previous(unit, std::process::id(), &scripts)?;
     let old_hook = scripts.join("prepare-sleep.sh");
     if unit == SLEEP

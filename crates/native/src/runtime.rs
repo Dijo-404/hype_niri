@@ -18,11 +18,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub fn home() -> Result<PathBuf> {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or_else(|| err("HOME is unset"))
-}
 pub fn config_dir() -> PathBuf {
     xdg_dir(std::env::var_os("XDG_CONFIG_HOME"), ".config")
 }
@@ -397,7 +392,7 @@ mod tests {
     }
     #[test]
     fn xdg_dirs_ignore_empty_and_relative_values() {
-        let home = home().unwrap();
+        let home = glib::home_dir();
         for value in [None, Some(""), Some("relative/config")] {
             assert_eq!(
                 xdg_dir(value.map(OsString::from), ".config"),

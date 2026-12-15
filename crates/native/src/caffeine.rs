@@ -80,9 +80,7 @@ fn legacy_holder(pid: u32, dir: &Path) -> Option<std::path::PathBuf> {
         .strip_suffix(&[0])?
         .split(|&byte| byte == 0)
         .collect();
-    let script = runtime::home()
-        .ok()?
-        .join(".config/scripts/caffeine-control.sh");
+    let script = glib::home_dir().join(".config/scripts/caffeine-control.sh");
     let [
         _,
         b"--what=idle",

@@ -228,6 +228,19 @@ class RuntimeTests(RuntimeFixture):
             self.control("wallpaper", "ensure")
         self.assertLess(time.monotonic() - began, 1)
 
+    def test_wallpaper_ensure_uses_wallpaper_dir_without_home(self):
+        wallpapers = self.root / "wallpapers"
+        wallpapers.mkdir()
+        image = wallpapers / "first.png"
+        image.write_bytes(b"image")
+        self.isolated(
+            "unset HOME\ncontrol wallpaper ensure",
+            extra_env={"WALLPAPER_DIR": str(wallpapers)},
+        )
+        state = self.home / ".local/state/niri"
+        for link in ("current_wallpaper", "lock_wallpaper"):
+            self.assertEqual((state / link).resolve(), image.resolve())
+
     def test_stealth_changes_refresh_waybar_after_the_root_helper(self):
         self.mock("pkexec", 'exec "$@"')
         self.mock("stealth", 'printf "helper %s\\n" "$1" >> "$FIXTURE_LOG"')

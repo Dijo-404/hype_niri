@@ -208,7 +208,7 @@ async fn restart(name: &str) -> Result<bool> {
             .await
         }
         "notch" => {
-            let notch = runtime::home()?.join(".config/scripts/hype-notch");
+            let notch = glib::home_dir().join(".config/scripts/hype-notch");
             stop(Target::Name("hype-notch"), libc::SIGUSR1)?;
             let mut start = Command::new(&notch)
                 .stdin(Stdio::null())
@@ -316,7 +316,7 @@ async fn reload() -> Result<()> {
     };
     let exe = env::current_exe().context("/proc/self/exe")?;
     let components = plan(
-        &runtime::home()?.join(".config/scripts"),
+        &glib::home_dir().join(".config/scripts"),
         &helpers::tray_applets(),
         installed,
     );

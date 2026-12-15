@@ -34,10 +34,11 @@ const MAX_ANIMATION_WORK_BYTES: u64 = 1024 * 1024 * 1024;
 const AWWW_RES_OK: u64 = 5;
 const AWWW_RES_INFO: u64 = 8;
 
-fn wallpaper_dir() -> Result<PathBuf> {
-    Ok(std::env::var_os("WALLPAPER_DIR")
-        .map(PathBuf::from)
-        .unwrap_or(runtime::home()?.join("pictures/wallpapers")))
+fn wallpaper_dir() -> PathBuf {
+    std::env::var_os("WALLPAPER_DIR").map_or_else(
+        || gtk::glib::home_dir().join("pictures/wallpapers"),
+        PathBuf::from,
+    )
 }
 fn current_link() -> PathBuf {
     runtime::state_dir().join("niri/current_wallpaper")
@@ -84,7 +85,7 @@ fn images(dir: &Path) -> Vec<PathBuf> {
     images
 }
 pub(crate) fn configured() -> bool {
-    current_link().is_file() || wallpaper_dir().is_ok_and(|dir| !images(&dir).is_empty())
+    current_link().is_file() || !images(&wallpaper_dir()).is_empty()
 }
 fn update_link(
     link: &Path,
@@ -610,7 +611,7 @@ pub(crate) fn ensure_links() -> Result<()> {
     let Some(_guard) = runtime::lock("hype-wallpaper.lock", Duration::ZERO)? else {
         return Ok(());
     };
-    ensure(&current_link(), &wallpaper_dir()?)?;
+    ensure(&current_link(), &wallpaper_dir())?;
     ensure_lock(&lock_link(), &current_link(), || {
         outputs(Duration::from_millis(200)).ok()
     })
@@ -686,7 +687,7 @@ pub async fn run(args: &[String]) -> Result<()> {
     let Some(guard) = runtime::lock("hype-wallpaper.lock", wait)? else {
         return Ok(());
     };
-    let dir = wallpaper_dir()?;
+    let dir = wallpaper_dir();
     let current = current_link();
     match action {
         "ensure" => {

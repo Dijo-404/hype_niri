@@ -274,7 +274,7 @@ pub async fn run(args: &[String]) -> Result<()> {
     let Some(lock) = runtime::lock("hype-open-drives.lock", Duration::ZERO)? else {
         return Ok(());
     };
-    let root = runtime::home()?.join("drives");
+    let root = glib::home_dir().join("drives");
     fs::create_dir_all(&root).context(root.display())?;
     let mut snapshot = Objects::new();
     let mounting: Result<()> = async {

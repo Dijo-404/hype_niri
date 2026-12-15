@@ -248,7 +248,7 @@ fn validate_replacement(root: &Path, target: &Path, replacement: &str) -> Result
                 .as_string()
                 .ok_or_else(|| err("Niri include path must be a string"))?;
             let child = if let Some(s) = s.strip_prefix("~/") {
-                runtime::home()?.join(s)
+                gtk::glib::home_dir().join(s)
             } else {
                 path.parent().unwrap_or(Path::new(".")).join(s)
             };

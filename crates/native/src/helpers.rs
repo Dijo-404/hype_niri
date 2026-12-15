@@ -259,7 +259,7 @@ async fn start_waybar(restart: bool) -> Result<()> {
     }
     let config = match env::var_os("WAYBAR_CONFIG").filter(|path| !path.is_empty()) {
         Some(path) => path.into(),
-        None => runtime::home()?.join(".config/waybar/config.jsonc"),
+        None => gtk::glib::home_dir().join(".config/waybar/config.jsonc"),
     };
     let mut command = app_with_theme("waybar");
     command.arg("--config").arg(config);
@@ -318,7 +318,7 @@ pub async fn stealth_indicator() -> Result<()> {
     if active {
         println!(
             "{}\nStealth mode active · Tor routing",
-            runtime::home()?
+            gtk::glib::home_dir()
                 .join(".config/waybar/icons/stealth.svg")
                 .display()
         );
