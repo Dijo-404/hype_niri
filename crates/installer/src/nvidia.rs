@@ -221,6 +221,18 @@ impl Installer {
                     "The {dkms} module is not built for every kernel, so do not reboot. First run: sudo pacman -S {dkms}; sudo mkinitcpio -P"
                 )));
             }
+        } else {
+            for (release, pkgbase) in self.kernels()? {
+                if pkgbase.is_some()
+                    && !self
+                        .output("modinfo", &["-k", &release, "nvidia"])?
+                        .success()
+                {
+                    return Ok(Decision::Unsafe(format!(
+                        "No NVIDIA module is installed for kernel {release}, so do not reboot. First install the NVIDIA package for that kernel or the DKMS driver, then run: sudo mkinitcpio -P"
+                    )));
+                }
+            }
         }
         Ok(Decision::Present)
     }
@@ -874,6 +886,27 @@ mod tests {
                         .message
                         .contains("sudo pacman -S nvidia-open-dkms")
                 );
+            }
+            assert!(!f.mutated());
+        }
+    }
+    #[test]
+    fn prebuilt_driver_missing_for_one_kernel_forbids_reboot() {
+        for (lts, unsafe_reboot) in [(1, true), (0, false)] {
+            let mut f = Fixture::card("0x28e0");
+            f.kernel("6.18-lts", "linux-lts");
+            f.reply("pacman -T NVIDIA-MODULE", 0, "");
+            f.reply(
+                "pacman -Qq nvidia-open-dkms nvidia-580xx-dkms nvidia-dkms",
+                1,
+                "",
+            );
+            f.reply("modinfo -k 6.18-lts nvidia", lts, "");
+            f.setup();
+            let notice = f.installer.nvidia.as_ref();
+            assert_eq!(notice.is_some_and(|n| n.reboot_unsafe), unsafe_reboot);
+            if unsafe_reboot {
+                assert!(f.notice().message.contains("kernel 6.18-lts"));
             }
             assert!(!f.mutated());
         }
