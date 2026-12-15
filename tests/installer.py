@@ -17,7 +17,13 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-BINARY = Path(os.environ.get("HYPE_INSTALL_BINARY", REPO / "target/debug/hype-install"))
+BINARY = Path(
+    os.environ.get(
+        "HYPE_INSTALL_BINARY",
+        Path(os.environ.get("CARGO_TARGET_DIR", REPO / "target"))
+        / "debug/hype-install",
+    )
+)
 ROWS, COLUMNS = 27, 100
 TERMINAL_TOKEN = re.compile(r"\x1b\[([0-?]*)([ -/]*)([@-~])|([\s\S])")
 
@@ -348,7 +354,7 @@ esac
         self.assertGreaterEqual(time.monotonic() - start, 4.5)
         self.send(b"q")
         self.assertEqual(process.wait(timeout=5), 0)
-        self.assertIn("sudo -n -v", self.calls.read_text().splitlines())
+        self.assertEqual(self.calls.read_text().splitlines().count("sudo -n -v"), 1)
         self.assertEqual(
             self.privileged_calls(),
             [
@@ -400,16 +406,26 @@ esac
         self.assertIn("/tools/install.sh", calls)
         self.assertNotIn("sudo", calls)
 
-    def test_running_installation_stops_before_the_menu(self):
+    def hold_install_lock(self):
         lock = os.open(
             self.root / "runtime/hype-niri-install.lock", os.O_CREAT | os.O_RDWR, 0o600
         )
         self.addCleanup(os.close, lock)
         fcntl.flock(lock, fcntl.LOCK_EX)
+
+    def test_running_installation_stops_before_the_menu(self):
+        self.hold_install_lock()
         process, _, _ = self.start()
         self.expect("Another Hype Niri installation is already running")
         self.assertEqual(process.wait(timeout=5), 1)
         self.assertNotIn("Install Hype Niri", self.output.decode(errors="ignore"))
+
+    def test_running_installation_stops_plain_update_before_its_first_question(self):
+        self.hold_install_lock()
+        process, _, _ = self.start("update", "--plain", source=None)
+        self.expect("Another Hype Niri installation is already running")
+        self.assertEqual(process.wait(timeout=5), 1)
+        self.assertNotIn("Also refresh", self.output.decode(errors="ignore"))
 
     def test_plain_package_update_defaults_to_yes(self):
         self.tool("sudo", 'printf "sudo %s\\n" "$*" >> "$HYPE_TEST_CALLS"')

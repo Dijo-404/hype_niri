@@ -1,16 +1,13 @@
 use crate::{
     Installer, NvidiaNotice, Result,
     config::{TRAY_ICONS, path_arg},
-    error, terminal_color,
+    effective_uid, error, terminal_color,
 };
 use std::os::unix::fs::DirBuilderExt;
 use std::{
     fs,
     io::{self, IsTerminal},
-    os::unix::{
-        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
-        io::AsRawFd,
-    },
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -75,11 +72,12 @@ pub struct InstallLock {
 impl InstallLock {
     pub fn acquire(directory: &Path) -> Result<Self> {
         let meta = fs::symlink_metadata(directory)?;
-        if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } {
+        if !meta.is_dir() || meta.uid() != effective_uid() {
             return Err(error(
                 "Installer runtime directory is not an owned real directory",
             ));
         }
+        let path = directory.join("hype-niri-install.lock");
         let file = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -87,12 +85,16 @@ impl InstallLock {
             .write(true)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(directory.join("hype-niri-install.lock"))?;
+            .open(&path)?;
         let meta = file.metadata()?;
-        if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } {
+        if !meta.is_file() || meta.uid() != effective_uid() {
             return Err(error("Installer lock is not an owned regular file"));
         }
-        Self::lock(file, "Another Hype Niri installation is already running")
+        Self::lock(
+            file,
+            &path,
+            "Another Hype Niri installation is already running",
+        )
     }
 
     pub(crate) fn lock_source(directory: &Path) -> Result<Self> {
@@ -102,19 +104,23 @@ impl InstallLock {
             .open(directory)?;
         Self::lock(
             file,
+            directory,
             "Another Hype Niri operation is using the downloaded checkout",
         )
     }
 
-    fn lock(file: fs::File, busy: &str) -> Result<Self> {
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(error(busy));
+    fn lock(file: fs::File, path: &Path, busy: &str) -> Result<Self> {
+        match file.try_lock() {
+            Ok(()) => Ok(Self { _file: file }),
+            Err(fs::TryLockError::WouldBlock) => Err(error(busy)),
+            Err(fs::TryLockError::Error(cause)) => {
+                Err(error(format!("Could not lock {}: {cause}", path.display())))
+            }
         }
-        Ok(Self { _file: file })
     }
 }
 pub fn runtime_directory() -> Result<PathBuf> {
-    let uid = unsafe { libc::geteuid() };
+    let uid = effective_uid();
     let hint = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(format!("/run/user/{uid}")));

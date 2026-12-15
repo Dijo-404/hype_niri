@@ -749,7 +749,7 @@ fn group_note(name: &str) -> &'static str {
         "docker" => "Run apps in containers.",
         "bluetooth" => "Bluetooth support and a device manager.",
         "warp" => "Cloudflare's private DNS and optional VPN.",
-        "stealth" => "Send all traffic through Tor when you turn it on.",
+        "stealth" => "Route TCP and DNS through Tor and block everything else when you turn it on.",
         "proton-vpn" => "Proton VPN app.",
         "shell-extras" => "Faster terminal tools and a nicer Zsh prompt.",
         "compatibility" => "Support for X11 apps, archives, phones and extra drives.",
@@ -843,9 +843,7 @@ mod preview {
     }
 
     #[test]
-    #[ignore = "writes ANSI previews to HYPE_TUI_PREVIEW"]
-    fn render_pages() {
-        let dir = std::env::var("HYPE_TUI_PREVIEW").unwrap();
+    fn every_page_shows_its_text() {
         let (width, height) = std::env::var("HYPE_TUI_SIZE")
             .ok()
             .and_then(|size| {
@@ -883,9 +881,10 @@ mod preview {
             "editor-neovim".into(),
             "hype-flow".into(),
         ];
-        let pages: Vec<(&str, Option<usize>, &str, &str, Page)> = vec![
+        let pages = vec![
             (
                 "actions",
+                "Install Hype Niri",
                 None,
                 "",
                 "",
@@ -901,6 +900,7 @@ mod preview {
             ),
             (
                 "extras",
+                "Neovim / LazyVim",
                 None,
                 "",
                 "",
@@ -912,6 +912,7 @@ mod preview {
             ),
             (
                 "review",
+                "Review install",
                 None,
                 "",
                 "",
@@ -922,6 +923,7 @@ mod preview {
             ),
             (
                 "working",
+                "Installing core packages",
                 Some(5),
                 "Install Hype Niri",
                 "Installing core packages",
@@ -929,6 +931,7 @@ mod preview {
             ),
             (
                 "confirm",
+                "Set up ly as display manager?",
                 Some(9),
                 "Install Hype Niri",
                 "",
@@ -940,6 +943,7 @@ mod preview {
             ),
             (
                 "password",
+                "sudo needs your password.",
                 Some(2),
                 "Install Hype Niri",
                 "Checking sudo access",
@@ -950,6 +954,7 @@ mod preview {
             ),
             (
                 "input",
+                "Choose WARP mode",
                 Some(8),
                 "Install Hype Niri",
                 "Configuring Cloudflare WARP",
@@ -960,13 +965,14 @@ mod preview {
             ),
             (
                 "failed",
+                "Install failed",
                 Some(7),
                 "Install failed",
                 "pacman failed (exit status: 1)",
                 Page::Progress(Prompt::Finished(true)),
             ),
         ];
-        for (name, phase, title, message, page) in pages {
+        for (name, expected, phase, title, message, page) in pages {
             let view = View {
                 action: Action::Install,
                 source: "This folder",
@@ -982,11 +988,19 @@ mod preview {
             };
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             terminal.draw(|frame| view.render(frame, page)).unwrap();
-            std::fs::write(
-                format!("{dir}/{name}.ans"),
-                ansi(terminal.backend().buffer()),
-            )
-            .unwrap();
+            let buffer = terminal.backend().buffer();
+            let text: String = (0..height)
+                .map(|y| {
+                    (0..width)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                        + "\n"
+                })
+                .collect();
+            assert!(text.contains(expected), "{name}:\n{text}");
+            if let Ok(dir) = std::env::var("HYPE_TUI_PREVIEW") {
+                std::fs::write(format!("{dir}/{name}.ans"), ansi(buffer)).unwrap();
+            }
         }
     }
 }

@@ -92,7 +92,7 @@ done
 
 ### 3. Copy Configurations
 
-Build the native programs before copying configuration. Niri validation is pinned to Niri 26.04 and wallpaper IPC to awww 0.12.1; update the pinned Rust dependencies alongside backend upgrades. Then move the dotfiles and binaries to their respective locations in your home directory.
+Build the native programs before copying configuration. Display changes are checked with the installed `niri validate`. Wallpaper IPC is pinned to awww 0.12.1; update that Rust dependency alongside awww upgrades. Then move the dotfiles and binaries to their respective locations in your home directory.
 
 ```bash
 cargo build --release --locked -p hype-notch --bin hype-notch -p hype-desktop --bin hype-control --bin hype-status -p hype-blueman-keys --lib
@@ -310,11 +310,11 @@ dm-crypt blocks TRIM unless the boot configuration allows it. When an encrypted 
 The installer edits the files that carry `cryptdevice=` or `rd.luks.*` options for that disk:
 
 1. `/etc/kernel/cmdline` and `/etc/cmdline.d/*.conf`, which mkinitcpio embeds in unified kernel images. It adds `allow-discards` to the `cryptdevice=` options, or `rd.luks.options=discard` for `rd.luks.*`. Then it runs `sudo mkinitcpio -P`.
-2. `GRUB_CMDLINE_LINUX` or `GRUB_CMDLINE_LINUX_DEFAULT` in `/etc/default/grub`, with the same change, only when no file from item 1 carries the options. Then it runs `sudo grub-mkconfig -o /boot/grub/grub.cfg`.
+2. `GRUB_CMDLINE_LINUX` or `GRUB_CMDLINE_LINUX_DEFAULT` in `/etc/default/grub`, with the same change. It edits GRUB only when no file from item 1 carries the options, or when `/boot/grub/grub.cfg` exists and no systemd-boot or unified kernel image reports itself in the EFI variables. Then it runs `sudo grub-mkconfig -o /boot/grub/grub.cfg`.
 3. The `options` lines of systemd-boot entries in `/boot/loader/entries/`.
 4. The options column of `/etc/crypttab.initramfs`, where it adds `discard`. Then it runs `sudo mkinitcpio -P`.
 
-The installer reads files that only root can read, such as those under a `0700` `/boot`, with `sudo`. When a file cannot be read, it changes nothing. When `mkinitcpio`, `grub-mkconfig` or `/boot/grub/grub.cfg` is missing, it reports what is missing and changes nothing. Each changed file keeps a copy next to it, named `<file>.hype-niri-<seconds>.bak`. When the rebuild fails, the installer restores the previous files, so the next run tries again. TRIM starts after the next reboot.
+The installer reads files that only root can read, such as those under a `0700` `/boot`, with `sudo`. When a file cannot be read, it changes nothing. When `mkinitcpio`, `grub-mkconfig` or `/boot/grub/grub.cfg` is missing, it reports what is missing and changes nothing. Each changed file keeps a copy next to it, named `<file>.hype-niri-<seconds>.bak`. When a write or rebuild fails, the installer restores the previous files and runs `sudo mkinitcpio -P` again if it had started rebuilding the initramfs, so the next run tries again. It lists every file it could not restore with its backup copy. TRIM starts after the next reboot.
 
 When no file names the disk, the installer prints this command for LUKS2 disks. Replace `<name>` with the mapping name of the disk, for example `root`. The command asks for the disk passphrase:
 
@@ -340,12 +340,12 @@ The default extras include UFW, Cloudflare WARP, and Stealth dependencies. The i
 
 #### Firewall (ufw)
 
-Standard desktop defaults: deny incoming, allow outgoing, allow loopback.
+Standard desktop defaults: deny incoming and forwarded traffic, allow outgoing, allow loopback.
 
 ```bash
 sudo ufw default deny incoming
 sudo ufw default allow outgoing
-sudo ufw default allow routed
+sudo ufw default deny routed
 sudo ufw allow in on lo
 sudo ufw allow out on lo
 sudo ufw logging low
@@ -353,13 +353,24 @@ sudo ufw --force enable
 sudo systemctl enable ufw.service
 ```
 
+For hotspot sharing, the installer also opens DHCP and DNS and forwards traffic from hotspot clients, which NetworkManager addresses in `10.42.0.0/16`, on each Wi-Fi device that can run an access point (`nmcli -g WIFI-PROPERTIES.AP device show <device>` prints `yes`). Replies reach the clients through ufw's connection tracking. Replace `wlan0` with your device:
+
+```bash
+sudo ufw allow in on wlan0 to any port 67 proto udp comment 'Hype hotspot DHCP'
+sudo ufw allow in on wlan0 to any port 53 proto udp comment 'Hype hotspot DNS'
+sudo ufw allow in on wlan0 to any port 53 proto tcp comment 'Hype hotspot DNS'
+sudo ufw route allow in on wlan0 from 10.42.0.0/16 comment 'Hype hotspot sharing'
+```
+
+Nothing listens on those ports outside hotspot mode. Docker adds its own forwarding rules for its containers. A rerun also changes an older `allow routed` default to `deny routed`, so forwarding that you set up yourself, such as libvirt, podman, WireGuard or Tailscale, needs its own `sudo ufw route allow` rule.
+
 Verify:
 
 ```bash
 sudo ufw status verbose
 ```
 
-Disable later with `sudo ufw disable`. The installer never opens SSH or any other port — if you need SSH, add `sudo ufw allow ssh` yourself.
+Disable later with `sudo ufw disable`. Apart from the hotspot rules, the installer opens no port. If you need SSH, add `sudo ufw allow ssh` yourself.
 
 #### Cloudflare WARP
 
@@ -382,17 +393,19 @@ When `warp` is selected, Waybar shows WARP's native tray icon while its desktop 
 
 #### Stealth Tor routing
 
-Select the `stealth` group to install its packages. The installer then asks before building the backend, staging commands in `~/.local/share/stealth/`, and installing the system service. Run `stealth-start` when you want to activate routing. For a manual install from this repository:
+Select the `stealth` group to install its packages. The installer then asks before building the backend and installing the system service. It stages the backend in a temporary folder and keeps only the command file, `~/.local/share/stealth/stealth.zsh`. Run `stealth-start` when you want to activate routing. For a manual install from this repository:
 
 ```bash
-mkdir -p ~/.local/share/stealth
 sudo pacman -S --needed tor nftables polkit
 cargo build --release --locked -p hype-desktop --bin stealth -p hype-install --bin hype-install
-cp config/zsh/stealth.zsh \
-    system/stealth/stealth.service system/stealth/stealth.nft system/stealth/stealth.sudoers \
-    system/stealth/torrc.conf system/stealth/tor-waybar.conf ~/.local/share/stealth/
-install -m 755 target/release/stealth ~/.local/share/stealth/stealth
-sudo ./target/release/hype-install --install-stealth "$HOME/.local/share/stealth"
+STAGE="$(mktemp -d)"
+cp system/stealth/stealth.service system/stealth/stealth.nft system/stealth/stealth.sudoers \
+    system/stealth/torrc.conf system/stealth/tor-waybar.conf "$STAGE/"
+install -m 755 target/release/stealth "$STAGE/stealth"
+sudo ./target/release/hype-install --install-stealth "$STAGE"
+rm -r "$STAGE"
+mkdir -p ~/.local/share/stealth
+cp config/zsh/stealth.zsh ~/.local/share/stealth/
 ```
 
 Open a new Zsh terminal after installing. The commands are `stealth-start`, `stealth-status`, and `stealth-stop`; they call `hype-control stealth start|status|stop`, which requests elevation through Polkit and uses the native privileged backend. If you use your own `.zshrc`, source `~/.local/share/stealth/stealth.zsh` from it. The direct commands `sudo stealth start`, `sudo stealth status`, and `sudo stealth stop` also work; a direct start leaves the systemd service inactive even while routing is active. The Rust installer adds `/etc/sudoers.d/stealth` to disable sudo's pseudo-terminal for these commands, avoiding reproduced PTY teardown hangs when output cannot drain. A historical report of 100% CPU after terminal closure remains unconfirmed. When upgrading an earlier installation, stop its routing service first; the installer migrates its inactive system files.

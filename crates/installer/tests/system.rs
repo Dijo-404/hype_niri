@@ -3,7 +3,7 @@ use std::{
     cell::RefCell,
     collections::{HashMap, VecDeque},
     fs::{self, File},
-    os::{fd::AsRawFd, unix::fs::PermissionsExt},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Command,
     rc::Rc,
@@ -82,6 +82,7 @@ struct Calls {
     decline: bool,
     prompts: Vec<String>,
     messages: Vec<String>,
+    hooks: HashMap<String, Box<dyn FnOnce()>>,
 }
 
 struct Fake {
@@ -92,6 +93,10 @@ struct Fake {
 impl Runner for Fake {
     fn output(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
         let call = format!("{program} {}", args.join(" "));
+        let hook = self.calls.borrow_mut().hooks.remove(&call);
+        if let Some(hook) = hook {
+            hook();
+        }
         let mut calls = self.calls.borrow_mut();
         calls.log.push(call.clone());
         let key = if program == "tor"
@@ -264,6 +269,13 @@ impl Fixture {
                 .map(|(code, output)| (*code, (*output).into()))
                 .collect(),
         );
+    }
+
+    fn on_call(&self, command: &str, hook: impl FnOnce() + 'static) {
+        self.calls
+            .borrow_mut()
+            .hooks
+            .insert(command.into(), Box::new(hook));
     }
 
     fn log(&self) -> Vec<String> {
@@ -811,6 +823,13 @@ fn firewall_preserves_rules_and_adds_hotspot_ports_only_to_ap_capable_wifi() {
         let rule = format!("sudo ufw allow in on wlan0 to any port {port} proto {protocol}");
         assert!(log.iter().any(|call| call.starts_with(&rule)));
     }
+    assert!(log.contains(&"sudo ufw default deny routed".into()));
+    assert!(!log.iter().any(|call| call.contains("allow routed")));
+    let routes: Vec<_> = log.iter().filter(|call| call.contains(" route ")).collect();
+    assert_eq!(
+        routes,
+        ["sudo ufw route allow in on wlan0 from 10.42.0.0/16 comment Hype hotspot sharing"]
+    );
 }
 
 #[test]
@@ -874,10 +893,7 @@ fn stealth_rejects_busy_current_and_legacy_locks_before_external_calls() {
         let mut f = Fixture::new();
         let payload = f.prepare_stealth();
         let file = File::create(f.installer.system(lock)).unwrap();
-        assert_eq!(
-            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-            0
-        );
+        file.try_lock().unwrap();
         assert!(
             f.installer
                 .install_stealth(&payload)
@@ -941,6 +957,10 @@ fn stealth_rolls_back_after_live_visudo_or_final_tor_check_fails() {
         assert!(result.contains("previous files restored"));
         f.assert_legacy_restored();
         assert!(f.installer.system("/var/backups/stealth").is_dir());
+        for created in ["/etc/systemd/system/tor.service.d", "/etc/sudoers.d"] {
+            assert!(!f.installer.system(created).exists(), "{created}");
+        }
+        assert!(f.installer.system("/etc/tor/torrc.d").is_dir());
         if failure == "tor" {
             let log = f.log();
             let disable = log
@@ -954,6 +974,27 @@ fn stealth_rolls_back_after_live_visudo_or_final_tor_check_fails() {
             assert!(disable < enable);
         }
     }
+}
+
+#[test]
+fn stealth_rollback_keeps_a_dangling_link_where_a_folder_belongs() {
+    let mut f = Fixture::new();
+    let payload = f.prepare_stealth();
+    let sudoers = f.installer.system("/etc/sudoers.d");
+    std::os::unix::fs::symlink("missing", &sudoers).unwrap();
+    let result = f
+        .installer
+        .install_stealth(&payload)
+        .unwrap_err()
+        .to_string();
+    assert!(result.contains("previous files restored"), "{result}");
+    f.assert_legacy_restored();
+    assert_eq!(fs::read_link(&sudoers).unwrap(), Path::new("missing"));
+    assert!(
+        !f.installer
+            .system("/etc/systemd/system/tor.service.d")
+            .exists()
+    );
 }
 
 #[test]
@@ -1005,6 +1046,13 @@ fn stealth_migrates_existing_files_and_reinstalls_without_duplicate_tor_includes
                 .exists()
         );
     }
+    let verify = format!(
+        "systemd-analyze verify {} tor.service",
+        f.installer
+            .system("/etc/systemd/system/stealth.service")
+            .display()
+    );
+    assert!(f.log().contains(&verify));
     let backups = |f: &Fixture| {
         fs::read_dir(f.installer.system("/var/backups/stealth"))
             .unwrap()
@@ -1156,7 +1204,7 @@ fn validation_warns_about_unapplied_tuning_and_processes_leaked_into_niri() {
             .system("/sys/kernel/mm/transparent_hugepage/enabled"),
         "always [madvise] never\n",
     );
-    let uid = unsafe { libc::geteuid() };
+    let uid = hype_install::effective_uid();
     put(
         &f.installer.system(&format!(
             "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/session.slice/niri.service/cgroup.procs"
@@ -1602,6 +1650,88 @@ fn trim_failure_restores_only_files_it_backed_up_and_keeps_the_cause() {
 }
 
 #[test]
+fn trim_failure_names_each_backup_it_could_not_restore() {
+    let f = Fixture::new();
+    crypt_disk(&f, "CRYPT-LUKS2-abc-root", "0");
+    let cmdline = f.installer.system("/etc/kernel/cmdline");
+    put(&cmdline, "cryptdevice=UUID=abc:root\n");
+    let crypttab = "root UUID=abc none luks\n";
+    put(&f.installer.system("/etc/crypttab.initramfs"), crypttab);
+    f.override_call("sudo mkinitcpio -P", &[(1, "")]);
+    let blocked = cmdline.clone();
+    f.on_call("sudo mkinitcpio -P", move || {
+        fs::remove_file(&blocked).unwrap();
+        put(&blocked.join("busy"), "");
+    });
+    f.installer.setup_trim().unwrap();
+    assert_eq!(
+        fs::read_to_string(f.installer.system("/etc/crypttab.initramfs")).unwrap(),
+        crypttab
+    );
+    let messages = f.messages();
+    let report = messages
+        .iter()
+        .find(|line| line.contains("TRIM setup is incomplete"))
+        .unwrap();
+    assert!(report.contains("sudo mkinitcpio -P. Could not restore every file"));
+    assert!(report.contains(
+        "copy these backups back by hand, then run sudo mkinitcpio -P: /etc/kernel/cmdline.hype-niri-"
+    ));
+    assert!(!report.contains("crypttab"), "{report}");
+    assert_eq!(backups(&f, "/etc/kernel/cmdline").len(), 1);
+}
+
+#[test]
+fn trim_failure_after_the_initramfs_rebuild_rebuilds_it_again() {
+    for (rebuilds, expected) in [
+        (
+            &[(0, ""), (0, "")][..],
+            "restored the previous boot configuration",
+        ),
+        (
+            &[(0, ""), (1, "")][..],
+            "initramfs images allow TRIM until sudo mkinitcpio -P succeeds",
+        ),
+    ] {
+        let f = Fixture::new();
+        crypt_disk(&f, "CRYPT-LUKS2-abc-root", "0");
+        let cmdline = "cryptdevice=UUID=abc:root\n";
+        put(&f.installer.system("/etc/kernel/cmdline"), cmdline);
+        let grub = "GRUB_CMDLINE_LINUX=\"cryptdevice=UUID=abc:root\"\n";
+        put(&f.installer.system("/etc/default/grub"), grub);
+        put(&f.installer.system("/boot/grub/grub.cfg"), "");
+        f.override_call("sudo mkinitcpio -P", rebuilds);
+        f.override_call("sudo grub-mkconfig -o /boot/grub/grub.cfg", &[(1, "")]);
+        f.installer.setup_trim().unwrap();
+        for (path, before) in [
+            ("/etc/kernel/cmdline", cmdline),
+            ("/etc/default/grub", grub),
+        ] {
+            assert_eq!(
+                fs::read_to_string(f.installer.system(path)).unwrap(),
+                before
+            );
+        }
+        let log = f.log();
+        let rebuilt: Vec<_> = log
+            .iter()
+            .filter(|call| call.contains("mkinitcpio") || call.contains("grub-mkconfig"))
+            .collect();
+        assert_eq!(
+            rebuilt,
+            [
+                "sudo mkinitcpio -P",
+                "sudo grub-mkconfig -o /boot/grub/grub.cfg",
+                "sudo mkinitcpio -P"
+            ]
+        );
+        assert!(f.messages().iter().any(|line| {
+            line.contains("TRIM setup is incomplete: sudo grub-mkconfig") && line.contains(expected)
+        }));
+    }
+}
+
+#[test]
 fn trim_ignores_commented_kernel_cmdline_lines() {
     let f = Fixture::new();
     crypt_disk(&f, "CRYPT-LUKS2-abc-root", "0");
@@ -1704,31 +1834,40 @@ fn trim_treats_the_discard_alias_as_allowed() {
 
 #[test]
 fn trim_fails_closed_when_a_boot_file_is_unreadable() {
-    let f = Fixture::new();
-    crypt_disk(&f, "CRYPT-LUKS2-abc-root", "0");
-    let cmdline = f.installer.system("/etc/kernel/cmdline");
-    put(&cmdline, "cryptdevice=UUID=abc:root\n");
-    fs::set_permissions(&cmdline, fs::Permissions::from_mode(0o000)).unwrap();
-    if fs::read(&cmdline).is_ok() {
-        return;
+    for locked in [false, true] {
+        let f = Fixture::new();
+        crypt_disk(&f, "CRYPT-LUKS2-abc-root", "0");
+        let cmdline = f.installer.system("/etc/kernel/cmdline");
+        let contents: &[u8] = if locked {
+            b"cryptdevice=UUID=abc:root\n"
+        } else {
+            b"cryptdevice=UUID=abc:root\xff\n"
+        };
+        put(&cmdline, contents);
+        if locked {
+            fs::set_permissions(&cmdline, fs::Permissions::from_mode(0o000)).unwrap();
+            if fs::read(&cmdline).is_ok() {
+                continue;
+            }
+        }
+        let grub = "GRUB_CMDLINE_LINUX=\"cryptdevice=UUID=abc:root\"\n";
+        put(&f.installer.system("/etc/default/grub"), grub);
+        put(&f.installer.system("/boot/grub/grub.cfg"), "");
+        f.installer.setup_trim().unwrap();
+        assert_eq!(
+            fs::read_to_string(f.installer.system("/etc/default/grub")).unwrap(),
+            grub
+        );
+        assert!(f.calls.borrow().prompts.is_empty());
+        assert!(
+            !f.log()
+                .iter()
+                .any(|call| call.contains("grub-mkconfig") || call.contains("mkinitcpio"))
+        );
+        assert!(f.messages().iter().any(|line| {
+            line.starts_with("Warning: TRIM setup skipped: cannot read /etc/kernel/cmdline")
+        }));
     }
-    let grub = "GRUB_CMDLINE_LINUX=\"cryptdevice=UUID=abc:root\"\n";
-    put(&f.installer.system("/etc/default/grub"), grub);
-    put(&f.installer.system("/boot/grub/grub.cfg"), "");
-    f.installer.setup_trim().unwrap();
-    assert_eq!(
-        fs::read_to_string(f.installer.system("/etc/default/grub")).unwrap(),
-        grub
-    );
-    assert!(f.calls.borrow().prompts.is_empty());
-    assert!(
-        !f.log()
-            .iter()
-            .any(|call| call.contains("grub-mkconfig") || call.contains("mkinitcpio"))
-    );
-    assert!(f.messages().iter().any(|line| {
-        line.starts_with("Warning: TRIM setup skipped: cannot read /etc/kernel/cmdline")
-    }));
 }
 
 #[test]
@@ -1868,9 +2007,13 @@ fn trim_rebuild_failure_warns_without_stopping_the_system_phase() {
             .iter()
             .any(|line| { line.contains("TRIM setup is incomplete") && line.contains("restored") })
     );
-    assert!(
-        f.log()
-            .contains(&"sudo systemctl enable --now NetworkManager.service".into())
+    let log = f.log();
+    assert!(log.contains(&"sudo systemctl enable --now NetworkManager.service".into()));
+    assert_eq!(
+        log.iter()
+            .filter(|call| *call == "sudo mkinitcpio -P")
+            .count(),
+        2
     );
     assert_eq!(
         fs::read_to_string(f.installer.system("/etc/kernel/cmdline")).unwrap(),

@@ -1,4 +1,4 @@
-use crate::{Installer, Result, core::InstallLock, error};
+use crate::{Installer, Result, core::InstallLock, effective_uid, error, executable};
 use std::{
     ffi::CString,
     fs::{self, File, FileTimes, Metadata, Permissions},
@@ -118,7 +118,7 @@ impl Installer {
     fn managed_directory(&self) -> Result<PathBuf> {
         let directory = self.prepare_user_directory("hype-niri")?;
         let entry = fs::symlink_metadata(&directory)?;
-        if !entry.is_dir() || entry.uid() != unsafe { libc::geteuid() } {
+        if !entry.is_dir() || entry.uid() != effective_uid() {
             return Err(error(format!(
                 "Expected an owned directory at {}",
                 directory.display()
@@ -399,10 +399,7 @@ impl Installer {
     pub(crate) fn cargo_cache(&self, relative: &str) -> Result<(PathBuf, File)> {
         let target = self.prepare_user_directory(relative)?;
         let metadata = fs::symlink_metadata(&target)?;
-        if !metadata.is_dir()
-            || metadata.uid() != unsafe { libc::geteuid() }
-            || metadata.mode() & 0o022 != 0
-        {
+        if !metadata.is_dir() || metadata.uid() != effective_uid() || metadata.mode() & 0o022 != 0 {
             return Err(error("Unsafe Cargo build cache directory"));
         }
         let lock = target.join(CACHE_LOCK);
@@ -452,9 +449,7 @@ impl Installer {
     }
 
     fn validate_binary(&self, path: &Path, check: &str) -> Result<()> {
-        let runnable = fs::symlink_metadata(path)
-            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0);
-        if !runnable {
+        if !executable(path) {
             return Err(error(format!(
                 "Built program {} is missing or not executable",
                 path.display()
@@ -593,7 +588,7 @@ impl Installer {
             .map_err(|cause| error(format!("Staged Niri configuration is invalid: {cause}")))?;
         let config = self.prepare_user_directory(".config")?;
         publish_config_dirs(stage, &config, DESKTOP_DIRS)?;
-        let uid = unsafe { libc::getuid() }.to_string();
+        let uid = effective_uid().to_string();
         let _ = self.command("pkill", &["-USR2", "-x", "-U", &uid, "waybar"]);
         self.configure_blueman_wrapper()?;
         for dir in DESKTOP_DIRS {
@@ -774,7 +769,7 @@ impl Installer {
                 true,
             )?;
         }
-        let uid = unsafe { libc::getuid() }.to_string();
+        let uid = effective_uid().to_string();
         let account = self.output("getent", &["passwd", &uid])?;
         let fields: Vec<_> = account.stdout.trim_end().split(':').collect();
         let (true, &[name, .., shell]) = (account.success(), &fields[..]) else {

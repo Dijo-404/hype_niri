@@ -118,6 +118,11 @@ const LEGACY_FILES: &[(&str, &str)] = &[
     (OLD_DROPIN, "old-tor-dropin"),
     (OLD_LOG, "old-log"),
 ];
+const STEALTH_DIRECTORIES: &[(&str, u32)] = &[
+    ("/etc/tor/torrc.d", 0o755),
+    ("/etc/systemd/system/tor.service.d", 0o755),
+    ("/etc/sudoers.d", 0o750),
+];
 const STEALTH_FILES: &[(&str, &str)] = &[
     (STEALTH_BINARY, "script"),
     (STEALTH_UNIT, "unit"),
@@ -172,15 +177,15 @@ impl Installer {
             return Err(error(format!("{scope} service unit unavailable: {unit}")));
         }
         let (program, prefix) = if user {
-            ("systemctl", "--user")
+            ("systemctl", vec!["--user"])
         } else {
-            ("sudo", "systemctl")
+            self.as_root("systemctl", &[])
         };
-        if start && self.succeeded(program, &[prefix, "enable", "--now", unit]) {
+        if start && self.succeeded(program, &[&prefix[..], &["enable", "--now", unit]].concat()) {
             self.note(format_args!("Enabled and started {scope} service: {unit}"));
             return Ok(());
         }
-        self.checked_output(program, &[prefix, "enable", unit])?;
+        self.checked_output(program, &[&prefix[..], &["enable", unit]].concat())?;
         if start {
             return Err(error(format!(
                 "Enabled {scope} service but could not start: {unit}"
@@ -326,7 +331,7 @@ impl Installer {
     }
 
     fn setup_ly(&self) -> Result<()> {
-        self.command("sudo", &["systemctl", "daemon-reload"])?;
+        self.privileged("systemctl", &["daemon-reload"])?;
         let units = self.checked_output(
             "systemctl",
             &["list-unit-files", "--type=service", "--no-legend"],
@@ -345,7 +350,7 @@ impl Installer {
                 "Ly service unit is missing; install ly before switching display managers",
             ));
         };
-        self.command("sudo", &["systemctl", "enable", "--force", ly])
+        self.privileged("systemctl", &["enable", "--force", ly])
             .map_err(|cause| {
                 error(format!(
                     "Could not enable {ly}; the current display manager was retained: {cause}"
@@ -358,13 +363,13 @@ impl Installer {
             "greetd.service",
         ] {
             if units.contains(&dm) && self.succeeded("systemctl", &["is-enabled", "--quiet", dm]) {
-                self.command("sudo", &["systemctl", "disable", dm]).map_err(|cause| {
+                self.privileged("systemctl", &["disable", dm]).map_err(|cause| {
                     error(format!("Could not disable {dm}; finish the display manager switch before rebooting: {cause}"))
                 })?;
                 self.note(format_args!("Disabled {dm}"));
             }
         }
-        self.command("sudo", &["systemctl", "disable", "getty@tty2.service"])?;
+        self.privileged("systemctl", &["disable", "getty@tty2.service"])?;
         self.note(format_args!("Enabled {ly} for the next boot"));
         Ok(())
     }
@@ -399,7 +404,7 @@ impl Installer {
                     }
                 }
             }
-            self.command("sudo", &["systemctl", "disable", "--now", "docker.service"])?;
+            self.privileged("systemctl", &["disable", "--now", "docker.service"])?;
         }
         self.note(format_args!("Docker starts on demand through its socket"));
         Ok(())
@@ -493,12 +498,17 @@ impl Installer {
         Ok(())
     }
 
-    fn privileged(&self, program: &str, args: &[&str]) -> Result<()> {
+    fn as_root<'a>(&self, program: &'a str, args: &[&'a str]) -> (&'a str, Vec<&'a str>) {
         if self.root == Path::new("/") && effective_uid() == 0 {
-            self.command(program, args)
+            (program, args.to_vec())
         } else {
-            self.command("sudo", &[&[program], args].concat())
+            ("sudo", [&[program], args].concat())
         }
+    }
+
+    fn privileged(&self, program: &str, args: &[&str]) -> Result<()> {
+        let (program, args) = self.as_root(program, args);
+        self.command(program, &args)
     }
 
     fn remove_system(&self, absolute: &str) -> Result<()> {
@@ -814,6 +824,7 @@ impl Installer {
         }
         let seconds = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
         let mut backed_up = 0;
+        let mut rebuilt = false;
         let applied = (|| -> Result<()> {
             for (path, old, new, mode) in &changed {
                 let backup = format!("{path}.hype-niri-{seconds}.bak");
@@ -825,6 +836,7 @@ impl Installer {
                 ));
             }
             if initramfs {
+                rebuilt = true;
                 self.privileged("mkinitcpio", &["-P"])?;
             }
             if grub {
@@ -832,23 +844,34 @@ impl Installer {
             }
             Ok(())
         })();
-        if let Err(cause) = applied {
-            let mut failed = Vec::new();
-            for (path, old, _, mode) in &changed[..backed_up] {
-                if let Err(restore) = self.write_system(path, old.as_bytes(), *mode) {
-                    failed.push(format!("{path}.hype-niri-{seconds}.bak ({restore})"));
-                }
+        let Err(cause) = applied else {
+            return Ok(());
+        };
+        let mut failed = Vec::new();
+        for (path, old, _, mode) in &changed[..backed_up] {
+            if let Err(restore) = self.write_system(path, old.as_bytes(), *mode) {
+                failed.push(format!("{path}.hype-niri-{seconds}.bak ({restore})"));
             }
-            return Err(error(if failed.is_empty() {
-                format!("{cause}; restored the previous boot configuration")
-            } else {
-                format!(
-                    "{cause}. Could not restore every file; copy these backups back by hand: {}",
-                    failed.join(", ")
-                )
-            }));
         }
-        Ok(())
+        if !failed.is_empty() {
+            let rebuild = if rebuilt {
+                ", then run sudo mkinitcpio -P"
+            } else {
+                ""
+            };
+            return Err(error(format!(
+                "{cause}. Could not restore every file; copy these backups back by hand{rebuild}: {}",
+                failed.join(", ")
+            )));
+        }
+        if rebuilt && let Err(rebuild) = self.privileged("mkinitcpio", &["-P"]) {
+            return Err(error(format!(
+                "{cause}. The previous files are restored, but the initramfs images allow TRIM until sudo mkinitcpio -P succeeds: {rebuild}"
+            )));
+        }
+        Err(error(format!(
+            "{cause}; restored the previous boot configuration"
+        )))
     }
 
     pub fn setup_logind(&mut self) -> Result<()> {
@@ -873,7 +896,7 @@ impl Installer {
             return Ok(());
         }
         if !self.confirm_explicit(
-            "Configure ufw (deny incoming, allow outgoing and forwarded traffic, open DHCP/DNS on Wi-Fi for hotspot sharing)?",
+            "Configure ufw (deny incoming and forwarded traffic, allow outgoing, let Wi-Fi hotspot clients use DHCP, DNS and the internet connection)?",
         )? {
             self.note(format_args!(
                 "Firewall setup skipped. You can run 'sudo ufw enable' later."
@@ -883,7 +906,7 @@ impl Installer {
         for args in [
             ["ufw", "default", "deny", "incoming"].as_slice(),
             &["ufw", "default", "allow", "outgoing"],
-            &["ufw", "default", "allow", "routed"],
+            &["ufw", "default", "deny", "routed"],
             &["ufw", "allow", "in", "on", "lo"],
             &["ufw", "allow", "out", "on", "lo"],
         ] {
@@ -916,6 +939,21 @@ impl Installer {
                             ],
                         )?;
                     }
+                    self.checked_output(
+                        "sudo",
+                        &[
+                            "ufw",
+                            "route",
+                            "allow",
+                            "in",
+                            "on",
+                            &device,
+                            "from",
+                            "10.42.0.0/16",
+                            "comment",
+                            "Hype hotspot sharing",
+                        ],
+                    )?;
                 }
             }
         }
@@ -937,13 +975,13 @@ impl Installer {
                     "/etc/ufw/ufw.conf",
                 ],
             )?;
-            self.command("sudo", &["systemctl", "enable", "ufw.service"])?;
+            self.privileged("systemctl", &["enable", "ufw.service"])?;
             self.warn(format_args!(
                 "The kernel was updated, so ufw cannot start until you reboot. The firewall will turn on at the next boot."
             ));
             return Ok(());
         }
-        self.command("sudo", &["systemctl", "enable", "ufw.service"])?;
+        self.privileged("systemctl", &["enable", "ufw.service"])?;
         self.note(format_args!(
             "ufw enabled with desktop defaults. Current rules:"
         ));
@@ -979,9 +1017,8 @@ impl Installer {
             ));
         }
 
-        if let Err(cause) =
-            warp_result(self.output("sudo", &["systemctl", "enable", "--now", "warp-svc"]))
-        {
+        let (program, args) = self.as_root("systemctl", &["enable", "--now", "warp-svc"]);
+        if let Err(cause) = warp_result(self.output(program, &args)) {
             warn_warp(self, "Could not enable and start warp-svc", &cause);
             return Ok(());
         }
@@ -1071,8 +1108,8 @@ impl Installer {
         }
         self.write_system(destination, &contents, 0o644)?;
         let applied = self
-            .command("sudo", &["systemctl", "daemon-reload"])
-            .and_then(|()| self.command("sudo", &["systemctl", "try-restart", "warp-svc"]));
+            .privileged("systemctl", &["daemon-reload"])
+            .and_then(|()| self.privileged("systemctl", &["try-restart", "warp-svc"]));
         if applied.is_err() {
             let _ = self.remove_system(destination);
         }
@@ -1792,6 +1829,13 @@ impl Installer {
             .keep();
         let torrc_backup = self.backup_stealth_files(&backup)?;
 
+        let mut created = Vec::new();
+        for (path, _) in STEALTH_DIRECTORIES {
+            let path = self.system(path);
+            if !path_exists(&path)? {
+                created.push(path);
+            }
+        }
         let old_unit_enabled = self.system(OLD_UNIT).exists()
             && self.succeeded(
                 "systemctl",
@@ -1806,7 +1850,8 @@ impl Installer {
                 Ok(())
             });
         if let Err(cause) = install {
-            let rollback = self.restore_stealth_files(&backup, &torrc_backup, old_unit_enabled);
+            let rollback =
+                self.restore_stealth_files(&backup, &torrc_backup, &created, old_unit_enabled);
             return Err(error(match rollback {
                 Ok(()) => format!(
                     "Stealth installation failed; previous files restored from {}: {cause}",
@@ -1888,6 +1933,7 @@ impl Installer {
         &self,
         backup: &Path,
         torrc: &Path,
+        created: &[PathBuf],
         old_unit_enabled: bool,
     ) -> Result<()> {
         let mut errors = Vec::new();
@@ -1917,6 +1963,19 @@ impl Installer {
                 errors.push(format!("{path}: {cause}"));
             }
         }
+        for directory in created {
+            match fs::remove_dir(directory) {
+                Err(cause)
+                    if !matches!(
+                        cause.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+                    ) =>
+                {
+                    errors.push(format!("{}: {cause}", directory.display()));
+                }
+                _ => {}
+            }
+        }
         if let Err(cause) = self.command("systemctl", &["daemon-reload"]) {
             errors.push(cause.to_string());
         }
@@ -1940,9 +1999,9 @@ impl Installer {
         old_unit_enabled: bool,
     ) -> Result<()> {
         self.write_system(STEALTH_BINARY, binary, 0o755)?;
-        create_directory(&self.system("/etc/tor/torrc.d"), 0o755)?;
-        create_directory(&self.system("/etc/systemd/system/tor.service.d"), 0o755)?;
-        create_directory(&self.system("/etc/sudoers.d"), 0o750)?;
+        for (path, mode) in STEALTH_DIRECTORIES {
+            create_directory(&self.system(path), *mode)?;
+        }
         for (name, path, mode) in STEALTH_CONFIG {
             self.write_system(path, &fs::read(stage.join(name))?, *mode)?;
         }
