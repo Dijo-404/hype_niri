@@ -1,6 +1,6 @@
 use crate::{
     Installer, Result,
-    config::{cargo_jobs, path_arg},
+    config::{cargo_jobs_arg, path_arg},
     error,
 };
 use std::{os::unix::fs::symlink, path::Path};
@@ -65,14 +65,7 @@ impl Installer {
             ],
         )?;
         self.command("git", &["-C", repo, "checkout", "--detach", "FETCH_HEAD"])?;
-        let jobs = cargo_jobs(
-            &std::fs::read_to_string("/proc/meminfo").unwrap_or_default(),
-            std::thread::available_parallelism().map_or(2, usize::from),
-            std::env::var("CARGO_BUILD_JOBS")
-                .ok()
-                .and_then(|jobs| jobs.parse().ok()),
-        )
-        .map(|jobs| format!("--jobs={jobs}"));
+        let jobs = cargo_jobs_arg();
         let manifest = checkout.join("Cargo.toml");
         let mut args = vec!["build", "--release", "--locked"];
         args.extend(jobs.as_deref());
