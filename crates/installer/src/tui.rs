@@ -380,17 +380,17 @@ impl Screen {
             .div_ceil(1000) as u64)
     }
 
-    fn key(&self, wait: bool) -> Result<Option<KeyCode>> {
-        Ok(self.press(wait)?.map(|(code, _)| code))
+    fn key(&self, timeout: Option<Duration>) -> Result<Option<KeyCode>> {
+        Ok(self.press(timeout)?.map(|(code, _)| code))
     }
 
-    fn press(&self, wait: bool) -> Result<Option<(KeyCode, KeyModifiers)>> {
+    fn press(&self, timeout: Option<Duration>) -> Result<Option<(KeyCode, KeyModifiers)>> {
         let event = loop {
             self.check_interrupt()?;
-            if event::poll(POLL)? {
+            if event::poll(timeout.unwrap_or(POLL))? {
                 break event::read()?;
             }
-            if !wait {
+            if timeout.is_some() {
                 return Ok(None);
             }
         };
@@ -517,7 +517,7 @@ impl Ui {
             if let Err(cause) = self.draw(page) {
                 break Err(cause);
             }
-            match self.screen.press(true) {
+            match self.screen.press(None) {
                 Ok(Some((KeyCode::Enter, _))) if !answer.is_empty() => return Ok(answer),
                 Ok(Some((KeyCode::Esc, _))) => {
                     break Err(error("Installation stopped without a sudo password"));
@@ -551,7 +551,7 @@ impl Ui {
             .unwrap_or(0);
         loop {
             self.draw(view::Page::Actions { choices, selected })?;
-            match self.screen.key(true)? {
+            match self.screen.key(None)? {
                 Some(KeyCode::Tab | KeyCode::Down | KeyCode::Char('j')) => {
                     selected = (selected + 1) % choices.len();
                 }
@@ -577,7 +577,7 @@ impl Ui {
                 checked: &checked,
                 cursor,
             })?;
-            match self.screen.key(true)? {
+            match self.screen.key(None)? {
                 Some(KeyCode::Enter | KeyCode::Tab) => {
                     let selected = groups
                         .iter()
@@ -610,7 +610,7 @@ impl Ui {
                 return Ok(true);
             }
             self.draw(view::Page::Review { extras, seconds })?;
-            match self.screen.key(false)? {
+            match self.screen.key(Some(POLL))? {
                 Some(KeyCode::Enter | KeyCode::Char('y' | 'Y')) => return Ok(true),
                 Some(KeyCode::Esc | KeyCode::BackTab | KeyCode::Char('q' | 'n' | 'N')) => {
                     return Ok(false);
@@ -644,7 +644,7 @@ impl Ui {
             self.draw(view::Page::Progress(view::Prompt::Confirm(
                 question, yes, seconds,
             )))?;
-            match self.screen.key(false)? {
+            match self.screen.key(Some(POLL))? {
                 Some(KeyCode::Enter) => return Ok(yes),
                 Some(KeyCode::Char('y' | 'Y')) => return Ok(true),
                 Some(KeyCode::Esc | KeyCode::Char('n' | 'N')) => return Ok(false),
@@ -663,7 +663,7 @@ impl Ui {
         self.scroll = 0;
         loop {
             self.draw(view::Page::Progress(view::Prompt::Input(question, &answer)))?;
-            match self.screen.key(true)? {
+            match self.screen.key(None)? {
                 Some(KeyCode::Enter) => return Ok(answer),
                 Some(KeyCode::Esc) => return Err(error("Installation interrupted")),
                 Some(KeyCode::Char(c)) if answer.len() < 128 => answer.push(c),
@@ -683,7 +683,7 @@ impl Ui {
         self.scroll = 0;
         loop {
             self.draw(view::Page::Progress(view::Prompt::Finished(failed)))?;
-            match self.screen.key(true)? {
+            match self.screen.key(None)? {
                 Some(KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q')) => return Ok(false),
                 Some(KeyCode::Char('r')) if !failed => {
                     if self.confirm("Restart the system now?", false)? {
@@ -795,7 +795,7 @@ impl TuiRunner {
                 .clone_into(&mut ui.activity);
             ui.draw(view::Page::Progress(view::Prompt::Working))?;
             drop(ui);
-            self.0.borrow().screen.key(false)?;
+            self.0.borrow().screen.key(Some(POLL))?;
         }
     }
 
@@ -812,6 +812,7 @@ impl TuiRunner {
         mut read: impl FnMut(&mut Ui, bool) -> io::Result<()>,
     ) -> Result<ExitStatus> {
         let mut stopping = false;
+        let mut delay = Duration::from_millis(5);
         let result = (|| {
             loop {
                 let status = child.try_wait()?;
@@ -835,7 +836,8 @@ impl TuiRunner {
                     std::thread::sleep(POLL);
                     continue;
                 }
-                let key = self.0.borrow().screen.key(false);
+                let key = self.0.borrow().screen.key(Some(delay));
+                delay = (delay * 2).min(POLL);
                 match key {
                     Ok(Some(key)) => self.0.borrow_mut().navigate_log(key),
                     Ok(None) => {}
