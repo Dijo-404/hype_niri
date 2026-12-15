@@ -217,6 +217,30 @@ class RuntimeTests(RuntimeFixture):
             self.control("wallpaper", "ensure")
         self.assertLess(time.monotonic() - began, 1)
 
+    def test_stealth_changes_refresh_waybar_after_the_root_helper(self):
+        self.mock("pkexec", 'exec "$@"')
+        self.mock("stealth", 'printf "helper %s\\n" "$1" >> "$FIXTURE_LOG"')
+        self.mock(
+            "waybar",
+            'trap \'printf "refresh\\n" >> "$FIXTURE_LOG"; '
+            'touch "$FIXTURE_ROOT/refreshed"\' RTMIN+18\n'
+            'touch "$FIXTURE_ROOT/waybar.pid"\n'
+            "while :; do sleep 0.01; done",
+        )
+        self.isolated(
+            "waybar & bar=$!\n"
+            'wait_for "$FIXTURE_ROOT/waybar.pid"\n'
+            "control stealth status\n"
+            "control stealth start\n"
+            'wait_for "$FIXTURE_ROOT/refreshed"\n'
+            'kill "$bar"\n'
+            'wait "$bar" || :'
+        )
+        self.assertEqual(
+            self.log.read_text().splitlines(),
+            ["helper status", "helper manage-start", "refresh"],
+        )
+
     def test_waybar_keeps_single_instance_with_hotplug_capable_config(self):
         config = self.waybar_fixture()
         self.mock(

@@ -1,4 +1,4 @@
-use crate::{Result, err};
+use crate::{Result, err, runtime};
 use gtk::gio;
 use std::{ffi::OsStr, fs, path::Path};
 pub async fn run(args: &[String]) -> Result<()> {
@@ -7,12 +7,16 @@ pub async fn run(args: &[String]) -> Result<()> {
         [action] if matches!(action.as_str(), "start" | "stop" | "status") => action.as_str(),
         _ => return Err(err("Usage: hype-control stealth {start|stop|status}")),
     };
-    elevate(
+    let result = elevate(
         OsStr::new("pkexec"),
         Path::new("/usr/local/bin/stealth"),
         action,
     )
-    .await
+    .await;
+    if action != "status" {
+        let _ = runtime::signal_waybar(runtime::WAYBAR_STEALTH);
+    }
+    result
 }
 async fn elevate(pkexec: &OsStr, helper: &Path, action: &str) -> Result<()> {
     if !fs::metadata(helper).is_ok_and(|metadata| metadata.is_file()) {
