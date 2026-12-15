@@ -1,8 +1,7 @@
 [Unit]
 Description=Stealth (transparent Tor for host TCP and DNS)
-Wants=network-online.target
+Wants=NetworkManager.service network-online.target
 After=NetworkManager.service network-online.target
-Requires=NetworkManager.service
 
 [Service]
 Type=oneshot
