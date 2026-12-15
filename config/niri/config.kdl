@@ -201,7 +201,7 @@ window-rule {
 }
 
 window-rule {
-    match app-id="^dev[.]hype_niri[.]Control$"
+    match app-id="^dev[.]hype_niri[.]Control"
     open-floating true
     open-focused true
     border { off; }

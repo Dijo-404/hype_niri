@@ -62,8 +62,11 @@ fn application() -> Result<Option<gtk::Application>> {
         if let Some(application) = slot.borrow().as_ref() {
             return Ok(application.clone());
         }
+        let command = std::env::args_os()
+            .nth(1)
+            .and_then(|command| command.into_string().ok());
         let application = gtk::Application::new(
-            Some("dev.hype_niri.Control"),
+            Some(&application_id(command)),
             gio::ApplicationFlags::FLAGS_NONE,
         );
         application.register(None::<&gio::Cancellable>)?;
@@ -83,6 +86,14 @@ fn application() -> Result<Option<gtk::Application>> {
         return Ok(None);
     }
     Ok(Some(application))
+}
+
+// One name per command, so a hotkey toggles only its own dialog. niri's window rule matches the prefix.
+fn application_id(command: Option<String>) -> String {
+    command
+        .map(|command| format!("dev.hype_niri.Control.{}", command.replace('-', "_")))
+        .filter(|id| gio::Application::id_is_valid(id))
+        .unwrap_or_else(|| "dev.hype_niri.Control".into())
 }
 
 /// Takes the dialog slot before a caller prepares its data; false means an open dialog was toggled.
@@ -731,14 +742,14 @@ mod tests {
         glib::MainContext::default().block_on(search_password_qr_and_remote_toggle());
     }
 
-    fn control_name_owned() -> bool {
+    fn name_owned(name: &str) -> bool {
         let bus = gio::bus_get_sync(gio::BusType::Session, None::<&gio::Cancellable>).unwrap();
         bus.call_sync(
             Some("org.freedesktop.DBus"),
             "/org/freedesktop/DBus",
             "org.freedesktop.DBus",
             "NameHasOwner",
-            Some(&("dev.hype_niri.Control",).to_variant()),
+            Some(&(name,).to_variant()),
             Some(glib::VariantTy::new("(b)").unwrap()),
             gio::DBusCallFlags::NONE,
             -1,
@@ -751,7 +762,11 @@ mod tests {
     }
 
     async fn search_password_qr_and_remote_toggle() {
-        assert!(claim().unwrap() && control_name_owned());
+        assert!(claim().unwrap());
+        let name = APPLICATION
+            .with_borrow(|slot| slot.as_ref().unwrap().application_id())
+            .unwrap();
+        assert!(name_owned(&name));
         interact(|window| {
             let children = widgets(window.upcast_ref());
             let search = children
@@ -779,7 +794,7 @@ mod tests {
                 .unwrap(),
             Some(1)
         );
-        assert!(!control_name_owned());
+        assert!(!name_owned(&name));
         interact(|window| {
             use gtk::gdk::{Key, ModifierType};
             for key in [Key::n, Key::p, Key::n, Key::y] {
@@ -933,6 +948,17 @@ mod tests {
             }))
             .unwrap();
         assert_eq!(result, Some(0));
+    }
+
+    #[test]
+    fn each_command_toggles_only_its_own_dialog() {
+        assert_eq!(
+            application_id(Some("power-menu".into())),
+            "dev.hype_niri.Control.power_menu"
+        );
+        for command in [None, Some("dialog::tests".into()), Some(String::new())] {
+            assert_eq!(application_id(command), "dev.hype_niri.Control");
+        }
     }
     #[test]
     fn app_search_ranks_names_and_matches_desktop_metadata() {
