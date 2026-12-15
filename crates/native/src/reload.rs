@@ -192,14 +192,15 @@ async fn ready(deadline: Instant, mut check: impl AsyncFnMut() -> Result<bool>) 
 
 async fn restart(name: &str) -> Result<bool> {
     let deadline = Instant::now() + DEADLINE;
-    let exe = env::current_exe()?;
+    let exe = env::current_exe().context("/proc/self/exe")?;
     match name {
         "bar" => {
             stop(Target::Name("waybar"), libc::SIGTERM)?;
             let mut start = Command::new(&exe)
                 .arg("start-waybar")
                 .stdin(Stdio::null())
-                .spawn()?;
+                .spawn()
+                .context(exe.display())?;
             ready(deadline, async || {
                 healthy(&mut start)?;
                 Ok(layers_present("waybar").unwrap_or(false))
@@ -282,7 +283,8 @@ async fn restart(name: &str) -> Result<bool> {
             let mut start = Command::new(&exe)
                 .arg("start-idle")
                 .stdin(Stdio::null())
-                .spawn()?;
+                .spawn()
+                .context(exe.display())?;
             ready(deadline, async || {
                 if watchers::unit_active("hypridle.service") || running(Target::Name("hypridle")) {
                     return Ok(true);
@@ -312,7 +314,7 @@ async fn reload() -> Result<()> {
     let Some(_lock) = runtime::lock("hype-reload.lock", Duration::ZERO)? else {
         return Ok(());
     };
-    let exe = env::current_exe()?;
+    let exe = env::current_exe().context("/proc/self/exe")?;
     let components = plan(
         &runtime::home()?.join(".config/scripts"),
         &helpers::tray_applets(),

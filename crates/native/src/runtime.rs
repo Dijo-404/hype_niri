@@ -29,6 +29,9 @@ pub fn config_dir() -> PathBuf {
 pub fn state_dir() -> PathBuf {
     xdg_dir(std::env::var_os("XDG_STATE_HOME"), ".local/state")
 }
+pub fn cache_dir() -> PathBuf {
+    xdg_dir(std::env::var_os("XDG_CACHE_HOME"), ".cache")
+}
 fn xdg_dir(value: Option<OsString>, fallback: &str) -> PathBuf {
     value
         .map(PathBuf::from)
@@ -39,7 +42,10 @@ pub fn uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
-pub(crate) struct Process(OwnedFd);
+pub(crate) struct Process {
+    fd: OwnedFd,
+    pub(crate) pid: u32,
+}
 
 impl Process {
     pub(crate) fn open(pid: u32) -> std::io::Result<Option<Self>> {
@@ -48,7 +54,10 @@ impl Process {
         }
         let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
         if fd >= 0 {
-            return Ok(Some(Self(unsafe { OwnedFd::from_raw_fd(fd as i32) })));
+            return Ok(Some(Self {
+                fd: unsafe { OwnedFd::from_raw_fd(fd as i32) },
+                pid,
+            }));
         }
         let error = std::io::Error::last_os_error();
         if error.raw_os_error() == Some(libc::ESRCH) {
@@ -70,7 +79,7 @@ impl Process {
         let sent = unsafe {
             libc::syscall(
                 libc::SYS_pidfd_send_signal,
-                self.0.as_raw_fd(),
+                self.fd.as_raw_fd(),
                 signal,
                 std::ptr::null::<libc::siginfo_t>(),
                 0,
@@ -88,7 +97,7 @@ impl Process {
 
     pub(crate) fn exited(&self) -> std::io::Result<bool> {
         let mut poll = libc::pollfd {
-            fd: self.0.as_raw_fd(),
+            fd: self.fd.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         };
@@ -135,11 +144,13 @@ fn fallback_dir(path: &Path) -> Result<PathBuf> {
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)
         .context(path.display())?;
-    let metadata = directory.metadata()?;
+    let metadata = directory.metadata().context(path.display())?;
     if metadata.uid() != uid() {
         return Err(err("Runtime directory owner changed"));
     }
-    directory.set_permissions(fs::Permissions::from_mode(0o700))?;
+    directory
+        .set_permissions(fs::Permissions::from_mode(0o700))
+        .context(path.display())?;
     Ok(path.into())
 }
 pub struct Lock(File);
@@ -158,7 +169,8 @@ fn lock_file(name: &str) -> Result<File> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(&path)
         .context(path.display())?;
-    if file.metadata()?.uid() != uid() || !file.metadata()?.is_file() {
+    let metadata = file.metadata().context(path.display())?;
+    if metadata.uid() != uid() || !metadata.is_file() {
         return Err(err("Unsafe lock file"));
     }
     Ok(file)
@@ -228,9 +240,10 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     fs::create_dir_all(parent).context(parent.display())?;
     let mut temp = tempfile::NamedTempFile::new_in(parent).context(parent.display())?;
     temp.as_file()
-        .set_permissions(fs::Permissions::from_mode(0o600))?;
-    temp.write_all(data)?;
-    temp.as_file().sync_all()?;
+        .set_permissions(fs::Permissions::from_mode(0o600))
+        .context(path.display())?;
+    temp.write_all(data).context(path.display())?;
+    temp.as_file().sync_all().context(path.display())?;
     temp.persist(path)
         .map_err(|error| error.error)
         .context(path.display())?;
@@ -392,6 +405,10 @@ mod tests {
             xdg_dir(Some("/custom/config".into()), ".config"),
             Path::new("/custom/config")
         );
+        let cache = std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute());
+        assert_eq!(cache_dir(), cache.unwrap_or_else(|| home.join(".cache")));
     }
     #[test]
     fn locks_are_exclusive_until_released() {
@@ -401,7 +418,7 @@ mod tests {
         let second = File::open(&path).unwrap();
         assert!(acquired(&first).unwrap());
         assert!(!acquired(&second).unwrap());
-        drop(first);
+        first.unlock().unwrap();
         assert!(acquired(&second).unwrap());
     }
     #[test]
@@ -421,7 +438,7 @@ mod tests {
         let gave_up = context.block_on(acquired_within(&second, Duration::from_millis(200)));
         assert!(!gave_up.unwrap());
         assert!(ticked.get());
-        drop(first);
+        first.unlock().unwrap();
         assert!(
             context
                 .block_on(acquired_within(&second, Duration::ZERO))
@@ -435,6 +452,22 @@ mod tests {
         assert!(process.kill().unwrap());
         child.wait().unwrap();
         assert!(!process.terminate().unwrap());
+    }
+    #[test]
+    fn processes_drop_a_pid_that_fails_the_recheck() {
+        let me = std::process::id() as i32;
+        let calls = std::cell::Cell::new(0);
+        assert!(
+            processes(|pid| pid == me && {
+                calls.set(calls.get() + 1);
+                calls.get() == 1
+            })
+            .is_empty()
+        );
+        assert_eq!(calls.get(), 2);
+        let found = processes(|pid| pid == me);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].pid, me as u32);
     }
     #[test]
     fn waybar_signals_match_the_bar_config() {
@@ -456,6 +489,17 @@ mod tests {
         let missing = Path::new("/proc/hype-missing/state");
         let error = atomic_write(missing, b"").unwrap_err().to_string();
         assert!(error.starts_with("/proc/hype-missing: "), "{error}");
+        let temp = tempfile::tempdir().unwrap();
+        let exe = temp.path().join("missing-binary");
+        let error = Command::new(&exe)
+            .spawn()
+            .context(exe.display())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with(&format!("{}: ", exe.display())),
+            "{error}"
+        );
     }
     #[test]
     fn fallback_rejects_links_and_repairs_permissions() {

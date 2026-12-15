@@ -25,12 +25,12 @@ pub(crate) fn ready(kind: Watcher) -> Result<()> {
         return Ok(());
     };
     let address = if let Some(name) = address.as_encoded_bytes().strip_prefix(b"@") {
-        SocketAddr::from_abstract_name(name)?
+        SocketAddr::from_abstract_name(name)
     } else {
-        SocketAddr::from_pathname(address)?
+        SocketAddr::from_pathname(address)
     };
-    UnixDatagram::unbound()?
-        .send_to_addr(b"READY=1", &address)
+    address
+        .and_then(|address| UnixDatagram::unbound()?.send_to_addr(b"READY=1", &address))
         .context("NOTIFY_SOCKET")?;
     // The service can reach readiness on a later systemd restart as well as the initial start.
     std::thread::spawn(move || {

@@ -161,7 +161,9 @@ fn app_with_theme(name: &str) -> Command {
 }
 
 fn load_blueman_module(command: &mut Command) -> Result<()> {
-    let module = env::current_exe()?.with_file_name("libhype_blueman_keys.so");
+    let module = env::current_exe()
+        .context("/proc/self/exe")?
+        .with_file_name("libhype_blueman_keys.so");
     if module.is_file() {
         let mut modules = env::var_os("GTK3_MODULES").unwrap_or_default();
         if !modules.is_empty() {

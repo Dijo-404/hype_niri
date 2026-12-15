@@ -567,7 +567,6 @@ pub async fn watch_sleep() -> Result<()> {
                     }
                 }
             }
-            // A held display lock must not delay the next PrepareForSleep.
             glib::MainContext::default().spawn_local(async {
                 if let Err(error) = copilot_display("resume", None).await {
                     eprintln!("{error}");

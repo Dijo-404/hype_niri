@@ -16,6 +16,9 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub fn err(message: impl Into<String>) -> Box<dyn std::error::Error> {
     std::io::Error::other(message.into()).into()
 }
+// GLib deadlocks when two threads register or initialize GObject types at the same time.
+#[cfg(test)]
+pub(crate) static GIO_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub trait Context<T> {
     fn context(self, what: impl std::fmt::Display) -> std::io::Result<T>;
 }

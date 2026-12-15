@@ -2,6 +2,7 @@
 """Check native monitor and sleep commands against isolated desktop services."""
 
 import concurrent.futures
+import fcntl
 import json
 import select
 import shutil
@@ -112,6 +113,37 @@ class MonitorTests(RuntimeFixture):
             [json.loads(line)["class"] for line in result.stdout.splitlines()],
             ["activated", "activated"],
         )
+
+    def test_sleep_watcher_locks_while_resume_waits_for_the_display_lock(self):
+        self.mock(
+            "hyprlock",
+            'touch "$FIXTURE_ROOT/locker-started" "$FIXTURE_ROOT/locked"\n'
+            "while :; do sleep 0.05; done",
+        )
+        with (self.runtime / "hype-copilot-displays.lock").open("w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+                running = executor.submit(
+                    self.isolated,
+                    '"${HYPE_CONTROL_FIXTURE%/*}/hype-status" prepare-sleep --watch & watcher=$!\n'
+                    'until [[ -e "$FIXTURE_ROOT/slept" ]]; do sleep 0.01; done\n'
+                    'kill "$watcher"\n'
+                    'wait "$watcher" || :',
+                )
+                what, delay = self.bus.inhibitors.get(timeout=3)
+                self.addCleanup(delay.close)
+                self.assertEqual(what, "sleep")
+                delay.settimeout(3)
+                self.bus.prepare_for_sleep(False)
+                self.bus.prepare_for_sleep(True)
+                self.assertEqual(delay.recv(1), b"")
+                self.assertTrue((self.root / "locker-started").exists())
+                self.assertEqual(
+                    self.niri_requests.get(timeout=3),
+                    {"Action": {"PowerOffMonitors": {}}},
+                )
+                (self.root / "slept").touch()
+                running.result(timeout=5)
 
 
 class CaffeineTests(RuntimeFixture):

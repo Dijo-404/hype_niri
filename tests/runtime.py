@@ -126,7 +126,16 @@ class RuntimeTests(RuntimeFixture):
                 '[[ ! -e "$XDG_RUNTIME_DIR/caffeine_pid" ]]\n'
                 'wait "$holder" || :\n'
                 "control caffeine status\n"
-                '[[ -e "$checked" ]]',
+                '[[ -e "$checked" ]]\n'
+                'ready="$XDG_RUNTIME_DIR/caffeine-ready.later"\n'
+                'systemd-inhibit --what=idle --who="Caffeine Mode" '
+                '--why="User requested stay awake" --mode=block -- bash '
+                '"$HOME/.config/scripts/caffeine-control.sh" hold "$ready" &\n'
+                "holder=$!\n"
+                'wait_for "$ready"\n'
+                "control caffeine status\n"
+                'kill "$holder"\n'
+                'wait "$holder" || :',
             )
             kind, reader = self.bus.inhibitors.get(timeout=3)
             with reader:
@@ -136,7 +145,7 @@ class RuntimeTests(RuntimeFixture):
             result = running.result(timeout=4)
         self.assertEqual(
             [json.loads(line)["class"] for line in result.stdout.splitlines()],
-            ["activated", "activated", "deactivated", "deactivated"],
+            ["activated", "activated", "deactivated", "deactivated", "deactivated"],
         )
 
     def test_status_binary_reports_and_stops_holder_started_by_hype_control(self):

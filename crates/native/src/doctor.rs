@@ -1,4 +1,4 @@
-use crate::{Result, runtime, scope};
+use crate::{Context, Result, runtime, scope};
 use gtk::glib;
 use std::{
     collections::HashSet,
@@ -105,7 +105,9 @@ pub fn run() -> Result<()> {
         println!("\nniri does not run as niri.service; skipped the stray process check");
         return Ok(());
     };
-    let members: Vec<(u32, String)> = fs::read_to_string(cgroup_dir(&cgroup).join("cgroup.procs"))?
+    let procs = cgroup_dir(&cgroup).join("cgroup.procs");
+    let members: Vec<(u32, String)> = fs::read_to_string(&procs)
+        .context(procs.display())?
         .lines()
         .filter_map(|pid| {
             let pid = pid.parse().ok()?;

@@ -113,15 +113,15 @@ fn ready_path(dir: &Path, token: &str) -> PathBuf {
     dir.join(format!("caffeine-ready.{token}"))
 }
 
-fn legacy_holders(dir: &Path) -> Vec<(u32, PathBuf)> {
+fn legacy_holders(dir: &Path) -> Vec<runtime::Process> {
     let checked = dir.join("caffeine-legacy-checked");
     if checked.exists() {
         return Vec::new();
     }
     // An earlier build could erase the PID file while the legacy inhibitor remained open.
-    let holders: Vec<_> = runtime::named_processes("systemd-inhibit")
-        .filter_map(|pid| Some((pid as u32, legacy_holder(pid as u32, dir)?)))
-        .collect();
+    let holders = runtime::processes(|pid| {
+        runtime::matches_process(pid, "systemd-inhibit") && legacy_holder(pid as u32, dir).is_some()
+    });
     if holders.is_empty() {
         let _ = runtime::atomic_write(&checked, b"");
     }
@@ -161,11 +161,6 @@ fn running_holder(proc: &Path) -> Option<Holder> {
 fn holder_matches(holder: &Holder) -> bool {
     running_holder(&Path::new("/proc").join(holder.pid.to_string())).as_ref() == Some(holder)
 }
-fn running_holders() -> Vec<Holder> {
-    runtime::pids()
-        .filter_map(|pid| running_holder(&Path::new("/proc").join(pid.to_string())))
-        .collect()
-}
 fn acquired(dir: &Path, holder: &Holder) -> bool {
     holder_matches(holder)
         && fs::read(ready_path(dir, &holder.token))
@@ -175,15 +170,6 @@ fn acquired(dir: &Path, holder: &Holder) -> bool {
             == Some(holder)
 }
 
-// Open the process handle before checking identity, then signal that exact process.
-fn signal_holder(holder: &Holder) -> Result<()> {
-    if let Some(process) = runtime::Process::open(holder.pid)?
-        && holder_matches(holder)
-    {
-        process.terminate()?;
-    }
-    Ok(())
-}
 fn remove(path: impl AsRef<Path>) {
     let _ = fs::remove_file(path);
 }
@@ -196,8 +182,10 @@ async fn released(timeout: Duration) -> Result<bool> {
 
 async fn stop(dir: &Path) -> Result<()> {
     if !released(Duration::ZERO).await? {
-        for holder in running_holders() {
-            signal_holder(&holder)?;
+        for process in runtime::processes(|pid| {
+            running_holder(&Path::new("/proc").join(pid.to_string())).is_some()
+        }) {
+            process.terminate()?;
         }
         if !released(Duration::from_secs(3)).await? {
             return Err(err("Caffeine holder did not release its inhibitor"));
@@ -208,18 +196,14 @@ async fn stop(dir: &Path) -> Result<()> {
     {
         remove(ready_path(dir, &holder.token));
     }
-    for (pid, readiness) in legacy_holders(dir) {
-        if let Some(process) = runtime::Process::open(pid)?
-            && legacy_holder(pid, dir).as_ref() == Some(&readiness)
-        {
-            process.terminate()?;
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while !process.exited()? {
-                if Instant::now() >= deadline {
-                    return Err(err("Legacy Caffeine holder did not release its inhibitor"));
-                }
-                glib::timeout_future(Duration::from_millis(20)).await;
+    for process in legacy_holders(dir) {
+        process.terminate()?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !process.exited()? {
+            if Instant::now() >= deadline {
+                return Err(err("Legacy Caffeine holder did not release its inhibitor"));
             }
+            glib::timeout_future(Duration::from_millis(20)).await;
         }
     }
     remove(dir.join("caffeine_pid"));
@@ -231,7 +215,7 @@ async fn start(dir: &Path) -> Result<()> {
     stop(dir).await?;
     let token = format!("{}-{:016x}", std::process::id(), rand::random::<u64>());
     let ready = ready_path(dir, &token);
-    let holder = holder_binary(&std::env::current_exe()?);
+    let holder = holder_binary(&std::env::current_exe().context("/proc/self/exe")?);
     let mut child = Command::new(&holder)
         .args(["caffeine", "hold", &token])
         .stdin(Stdio::null())
@@ -394,9 +378,10 @@ pub async fn run(args: &[String]) -> Result<()> {
                 == Some(holder.token.as_str())
                 && acquired(&dir, holder)
         })
-        || legacy_holders(&dir)
-            .iter()
-            .any(|(_, ready)| fs::metadata(ready).is_ok_and(|m| m.is_file() && m.len() > 0));
+        || legacy_holders(&dir).iter().any(|holder| {
+            legacy_holder(holder.pid, &dir)
+                .is_some_and(|ready| fs::metadata(ready).is_ok_and(|m| m.is_file() && m.len() > 0))
+        });
     if action == "toggle" {
         if active {
             stop(&dir).await?;
@@ -482,11 +467,22 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("hype-status");
         fs::copy("/usr/bin/yes", &exe).unwrap();
-        let mut child = Command::new(&exe)
-            .args(["caffeine", "hold", "tok-1"])
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut tries = 0;
+        let mut child = loop {
+            match Command::new(&exe)
+                .args(["caffeine", "hold", "tok-1"])
+                .stdout(Stdio::null())
+                .spawn()
+            {
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 100 =>
+                {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                spawned => break spawned.unwrap(),
+            }
+        };
         let holder = Holder {
             pid: child.id(),
             start: runtime::start_time(child.id()).unwrap(),
@@ -513,6 +509,9 @@ mod tests {
             os::{fd::AsRawFd, unix::net::UnixStream},
             rc::Rc,
         };
+        let _gio = crate::GIO_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let context = glib::MainContext::new();
         context.with_thread_default(|| context.block_on(async {
             let server = gio::DBusServer::new_sync("unix:tmpdir=/tmp", gio::DBusServerFlags::AUTHENTICATION_ALLOW_ANONYMOUS, &gio::dbus_generate_guid(), None, None::<&gio::Cancellable>).unwrap();
