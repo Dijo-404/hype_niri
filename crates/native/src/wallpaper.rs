@@ -197,6 +197,9 @@ fn daemon_ready() -> Result<bool> {
         _ => Err(err("awww returned an invalid readiness response")),
     }
 }
+pub(crate) fn daemon_answers(timeout: Duration) -> bool {
+    request_at(&socket_path(), RequestSend::Ping, timeout).is_ok()
+}
 async fn ensure_daemon() -> Result<bool> {
     let mut child = match daemon_ready() {
         Ok(true) => return Ok(false),

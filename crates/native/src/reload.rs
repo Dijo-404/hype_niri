@@ -1,10 +1,12 @@
-use crate::{Result, bus, display, err, helpers, ipc, notify, runtime, scope, wallpaper, watchers};
+use crate::{
+    Context, Result, bus, display, err, helpers, ipc, notify, runtime, scope, wallpaper, watchers,
+};
 use gtk::{glib, prelude::*};
 use serde_json::{Value, json};
 use std::{
     env, fs,
     io::{BufRead, BufReader, Write},
-    os::unix::{ffi::OsStrExt, fs::MetadataExt, process::CommandExt},
+    os::unix::{fs::MetadataExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::mpsc,
@@ -12,10 +14,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-const DEADLINE: Duration = Duration::from_secs(10);
+pub(crate) const DEADLINE: Duration = Duration::from_secs(10);
 const SHOWN_WAIT: Duration = Duration::from_millis(1800);
-const SPLASH_LIMIT: Duration = Duration::from_secs(15);
+const SPLASH_LIMIT: Duration = Duration::from_secs(DEADLINE.as_secs() + 5);
 const STOP_WAIT: Duration = Duration::from_secs(2);
+const PING_WAIT: Duration = Duration::from_millis(500);
 const POLL: Duration = Duration::from_millis(75);
 const POLKIT: &str = "/usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1";
 
@@ -83,14 +86,6 @@ enum Target<'a> {
     Exe(&'a Path),
 }
 
-fn same_session(environ: &[u8], display: &[u8]) -> bool {
-    environ
-        .split(|byte| *byte == 0)
-        .find_map(|entry| entry.strip_prefix(b"WAYLAND_DISPLAY="))
-        .unwrap_or_default()
-        == display
-}
-
 fn matches(target: Target, pid: i32) -> bool {
     let proc = PathBuf::from(format!("/proc/{pid}"));
     let found = match target {
@@ -101,38 +96,11 @@ fn matches(target: Target, pid: i32) -> bool {
                     .is_ok_and(|running| runtime::same_exe(&running, exe))
         }
     };
-    found
-        && fs::read(proc.join("environ")).is_ok_and(|environ| {
-            same_session(
-                &environ,
-                env::var_os("WAYLAND_DISPLAY")
-                    .unwrap_or_default()
-                    .as_bytes(),
-            )
-        })
+    found && runtime::same_session(pid)
 }
 
-fn pids(target: Target) -> Vec<i32> {
-    fs::read_dir("/proc")
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
-        .filter(|pid| matches(target, *pid))
-        .collect()
-}
-
-fn open(target: Target) -> Result<Vec<runtime::Process>> {
-    let mut processes = Vec::new();
-    for pid in pids(target) {
-        // Recheck after opening the pidfd so PID reuse cannot signal another process.
-        if let Some(process) = runtime::Process::open(pid as u32)?
-            && matches(target, pid)
-        {
-            processes.push(process);
-        }
-    }
-    Ok(processes)
+fn running(target: Target) -> bool {
+    runtime::pids().any(|pid| matches(target, pid))
 }
 
 fn exited(processes: &[runtime::Process]) -> bool {
@@ -142,7 +110,7 @@ fn exited(processes: &[runtime::Process]) -> bool {
 }
 
 fn stop(target: Target, signal: i32) -> Result<()> {
-    let processes = open(target)?;
+    let processes = runtime::processes(|pid| matches(target, pid));
     for process in &processes {
         process.signal(signal)?;
     }
@@ -231,21 +199,24 @@ async fn restart(name: &str) -> Result<bool> {
     let exe = env::current_exe()?;
     match name {
         "bar" => {
-            let old = open(Target::Name("waybar"))?;
+            stop(Target::Name("waybar"), libc::SIGTERM)?;
             let mut start = Command::new(&exe)
-                .args(["start-waybar", "--restart"])
+                .arg("start-waybar")
                 .stdin(Stdio::null())
                 .spawn()?;
             ready(deadline, async || {
                 healthy(&mut start)?;
-                Ok(exited(&old) && layers_present("waybar").unwrap_or(false))
+                Ok(layers_present("waybar").unwrap_or(false))
             })
             .await
         }
         "notch" => {
             let notch = runtime::home()?.join(".config/scripts/hype-notch");
             stop(Target::Name("hype-notch"), libc::SIGUSR1)?;
-            let mut start = Command::new(&notch).stdin(Stdio::null()).spawn()?;
+            let mut start = Command::new(&notch)
+                .stdin(Stdio::null())
+                .spawn()
+                .context(notch.display())?;
             ready(deadline, async || {
                 healthy(&mut start)?;
                 Ok(layers_present("hype-notch").unwrap_or(false))
@@ -253,18 +224,24 @@ async fn restart(name: &str) -> Result<bool> {
             .await
         }
         "wallpaper" => {
-            stop(Target::Name("awww-daemon"), libc::SIGTERM)?;
+            if !wallpaper::daemon_answers(PING_WAIT) {
+                stop(Target::Name("awww-daemon"), libc::SIGTERM)?;
+            }
             wallpaper::run("wallpaper", &["init".into()]).await?;
-            Ok(!pids(Target::Name("awww-daemon")).is_empty() || !wallpaper::configured())
+            Ok(running(Target::Name("awww-daemon")) || !wallpaper::configured())
         }
         "notifications" => {
-            if pids(Target::Name("mako")).is_empty() {
-                let mako = Command::new("mako").stdin(Stdio::null()).spawn()?;
+            if !running(Target::Name("mako")) {
+                let mako = Command::new("mako")
+                    .stdin(Stdio::null())
+                    .spawn()
+                    .context("mako")?;
                 scope::adopt_in(mako.id(), "mako", scope::Slice::Session).await;
             } else if !Command::new("makoctl")
                 .arg("reload")
                 .stdin(Stdio::null())
-                .status()?
+                .status()
+                .context("makoctl")?
                 .success()
             {
                 return Ok(false);
@@ -277,7 +254,7 @@ async fn restart(name: &str) -> Result<bool> {
             .await
         }
         "tray" => {
-            let applets: Vec<_> = helpers::tray_applets()?
+            let applets: Vec<_> = helpers::tray_applets()
                 .into_iter()
                 .map(|(applet, _)| applet)
                 .filter(|applet| installed(Path::new(applet)))
@@ -290,10 +267,11 @@ async fn restart(name: &str) -> Result<bool> {
                 )?);
             }
             helpers::start_tray_applets().await?;
+            // start_tray_applets keeps one applet per user, so another session's copy counts.
             ready(deadline, async || {
                 Ok(applets
                     .iter()
-                    .all(|applet| !pids(Target::Name(applet)).is_empty()))
+                    .all(|applet| runtime::named_processes(applet).next().is_some()))
             })
             .await
         }
@@ -303,7 +281,7 @@ async fn restart(name: &str) -> Result<bool> {
                     .status
                     .success());
             }
-            if !pids(Target::Name("hypridle")).is_empty() {
+            if running(Target::Name("hypridle")) {
                 return Ok(true);
             }
             let mut start = Command::new(&exe)
@@ -311,7 +289,7 @@ async fn restart(name: &str) -> Result<bool> {
                 .stdin(Stdio::null())
                 .spawn()?;
             ready(deadline, async || {
-                if unit_active("hypridle.service") || !pids(Target::Name("hypridle")).is_empty() {
+                if unit_active("hypridle.service") || running(Target::Name("hypridle")) {
                     return Ok(true);
                 }
                 healthy(&mut start)?;
@@ -321,8 +299,11 @@ async fn restart(name: &str) -> Result<bool> {
         }
         "watchers" => watchers::restart().map(|()| true),
         "polkit" => {
-            if pids(Target::Exe(Path::new(POLKIT))).is_empty() {
-                let agent = Command::new(POLKIT).stdin(Stdio::null()).spawn()?;
+            if !running(Target::Exe(Path::new(POLKIT))) {
+                let agent = Command::new(POLKIT)
+                    .stdin(Stdio::null())
+                    .spawn()
+                    .context(POLKIT)?;
                 scope::adopt_in(agent.id(), "polkit-agent", scope::Slice::Session).await;
             }
             Ok(true)
@@ -339,7 +320,7 @@ async fn reload() -> Result<()> {
     let exe = env::current_exe()?;
     let components = plan(
         &runtime::home()?.join(".config/scripts"),
-        &helpers::tray_applets()?,
+        &helpers::tray_applets(),
         installed,
     );
     let began = Instant::now();
@@ -367,7 +348,7 @@ async fn reload() -> Result<()> {
     if let Err(error) = ipc::action(json!({"LoadConfigFile": {}})) {
         eprintln!("Could not reload the Niri configuration: {error}");
     }
-    let deadline = Instant::now() + DEADLINE;
+    let deadline = began + DEADLINE;
     let mut running: Vec<_> = components
         .iter()
         .map(|name| {
@@ -435,6 +416,14 @@ async fn reload() -> Result<()> {
 }
 
 pub async fn run(args: &[String]) -> Result<()> {
+    if ["WAYLAND_DISPLAY", "NIRI_SOCKET"]
+        .into_iter()
+        .any(|name| env::var_os(name).is_none_or(|value| value.is_empty()))
+    {
+        return Err(err(
+            "reload-desktop needs WAYLAND_DISPLAY and NIRI_SOCKET from the Niri session",
+        ));
+    }
     match args {
         [] => reload().await,
         [name] if restart(name).await? => Ok(()),
@@ -508,11 +497,6 @@ mod tests {
             Path::new("/home/user/.config/scripts/hype-notch-old"),
             notch
         ));
-        let environ = b"HOME=/home/user\0WAYLAND_DISPLAY=wayland-1\0";
-        assert!(same_session(environ, b"wayland-1"));
-        assert!(!same_session(environ, b"wayland-2"));
-        assert!(!same_session(b"HOME=/home/user\0", b"wayland-1"));
-        assert!(same_session(b"HOME=/home/user\0", b""));
     }
 
     #[test]

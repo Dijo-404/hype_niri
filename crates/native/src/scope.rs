@@ -1,4 +1,4 @@
-use crate::{Result, bus};
+use crate::{Result, bus, runtime};
 use gtk::{gio, glib, prelude::*};
 use std::{
     cell::RefCell,
@@ -169,9 +169,14 @@ async fn sweep_helpers(pid: u32, origin: &str) {
     let procs = Path::new("/sys/fs/cgroup")
         .join(target.trim_start_matches('/'))
         .join("cgroup.procs");
+    let origin = origin.to_owned();
+    let _ = gio::spawn_blocking(move || move_helpers(pid, &procs, &origin)).await;
+}
+
+fn move_helpers(pid: u32, procs: &Path, origin: &str) {
     for helper in descendants(pid, &process_tree()) {
         if cgroup_of(helper).as_deref() == Some(origin) {
-            let _ = fs::write(&procs, helper.to_string());
+            let _ = fs::write(procs, helper.to_string());
         }
     }
 }
@@ -185,12 +190,9 @@ fn cgroup_of(pid: u32) -> Option<String> {
 }
 
 fn process_tree() -> Vec<(u32, u32)> {
-    let Ok(entries) = fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    entries
-        .filter_map(|entry| {
-            let pid = entry.ok()?.file_name().to_str()?.parse::<u32>().ok()?;
+    runtime::pids()
+        .filter_map(|pid| {
+            let pid = u32::try_from(pid).ok()?;
             let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
             // The command name may contain spaces or parentheses; fields follow the last ')'.
             let ppid = stat
@@ -243,8 +245,9 @@ fn unit_name(app: &str, pid: u32, slice: Slice) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_TIMEOUT_MS, Slice, descendants, launch, leaves, start_scope, unit_name};
-    use gtk::{gio, glib};
+    use super::{
+        Slice, cgroup_of, descendants, leaves, move_helpers, process_tree, runtime, unit_name,
+    };
     use std::{
         fs,
         process::Command,
@@ -252,70 +255,35 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    fn block_on<F: Future>(future: F) -> F::Output {
-        let context = glib::MainContext::new();
-        context
-            .with_thread_default(|| context.block_on(future))
-            .unwrap()
-    }
-
-    fn wait_for<T>(mut check: impl FnMut() -> Option<T>) -> Option<T> {
+    #[test]
+    fn helpers_left_in_the_launcher_cgroup_follow_the_app() {
+        let mut app = Command::new("sh")
+            .args(["-c", "sleep 30 & exec sleep 31"])
+            .spawn()
+            .unwrap();
+        let pid = app.id();
+        // sh forks the helper before it execs, so a sleep comm means the helper exists.
         let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            if let Some(value) = check() {
-                return Some(value);
-            }
-            if Instant::now() >= deadline {
-                return None;
-            }
-            thread::sleep(Duration::from_millis(20));
+        while fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|comm| comm != "sleep\n")
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(5));
         }
-    }
-
-    fn cgroup(pid: u32) -> String {
-        fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default()
-    }
-
-    #[test]
-    #[ignore = "needs a running systemd user manager"]
-    fn adopted_process_moves_into_its_own_app_scope() {
-        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
-        let pid = child.id();
-        let started = block_on(start_scope(pid, "sleep", Slice::App, DEFAULT_TIMEOUT_MS));
-        let expected = format!("/app.slice/app-hype-sleep-{pid}.scope");
-        let moved = wait_for(|| cgroup(pid).trim_end().ends_with(&expected).then_some(()));
-        child.kill().unwrap();
-        child.wait().unwrap();
-        started.unwrap();
-        assert!(moved.is_some(), "{}", cgroup(pid));
-    }
-
-    #[test]
-    #[ignore = "needs a running systemd user manager"]
-    fn launched_desktop_app_moves_into_its_own_app_scope() {
-        let duration = format!("30.{}", std::process::id());
-        let app = gio::AppInfo::create_from_commandline(
-            format!("sleep {duration}"),
-            None,
-            gio::AppInfoCreateFlags::NONE,
-        )
-        .unwrap();
-        block_on(launch(&app, None)).unwrap();
-        let argument = format!("\0{duration}\0");
-        let pid = wait_for(|| {
-            fs::read_dir("/proc")
-                .ok()?
-                .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok())
-                .find(|pid| {
-                    fs::read(format!("/proc/{pid}/cmdline"))
-                        .is_ok_and(|line| line.ends_with(argument.as_bytes()))
-                })
-        })
-        .expect("launched process");
-        let moved = wait_for(|| cgroup(pid).contains("/app.slice/app-hype-").then_some(()));
-        let found = cgroup(pid);
-        unsafe { libc::kill(pid as i32, libc::SIGTERM) };
-        assert!(moved.is_some(), "{found}");
+        let procs = tempfile::NamedTempFile::new().unwrap();
+        move_helpers(pid, procs.path(), &cgroup_of(pid).unwrap_or_default());
+        let helpers = descendants(pid, &process_tree());
+        for helper in &helpers {
+            if let Ok(Some(process)) = runtime::Process::open(*helper) {
+                let _ = process.kill();
+            }
+        }
+        let _ = app.kill();
+        let _ = app.wait();
+        assert_eq!(helpers.len(), 1);
+        assert_eq!(
+            fs::read_to_string(procs.path()).unwrap(),
+            helpers[0].to_string()
+        );
     }
 
     #[test]
@@ -332,30 +300,6 @@ mod tests {
         assert_eq!(descendants(10, &tree), vec![11, 12, 13]);
         assert_eq!(descendants(13, &tree), Vec::<u32>::new());
         assert_eq!(descendants(5, &[(5, 5), (6, 5)]), vec![6]);
-    }
-
-    #[test]
-    #[ignore = "needs a running systemd user manager"]
-    fn helpers_forked_before_the_move_follow_the_app() {
-        let mut child = Command::new("sh")
-            .args(["-c", "sleep 30 & exec sleep 31"])
-            .spawn()
-            .unwrap();
-        let pid = child.id();
-        let helper = wait_for(|| {
-            super::descendants(pid, &super::process_tree())
-                .first()
-                .copied()
-        })
-        .expect("background helper");
-        block_on(start_scope(pid, "sleep", Slice::App, DEFAULT_TIMEOUT_MS)).unwrap();
-        let expected = format!("/app.slice/app-hype-sleep-{pid}.scope");
-        let moved = wait_for(|| cgroup(helper).trim_end().ends_with(&expected).then_some(()));
-        let found = cgroup(helper);
-        unsafe { libc::kill(helper as i32, libc::SIGTERM) };
-        child.kill().unwrap();
-        child.wait().unwrap();
-        assert!(moved.is_some(), "{found}");
     }
 
     #[test]

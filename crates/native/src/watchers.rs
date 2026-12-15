@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const USER_ENV: &[&str] = &[
+pub(crate) const USER_ENV: &[&str] = &[
     "WAYLAND_DISPLAY",
     "XDG_CURRENT_DESKTOP",
     "XDG_SESSION_TYPE",

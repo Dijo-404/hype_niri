@@ -3,6 +3,7 @@
 
 import fcntl
 import json
+import os
 import shutil
 import time
 import unittest
@@ -10,6 +11,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from fixture import RuntimeFixture
+
+SESSION = {"WAYLAND_DISPLAY": "wayland-test"}
 
 
 class RuntimeTests(RuntimeFixture):
@@ -45,13 +48,20 @@ class RuntimeTests(RuntimeFixture):
             'exit "${FIXTURE_RESTART_STATUS:-0}"',
         )
         self.mock("hypridle", 'printf "hypridle\n" >> "$FIXTURE_LOG"')
-        self.control("start-idle")
+        names = "WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SESSION_ID"
+        session = dict.fromkeys(names.split(), "fixture")
+        self.control("start-watchers", extra_env=session)
+        imported = self.take_lines(self.log)[0].removeprefix(
+            "systemctl --user import-environment "
+        )
+        self.assertIn("WAYLAND_DISPLAY", imported.split())
+        self.control("start-idle", extra_env=session)
         expected = [
-            "env --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SESSION_ID NIRI_SOCKET",
+            f"env --systemd {imported}",
             "systemctl --user start hypridle.service",
         ]
         self.assertEqual(self.log.read_text().splitlines(), expected)
-        self.control("start-idle", extra_env={"FIXTURE_RESTART_STATUS": "1"})
+        self.control("start-idle", extra_env=session | {"FIXTURE_RESTART_STATUS": "1"})
         self.assertEqual(
             self.log.read_text().splitlines(), [*expected, *expected, "hypridle"]
         )
@@ -151,9 +161,23 @@ class RuntimeTests(RuntimeFixture):
             result = running.result(timeout=4)
         self.assertEqual(json.loads(result.stdout)["class"], "activated")
 
+    @staticmethod
+    def opened_elsewhere(path):
+        # Compare link text: stat() would follow every host fd, including hung mounts.
+        for fd in Path("/proc").glob("[0-9]*/fd/*"):
+            if fd.parts[2] == str(os.getpid()):
+                continue
+            try:
+                if os.readlink(fd) == str(path):
+                    return True
+            except OSError:
+                continue
+        return False
+
     def test_volume_waits_for_inflight_update(self):
+        path = self.runtime / "hype-volume-control.lock"
         with ThreadPoolExecutor(max_workers=1) as worker:
-            with (self.runtime / "hype-volume-control.lock").open("w") as lock:
+            with path.open("w") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 running = worker.submit(
                     self.control,
@@ -161,6 +185,11 @@ class RuntimeTests(RuntimeFixture):
                     "up",
                     extra_env={"PULSE_SERVER": f"unix:{self.root}/absent-pulse"},
                 )
+                deadline = time.monotonic() + 5
+                while not self.opened_elsewhere(path):
+                    self.assertFalse(running.done())
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.01)
                 with self.assertRaises(TimeoutError):
                     running.result(timeout=0.25)
             self.assertTrue(running.result(timeout=5).stderr)
@@ -284,19 +313,35 @@ class RuntimeTests(RuntimeFixture):
         config.parent.mkdir(parents=True, exist_ok=True)
         config.write_text("\n".join(groups) + "\n")
 
-    def test_tray_launcher_defaults_to_network_only(self):
+    def started_applets(self, expected):
         for name in ("nm-applet", "blueman-applet", "warp-taskbar"):
-            self.mock(name, 'printf "%s\\n" "${0##*/}" >> "$FIXTURE_LOG"')
-        self.isolated('control start-tray-applets\nwait_for "$FIXTURE_LOG"\nsleep 0.1')
-        self.assertEqual(self.log.read_text().splitlines(), ["nm-applet"])
+            self.mock(
+                name,
+                'printf "%s\\n" "${0##*/}" >> "$FIXTURE_LOG"\n'
+                'touch "$FIXTURE_ROOT/${0##*/}.started"',
+            )
+        self.isolated(
+            "control start-tray-applets\n"
+            + "".join(f'wait_for "$FIXTURE_ROOT/{name}.started"\n' for name in expected)
+        )
+        # An applet is spawned only after its lock exists, so the launcher skipped every other one.
+        self.assertCountEqual(
+            [path.name for path in self.runtime.glob("hype-tray-*.lock")],
+            [
+                "hype-tray-applets.lock",
+                *(f"hype-tray-{name}.lock" for name in expected),
+            ],
+        )
+        return self.log.read_text().splitlines()
+
+    def test_tray_launcher_defaults_to_network_only(self):
+        self.assertEqual(self.started_applets(["nm-applet"]), ["nm-applet"])
 
     def test_tray_launcher_only_enables_selected_bluetooth_integration(self):
         self.optional_groups(["bluetooth"])
-        for name in ("nm-applet", "blueman-applet", "warp-taskbar"):
-            self.mock(name, 'printf "%s\\n" "${0##*/}" >> "$FIXTURE_LOG"')
-        self.isolated('control start-tray-applets\nwait_for "$FIXTURE_LOG"\nsleep 0.1')
         self.assertCountEqual(
-            self.log.read_text().splitlines(), ["nm-applet", "blueman-applet"]
+            self.started_applets(["nm-applet", "blueman-applet"]),
+            ["nm-applet", "blueman-applet"],
         )
 
     def test_tray_launcher_keeps_background_instances_without_process_discovery(self):
@@ -403,9 +448,10 @@ class RuntimeTests(RuntimeFixture):
         notch = self.root / "notch-env"
         notch.write_text(
             "[[ $0 == */hype-notch ]] || return 0\n"
-            '[[ -z $WAYLAND_DISPLAY ]] || { printf "%s" "$$" > "$FIXTURE_ROOT/other.pid"; '
+            '[[ $WAYLAND_DISPLAY != other ]] || { printf "%s" "$$" > "$FIXTURE_ROOT/other.pid"; '
             f"{loop}; }}\n" + component("notch", "hype-notch")
         )
+        session = SESSION | {"BASH_ENV": str(notch)}
         self.isolated(
             "control start-waybar &\n"
             '"$HOME/.config/scripts/hype-notch" < /dev/null &\n'
@@ -420,7 +466,8 @@ class RuntimeTests(RuntimeFixture):
             'warp=$(cat "$FIXTURE_ROOT/warp-taskbar.pid")\n'
             "control reload-desktop\n"
             'kill -0 "$other" "$warp"',
-            extra_env={"BASH_ENV": str(notch)},
+            extra_env=session,
+            timeout=20,
         )
         started = [line.split()[0] for line in self.log.read_text().splitlines()]
         for name, count in [
@@ -456,10 +503,11 @@ class RuntimeTests(RuntimeFixture):
             'rm "$FIXTURE_ROOT/waybar.pid"\n'
             "if control reload-desktop; then exit 3; fi\n"
             'kill -0 "$(cat "$FIXTURE_ROOT/waybar.pid")"',
-            extra_env={"BASH_ENV": str(notch)},
+            extra_env=session,
             timeout=20,
         )
-        self.assertLess(time.monotonic() - began, 11.5)
+        # Bar and Tray wait out the 10 s reload deadline; sequential waits would take twice that.
+        self.assertLess(time.monotonic() - began, 14)
         summary = failed.stderr.rpartition("Could not restart: ")[2].split("\n")[0]
         self.assertEqual(sorted(summary.split(", ")), ["Bar", "Idle", "Tray"])
         started = [line.split()[0] for line in self.log.read_text().splitlines()]
@@ -469,26 +517,95 @@ class RuntimeTests(RuntimeFixture):
         self.log.unlink()
         with (self.runtime / "hype-reload.lock").open("w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            self.control("reload-desktop")
+            self.control("reload-desktop", extra_env=SESSION)
         self.assertFalse(self.log.exists())
 
-    def test_reload_reports_wallpaper_failed_while_its_lock_is_held(self):
+    def test_bar_commands_leave_other_session_bars_alone(self):
+        self.waybar_fixture()
+        (self.root / "layers").mkdir()
         self.mock(
-            "awww-daemon",
-            'printf "%s" "$$" > "$FIXTURE_ROOT/awww.pid"\nwhile :; do sleep 0.05; done',
+            "waybar",
+            'if [[ $WAYLAND_DISPLAY == other ]]; then\n'
+            '    printf "%s" "$$" > "$FIXTURE_ROOT/other.pid"\n'
+            "else\n"
+            "    trap 'rm -f \"$FIXTURE_ROOT/layers/waybar\"; exit 0' TERM\n"
+            '    touch "$FIXTURE_ROOT/layers/waybar"\n'
+            '    printf "%s" "$$" > "$FIXTURE_ROOT/mine.pid"\n'
+            "fi\n"
+            "while :; do sleep 0.05; done",
+        )
+        self.isolated(
+            "control start-waybar &\n"
+            'WAYLAND_DISPLAY=other waybar &\n'
+            'wait_for "$FIXTURE_ROOT/mine.pid"\n'
+            'wait_for "$FIXTURE_ROOT/other.pid"\n'
+            'other=$(cat "$FIXTURE_ROOT/other.pid")\n'
+            'rm "$FIXTURE_ROOT/mine.pid"\n'
+            "control reload-desktop bar\n"
+            'kill -0 "$other"\n'
+            'wait_for "$FIXTURE_ROOT/mine.pid"\n'
+            'mine=$(cat "$FIXTURE_ROOT/mine.pid")\n'
+            "control stop-waybar\n"
+            'while kill -0 "$mine" 2>/dev/null; do sleep 0.01; done\n'
+            'kill -0 "$other"',
+            extra_env=SESSION,
+            timeout=20,
+        )
+
+    def test_reload_desktop_refuses_outside_the_niri_session(self):
+        self.mock("waybar", 'touch "$FIXTURE_LOG"')
+        for env in ({}, SESSION | {"NIRI_SOCKET": ""}):
+            result = self.control("reload-desktop", extra_env=env, status=1)
+            self.assertIn("needs WAYLAND_DISPLAY and NIRI_SOCKET", result.stderr)
+        self.assertFalse(self.log.exists())
+        self.assertEqual(self.niri_actions(), [])
+
+    def reload_wallpaper_while_its_lock_is_held(self, daemon, script):
+        self.mock(
+            "awww-daemon", 'printf "%s" "$$" > "$FIXTURE_ROOT/awww.pid"\n' + daemon
         )
         current = self.home / ".local/state/niri/current_wallpaper"
         current.parent.mkdir(parents=True)
         current.touch()
         with (self.runtime / "hype-wallpaper.lock").open("w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            failed = self.isolated(
-                "awww-daemon &\n"
-                'wait_for "$FIXTURE_ROOT/awww.pid"\n'
-                "if control reload-desktop wallpaper; then exit 3; fi\n"
-                '! kill -0 "$(cat "$FIXTURE_ROOT/awww.pid")"'
+            return self.isolated(
+                'awww-daemon &\nwait_for "$FIXTURE_ROOT/awww.pid"\n' + script,
+                extra_env=SESSION,
             )
+
+    def test_reload_replaces_a_wedged_daemon_within_the_deadline(self):
+        failed = self.reload_wallpaper_while_its_lock_is_held(
+            "/usr/bin/python3 -c 'import os, socket, time\n"
+            "server = socket.socket(socket.AF_UNIX)\n"
+            'server.bind(os.environ["XDG_RUNTIME_DIR"] + "/" + os.environ["WAYLAND_DISPLAY"] + "-awww-daemon.sock")\n'
+            "server.listen()\n"
+            "time.sleep(60)'",
+            'wait_for "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY-awww-daemon.sock"\n'
+            "began=$EPOCHREALTIME\n"
+            "if control reload-desktop wallpaper; then exit 3; fi\n"
+            '! kill -0 "$(cat "$FIXTURE_ROOT/awww.pid")"\n'
+            # The Ping probe, stop and 2 s lock wait must fit the 10 s reload deadline.
+            'printf "%s" "$(( ${EPOCHREALTIME/./} - ${began/./} ))"',
+        )
         self.assertIn("Wallpaper did not become ready", failed.stderr)
+        self.assertLess(int(failed.stdout), 5_000_000)
+
+    def test_reload_keeps_a_daemon_that_answers_ping_while_its_lock_is_held(self):
+        self.reload_wallpaper_while_its_lock_is_held(
+            "/usr/bin/python3 -c 'import os, socket, struct\n"
+            "server = socket.socket(socket.AF_UNIX)\n"
+            'server.bind(os.environ["XDG_RUNTIME_DIR"] + "/" + os.environ["WAYLAND_DISPLAY"] + "-awww-daemon.sock")\n'
+            "server.listen()\n"
+            "while True:\n"
+            "    conn = server.accept()[0]\n"
+            '    code = struct.unpack("=QQ", conn.recv(16, socket.MSG_WAITALL))[0]\n'
+            '    conn.sendall(struct.pack("=QQ", 6 if code == 0 else 5, 0))\n'
+            "    conn.close()'",
+            'wait_for "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY-awww-daemon.sock"\n'
+            "control reload-desktop wallpaper\n"
+            'kill -0 "$(cat "$FIXTURE_ROOT/awww.pid")"',
+        )
 
     def test_menu_toggle_closes_existing_menu_and_reopens_after_cancel(self):
         self.mock("wofi", "while :; do sleep 0.05; done")

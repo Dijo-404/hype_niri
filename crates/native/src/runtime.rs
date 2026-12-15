@@ -1,8 +1,11 @@
-use crate::{Result, err};
+use crate::{Context, Result, err};
+use gtk::glib;
 use std::os::unix::process::CommandExt;
 use std::{
-    fs::{self, File, OpenOptions},
+    ffi::OsString,
+    fs::{self, File, OpenOptions, TryLockError},
     io::Write,
+    ops::Range,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::{
@@ -21,14 +24,16 @@ pub fn home() -> Result<PathBuf> {
         .ok_or_else(|| err("HOME is unset"))
 }
 pub fn config_dir() -> PathBuf {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home().unwrap_or_default().join(".config"))
+    xdg_dir(std::env::var_os("XDG_CONFIG_HOME"), ".config")
 }
 pub fn state_dir() -> PathBuf {
-    std::env::var_os("XDG_STATE_HOME")
+    xdg_dir(std::env::var_os("XDG_STATE_HOME"), ".local/state")
+}
+fn xdg_dir(value: Option<OsString>, fallback: &str) -> PathBuf {
+    value
         .map(PathBuf::from)
-        .unwrap_or_else(|| home().unwrap_or_default().join(".local/state"))
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| glib::home_dir().join(fallback))
 }
 pub fn uid() -> u32 {
     unsafe { libc::geteuid() }
@@ -98,7 +103,8 @@ fn owned_dir(path: &Path) -> bool {
         .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink() && m.uid() == uid())
 }
 fn private_dir(path: &Path) -> bool {
-    owned_dir(path) && fs::symlink_metadata(path).is_ok_and(|metadata| metadata.mode() & 0o077 == 0)
+    owned_dir(path)
+        && fs::symlink_metadata(path).is_ok_and(|metadata| metadata.mode() & 0o777 == 0o700)
 }
 pub fn dir() -> Result<PathBuf> {
     let preferred = std::env::var_os("XDG_RUNTIME_DIR")
@@ -110,19 +116,15 @@ pub fn dir() -> Result<PathBuf> {
     )
 }
 fn resolve_dir(preferred: &Path, fallback: &Path) -> Result<PathBuf> {
-    if preferred.is_absolute()
-        && private_dir(preferred)
-        && tempfile::NamedTempFile::new_in(preferred).is_ok()
-    {
+    if preferred.is_absolute() && private_dir(preferred) {
         return Ok(preferred.into());
     }
     fallback_dir(fallback)
 }
 fn fallback_dir(path: &Path) -> Result<PathBuf> {
     match fs::DirBuilder::new().mode(0o700).create(path) {
-        Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e.into()),
+        created => created.context(path.display())?,
     }
     if !owned_dir(path) {
         return Err(err("Unsafe runtime directory"));
@@ -130,7 +132,8 @@ fn fallback_dir(path: &Path) -> Result<PathBuf> {
     let directory = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)?;
+        .open(path)
+        .context(path.display())?;
     let metadata = directory.metadata()?;
     if metadata.uid() != uid() {
         return Err(err("Runtime directory owner changed"));
@@ -139,10 +142,12 @@ fn fallback_dir(path: &Path) -> Result<PathBuf> {
     Ok(path.into())
 }
 pub struct Lock(File);
+const LOCK_POLL: Duration = Duration::from_millis(10);
 fn lock_file(name: &str) -> Result<File> {
     if Path::new(name).components().count() != 1 {
         return Err(err("Invalid lock name"));
     }
+    let path = dir()?.join(name);
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -150,7 +155,8 @@ fn lock_file(name: &str) -> Result<File> {
         .truncate(false)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(dir()?.join(name))?;
+        .open(&path)
+        .context(path.display())?;
     if file.metadata()?.uid() != uid() || !file.metadata()?.is_file() {
         return Err(err("Unsafe lock file"));
     }
@@ -161,22 +167,23 @@ pub(crate) fn lock_blocking(name: &str) -> Result<Lock> {
     file.lock()?;
     Ok(Lock(file))
 }
+fn acquired(file: &File) -> Result<bool> {
+    match file.try_lock() {
+        Ok(()) => Ok(true),
+        Err(TryLockError::WouldBlock) => Ok(false),
+        Err(TryLockError::Error(error)) => Err(error.into()),
+    }
+}
 pub fn lock(name: &str, timeout: Duration) -> Result<Option<Lock>> {
     let file = lock_file(name)?;
     let deadline = Instant::now() + timeout;
-    loop {
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Ok(Some(Lock(file)));
-        }
-        let error = std::io::Error::last_os_error();
-        if error.kind() != std::io::ErrorKind::WouldBlock {
-            return Err(error.into());
-        }
+    while !acquired(&file)? {
         if Instant::now() >= deadline {
             return Ok(None);
         }
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(LOCK_POLL);
     }
+    Ok(Some(Lock(file)))
 }
 impl Lock {
     pub(crate) fn inherit(&self, command: &mut Command) {
@@ -203,13 +210,15 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| err("Missing parent directory"))?;
-    fs::create_dir_all(parent)?;
-    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    fs::create_dir_all(parent).context(parent.display())?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent).context(parent.display())?;
     temp.as_file()
         .set_permissions(fs::Permissions::from_mode(0o600))?;
     temp.write_all(data)?;
     temp.as_file().sync_all()?;
-    temp.persist(path)?;
+    temp.persist(path)
+        .map_err(|error| error.error)
+        .context(path.display())?;
     Ok(())
 }
 pub(crate) fn matches_process(pid: i32, name: &str) -> bool {
@@ -235,28 +244,56 @@ pub(crate) fn matches_process(pid: i32, name: &str) -> bool {
     }
     named && live && owned
 }
-pub(crate) fn named_processes(name: &str) -> impl Iterator<Item = i32> {
+pub(crate) fn start_time(pid: u32) -> Option<u64> {
+    parse_start_time(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+}
+fn parse_start_time(stat: &str) -> Option<u64> {
+    stat.rsplit_once(") ")?
+        .1
+        .split_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()
+}
+pub(crate) fn pids() -> impl Iterator<Item = i32> {
     fs::read_dir("/proc")
         .into_iter()
         .flatten()
         .flatten()
-        .filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok())
-        .filter(move |pid| matches_process(*pid, name))
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
 }
-fn signal_matching(signal: i32, matches: impl Fn(i32) -> bool) {
-    let pids = fs::read_dir("/proc")
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok());
-    for pid in pids.filter(|pid| matches(*pid)) {
+pub(crate) fn named_processes(name: &str) -> impl Iterator<Item = i32> {
+    pids().filter(move |pid| matches_process(*pid, name))
+}
+pub(crate) fn processes(matches: impl Fn(i32) -> bool) -> Vec<Process> {
+    pids()
+        .filter(|pid| matches(*pid))
         // Recheck after opening the pidfd so PID reuse cannot signal another process.
-        if let Ok(Some(process)) = Process::open(pid as u32)
-            && matches(pid)
-        {
-            let _ = process.signal(signal);
-        }
+        .filter_map(|pid| {
+            Process::open(pid as u32)
+                .ok()
+                .flatten()
+                .filter(|_| matches(pid))
+        })
+        .collect()
+}
+fn wayland_display(environ: &[u8]) -> &[u8] {
+    environ
+        .split(|byte| *byte == 0)
+        .find_map(|entry| entry.strip_prefix(b"WAYLAND_DISPLAY="))
+        .unwrap_or_default()
+}
+pub(crate) fn same_session(pid: i32) -> bool {
+    let display = std::env::var_os("WAYLAND_DISPLAY").unwrap_or_default();
+    fs::read(format!("/proc/{pid}/environ"))
+        .is_ok_and(|environ| wayland_display(&environ) == display.as_bytes())
+}
+pub(crate) fn signal_matching(signal: i32, matches: impl Fn(i32) -> bool) -> bool {
+    let mut sent = false;
+    for process in processes(matches) {
+        sent |= process.signal(signal).is_ok();
     }
+    sent
 }
 pub fn signal_waybar(offset: i32) -> Result<()> {
     signal_matching(libc::SIGRTMIN() + offset, |pid| {
@@ -279,24 +316,82 @@ pub(crate) fn same_exe(running: &Path, expected: &Path) -> bool {
     let expected = expected.as_os_str().as_bytes();
     running == expected || running.strip_suffix(b" (deleted)") == Some(expected)
 }
-fn user_waybar(pid: i32) -> bool {
-    fs::read_link(format!("/proc/{pid}/exe"))
-        .is_ok_and(|exe| same_exe(&exe, Path::new("/usr/bin/waybar")))
-        && real_uid(pid).is_some_and(|uid| (1000..65534).contains(&uid))
+const WAYBAR: &str = "/usr/bin/waybar";
+const USER_UIDS: Range<u32> = 1000..65534;
+fn user_waybar(exe: &Path, uid: u32) -> bool {
+    same_exe(exe, Path::new(WAYBAR)) && USER_UIDS.contains(&uid)
 }
 pub fn signal_user_waybars(offset: i32) {
-    signal_matching(libc::SIGRTMIN() + offset, user_waybar);
+    signal_matching(libc::SIGRTMIN() + offset, |pid| {
+        fs::read_link(format!("/proc/{pid}/exe"))
+            .is_ok_and(|exe| real_uid(pid).is_some_and(|uid| user_waybar(&exe, uid)))
+    });
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn user_waybar_needs_the_real_binary() {
+    fn user_waybar_needs_the_real_binary_and_a_login_uid() {
         assert_eq!(real_uid(std::process::id() as i32), Some(uid()));
-        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
-        assert!(!user_waybar(child.id() as i32));
-        child.kill().unwrap();
-        child.wait().unwrap();
+        for (exe, uid, expected) in [
+            ("/usr/bin/waybar", 1000, true),
+            ("/usr/bin/waybar (deleted)", 60000, true),
+            ("/usr/bin/waybar", 999, false),
+            ("/usr/bin/waybar", 65534, false),
+            ("/usr/bin/waybar", 0, false),
+            ("/usr/local/bin/waybar", 1000, false),
+            ("/usr/bin/waybar-old", 1000, false),
+            ("/usr/bin/sleep", 1000, false),
+        ] {
+            assert_eq!(user_waybar(Path::new(exe), uid), expected, "{exe} {uid}");
+        }
+    }
+    #[test]
+    fn session_follows_the_wayland_display_entry() {
+        let environ = b"HOME=/home/user\0WAYLAND_DISPLAY=wayland-1\0";
+        assert_eq!(wayland_display(environ), b"wayland-1");
+        assert_eq!(wayland_display(b"HOME=/home/user\0"), b"");
+        assert_eq!(wayland_display(b"XWAYLAND_DISPLAY=wayland-1\0"), b"");
+        assert!(same_session(std::process::id() as i32));
+    }
+    #[test]
+    fn start_time_follows_the_last_parenthesis() {
+        let fields = "S 1 1 1 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 991 0";
+        assert_eq!(parse_start_time(&format!("123 (a) b) {fields}")), Some(991));
+        assert_eq!(parse_start_time("123 bad"), None);
+        assert_eq!(parse_start_time("123 (bad) S"), None);
+        assert!(start_time(std::process::id()).is_some());
+    }
+    #[test]
+    fn xdg_dirs_ignore_empty_and_relative_values() {
+        let home = home().unwrap();
+        for value in [None, Some(""), Some("relative/config")] {
+            assert_eq!(
+                xdg_dir(value.map(OsString::from), ".config"),
+                home.join(".config")
+            );
+        }
+        assert_eq!(
+            xdg_dir(Some("/custom/config".into()), ".config"),
+            Path::new("/custom/config")
+        );
+    }
+    #[test]
+    fn locks_are_exclusive_until_released() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("held.lock");
+        let first = File::create(&path).unwrap();
+        let second = File::open(&path).unwrap();
+        assert!(acquired(&first).unwrap());
+        assert!(!acquired(&second).unwrap());
+        drop(first);
+        assert!(acquired(&second).unwrap());
+    }
+    #[test]
+    fn file_errors_name_the_path() {
+        let missing = Path::new("/proc/hype-missing/state");
+        let error = atomic_write(missing, b"").unwrap_err().to_string();
+        assert!(error.starts_with("/proc/hype-missing: "), "{error}");
     }
     #[test]
     fn fallback_rejects_links_and_repairs_permissions() {
@@ -328,7 +423,7 @@ mod tests {
         let preferred = temp.path().join("preferred");
         fs::create_dir(&preferred).unwrap();
         let fallback = temp.path().join("fallback");
-        for mode in [0o777, 0o770, 0o755, 0o750] {
+        for mode in [0o777, 0o770, 0o755, 0o750, 0o500] {
             fs::set_permissions(&preferred, fs::Permissions::from_mode(mode)).unwrap();
             assert_eq!(resolve_dir(&preferred, &fallback).unwrap(), fallback);
             assert_eq!(fs::metadata(&preferred).unwrap().mode() & 0o777, mode);

@@ -1,5 +1,5 @@
 use hype_desktop::{
-    Result, caffeine, controls, display, drives, err, helpers, network, runtime, session, wallpaper,
+    Result, caffeine, controls, display, drives, err, helpers, network, session, wallpaper,
 };
 use std::{
     ffi::{OsStr, OsString},
@@ -36,23 +36,8 @@ async fn run(args: &[OsString]) -> Result<i32> {
             args.get(2..).unwrap_or_default(),
         )
     };
-    if matches!(
-        command,
-        "fullscreen-toggle"
-            | "menu-toggle"
-            | "password-prompt"
-            | "power-menu"
-            | "power-menu-action"
-            | "start-idle"
-            | "start-tray-applets"
-            | "start-waybar"
-            | "stealth-indicator"
-            | "app-launcher"
-            | "stop-waybar"
-            | "launch-default"
-            | "blueman-manager"
-    ) {
-        return helpers::run(command, arguments).await;
+    if let Some(code) = helpers::run(command, arguments).await? {
+        return Ok(code);
     }
     let arguments = arguments
         .iter()
@@ -70,7 +55,7 @@ async fn run_desktop(command: &str, arguments: &[String]) -> Result<()> {
     match command {
         "temperature" | "brightness" | "volume" | "mic" | "power-profile"
         | "auto-power-profile" => controls::run(command, arguments).await,
-        "niri-outputs" | "display-scale" | "monitor-refresh" | "opacity-toggle" => {
+        "display-scale" | "monitor-refresh" | "opacity-toggle" => {
             display::run(command, arguments).await
         }
         "clipboard" => hype_desktop::clipboard::run(arguments).await,
@@ -87,20 +72,18 @@ async fn run_desktop(command: &str, arguments: &[String]) -> Result<()> {
         "reload-desktop" => hype_desktop::reload::run(arguments).await,
         "reload-splash" => hype_desktop::splash::run(arguments).await,
         "doctor" if arguments.is_empty() || arguments == ["--perf"] => hype_desktop::doctor::run(),
-        "runtime-dir" => {
-            println!("{}", runtime::dir()?.display());
-            Ok(())
-        }
         "--check" => {
             println!("Native desktop controls, D-Bus and IPC interfaces ready");
             Ok(())
         }
         "--help" | "help" | "" => {
             println!(
-                "Usage: hype-control <command> [arguments]\nCommands: monitors clipboard emoji app-launcher stop-waybar launch-default media temperature brightness volume mic power-profile auto-power-profile caffeine display-scale monitor-refresh opacity-toggle hotspot open-drives copilot-shortcut copilot-display prepare-sleep suspend-now lock-dim lock wallpaper runtime-dir stealth fullscreen-toggle menu-toggle password-prompt power-menu start-idle start-watchers reload-desktop doctor start-tray-applets start-waybar stealth-indicator"
+                "Usage: hype-control <command> [arguments]\nCommands: monitors clipboard emoji app-launcher stop-waybar launch-default media temperature brightness volume mic power-profile auto-power-profile caffeine display-scale monitor-refresh opacity-toggle hotspot open-drives copilot-shortcut copilot-display prepare-sleep suspend-now lock-dim lock lock-screen wallpaper stealth fullscreen-toggle menu-toggle password-prompt power-menu power-menu-action blueman-manager start-idle start-watchers reload-desktop doctor start-tray-applets start-waybar stealth-indicator"
             );
             Ok(())
         }
-        _ => Err(err(format!("Unknown desktop command: {command}"))),
+        _ => Err(err(format!(
+            "Unknown command or invalid arguments: {command}"
+        ))),
     }
 }

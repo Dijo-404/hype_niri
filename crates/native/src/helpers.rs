@@ -1,4 +1,6 @@
-use crate::{Result, bus, caffeine, dialog, err, ipc, launcher, runtime, scope, session};
+use crate::{
+    Context, Result, bus, caffeine, dialog, err, ipc, launcher, runtime, scope, session, watchers,
+};
 use gtk::prelude::*;
 use serde_json::json;
 use std::{
@@ -6,16 +8,13 @@ use std::{
     ffi::OsString,
     fs,
     io::{Read, Seek},
-    os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
-        unix::{
-            fs::MetadataExt,
-            process::{CommandExt, ExitStatusExt},
-        },
+    os::unix::{
+        fs::MetadataExt,
+        process::{CommandExt, ExitStatusExt},
     },
     path::Path,
     process::{Command, ExitStatus, Stdio},
-    ptr, thread,
+    thread,
     time::{Duration, Instant},
 };
 
@@ -24,27 +23,11 @@ const MENU_LOCK: &str = "hype-menu-toggle.lock";
 const MENU_WAIT: Duration = Duration::from_secs(1);
 
 fn terminate_named(name: &str) -> bool {
-    let mut signaled = false;
-    for pid in runtime::named_processes(name) {
-        // Recheck after opening the pidfd so PID reuse cannot signal another process.
-        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-        if fd < 0 {
-            continue;
-        }
-        let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
-        if runtime::matches_process(pid, name) {
-            signaled |= unsafe {
-                libc::syscall(
-                    libc::SYS_pidfd_send_signal,
-                    fd.as_raw_fd(),
-                    libc::SIGTERM,
-                    ptr::null::<libc::siginfo_t>(),
-                    0,
-                ) == 0
-            };
-        }
-    }
-    signaled
+    runtime::signal_matching(libc::SIGTERM, |pid| runtime::matches_process(pid, name))
+}
+
+fn session_waybar(pid: i32) -> bool {
+    runtime::matches_process(pid, "waybar") && runtime::same_session(pid)
 }
 
 fn exit_code(status: ExitStatus) -> i32 {
@@ -58,13 +41,7 @@ fn menu_started(pid: u32) -> Option<u64> {
     if proc.metadata().ok()?.uid() != runtime::uid() {
         return None;
     }
-    let stat = fs::read_to_string(proc.join("stat")).ok()?;
-    stat.rsplit_once(") ")?
-        .1
-        .split_whitespace()
-        .nth(19)?
-        .parse()
-        .ok()
+    runtime::start_time(pid)
 }
 
 fn tracked_menu(path: &Path) -> Option<(u32, u64)> {
@@ -105,7 +82,10 @@ fn menu_toggle(args: &[OsString]) -> Result<i32> {
     if close_tracked_menu(&state)? || terminate_named("wofi") {
         return Ok(0);
     }
-    let mut child = Command::new(program).args(arguments).spawn()?;
+    let mut child = Command::new(program)
+        .args(arguments)
+        .spawn()
+        .context(Path::new(program).display())?;
     let record = menu_started(child.id())
         .map(|started| (child.id(), started))
         .ok_or_else(|| err("Could not identify the launched menu"));
@@ -221,13 +201,11 @@ async fn blueman_manager(args: &[OsString]) -> Result<()> {
     Err(command.exec().into())
 }
 
-pub(crate) fn tray_applets() -> Result<Vec<(&'static str, &'static [&'static str])>> {
-    let config = env::var_os("XDG_CONFIG_HOME")
-        .filter(|path| !path.is_empty())
-        .map(std::path::PathBuf::from)
-        .unwrap_or(runtime::home()?.join(".config"));
-    let groups = fs::read_to_string(config.join("hype-niri/optional-groups")).unwrap_or_default();
-    Ok(enabled_applets(&groups))
+pub(crate) fn tray_applets() -> Vec<(&'static str, &'static [&'static str])> {
+    enabled_applets(
+        &fs::read_to_string(runtime::config_dir().join("hype-niri/optional-groups"))
+            .unwrap_or_default(),
+    )
 }
 
 pub(crate) fn enabled_applets(groups: &str) -> Vec<(&'static str, &'static [&'static str])> {
@@ -248,7 +226,7 @@ pub(crate) async fn start_tray_applets() -> Result<()> {
     let Some(_launching) = runtime::lock("hype-tray-applets.lock", Duration::ZERO)? else {
         return Ok(());
     };
-    for (name, args) in tray_applets()? {
+    for (name, args) in tray_applets() {
         if runtime::named_processes(name).next().is_some() {
             continue;
         }
@@ -275,19 +253,26 @@ pub(crate) async fn start_tray_applets() -> Result<()> {
 
 async fn start_waybar(restart: bool) -> Result<()> {
     let began = Instant::now();
-    if restart && terminate_named("waybar") {
-        while runtime::named_processes("waybar").next().is_some() && began.elapsed() < WAYBAR_WAIT {
+    if restart && runtime::signal_matching(libc::SIGTERM, session_waybar) {
+        while runtime::pids().any(session_waybar) && began.elapsed() < WAYBAR_WAIT {
             thread::sleep(Duration::from_millis(20));
         }
     }
+    let display = env::var_os("WAYLAND_DISPLAY").unwrap_or_default();
     let Some(lock) = runtime::lock(
-        "hype-waybar.lock",
+        &format!(
+            "hype-waybar-{}.lock",
+            Path::new(&display)
+                .file_name()
+                .unwrap_or_default()
+                .display()
+        ),
         WAYBAR_WAIT.saturating_sub(began.elapsed()),
     )?
     else {
         return Ok(());
     };
-    if runtime::named_processes("waybar").next().is_some() {
+    if runtime::pids().any(session_waybar) {
         return Ok(());
     }
     let config = match env::var_os("WAYBAR_CONFIG").filter(|path| !path.is_empty()) {
@@ -361,7 +346,7 @@ pub async fn stealth_indicator() -> Result<()> {
     Ok(())
 }
 
-pub async fn run(command: &str, args: &[OsString]) -> Result<i32> {
+pub async fn run(command: &str, args: &[OsString]) -> Result<Option<i32>> {
     match command {
         "fullscreen-toggle" if args.is_empty() => {
             ipc::action(json!({"FullscreenWindow": {"id": null}}))?;
@@ -371,8 +356,8 @@ pub async fn run(command: &str, args: &[OsString]) -> Result<i32> {
         "launch-default" if args.len() == 1 => {
             launcher::launch_default(&args[0].to_string_lossy()).await?;
         }
-        "menu-toggle" => return menu_toggle(args),
-        "password-prompt" => return password_prompt(args).await,
+        "menu-toggle" => return menu_toggle(args).map(Some),
+        "password-prompt" => return password_prompt(args).await.map(Some),
         "power-menu" if args.is_empty() => power_menu().await?,
         "power-menu-action" => {
             let action = match args {
@@ -392,14 +377,8 @@ pub async fn run(command: &str, args: &[OsString]) -> Result<i32> {
         "start-idle" if args.is_empty() => {
             // Keep the start synchronous so fallback only runs when the service fails.
             let _ = Command::new("dbus-update-activation-environment")
-                .args([
-                    "--systemd",
-                    "WAYLAND_DISPLAY",
-                    "XDG_CURRENT_DESKTOP",
-                    "XDG_SESSION_TYPE",
-                    "XDG_SESSION_ID",
-                    "NIRI_SOCKET",
-                ])
+                .arg("--systemd")
+                .args(watchers::USER_ENV)
                 .status();
             if !Command::new("systemctl")
                 .args(["--user", "start", "hypridle.service"])
@@ -411,12 +390,12 @@ pub async fn run(command: &str, args: &[OsString]) -> Result<i32> {
         }
         "start-tray-applets" if args.is_empty() => start_tray_applets().await?,
         "stop-waybar" if args.is_empty() => {
-            terminate_named("waybar");
+            runtime::signal_matching(libc::SIGTERM, session_waybar);
         }
         "start-waybar" if args.is_empty() => start_waybar(false).await?,
         "start-waybar" if args == ["--restart"] => start_waybar(true).await?,
         "stealth-indicator" if args.is_empty() => stealth_indicator().await?,
-        _ => return Err(err(format!("Invalid arguments for {command}"))),
+        _ => return Ok(None),
     }
-    Ok(0)
+    Ok(Some(0))
 }
