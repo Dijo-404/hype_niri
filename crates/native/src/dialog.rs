@@ -350,6 +350,8 @@ async fn pick(
     search.set_hexpand(true);
     search.set_placeholder_text(Some(title));
     search_row.append(&search);
+    // Shortcut letters act at once, so a search field would only invite destructive typos.
+    search_row.set_visible(shortcuts.is_empty());
     content.append(&search_row);
 
     let model = gio::ListStore::new::<glib::BoxedAnyObject>();
@@ -489,6 +491,16 @@ async fn pick(
         }
         items.set_selected(0);
     });
+    let focus: gtk::Widget = if shortcuts.is_empty() {
+        search.clone().upcast()
+    } else {
+        list.clone().upcast()
+    };
+    let scroll_flags = if shortcuts.is_empty() {
+        gtk::ListScrollFlags::NONE
+    } else {
+        gtk::ListScrollFlags::FOCUS
+    };
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     let shortcut_result = selected.clone();
@@ -552,12 +564,12 @@ async fn pick(
         };
         if next < count {
             selection.set_selected(next);
-            list.scroll_to(next, gtk::ListScrollFlags::NONE, None);
+            list.scroll_to(next, scroll_flags, None);
         }
         glib::Propagation::Stop
     });
     window.add_controller(keys);
-    show(&window, &search).await;
+    show(&window, &focus).await;
     let result = *selected.borrow();
     Ok(result)
 }
@@ -570,29 +582,30 @@ pub async fn prompt(title: &str, secret: bool) -> Result<Option<String>> {
     let label = gtk::Label::new(Some(title));
     label.set_wrap(true);
     content.append(&label);
-    let entry = gtk::Entry::new();
-    entry.set_visibility(!secret);
-    entry.set_input_purpose(if secret {
-        gtk::InputPurpose::Password
+    let entry: gtk::Widget = if secret {
+        gtk::PasswordEntry::builder()
+            .show_peek_icon(true)
+            .build()
+            .upcast()
     } else {
-        gtk::InputPurpose::FreeForm
-    });
+        gtk::Entry::new().upcast()
+    };
     content.append(&entry);
     let accept = gtk::Button::with_label("Continue");
     content.append(&accept);
     window.set_child(Some(&content));
     let result = value.clone();
     let close = window.downgrade();
-    entry.connect_activate(move |entry| {
+    entry.connect_local("activate", false, move |values| {
+        let entry = values[0].get::<gtk::Editable>().ok()?;
         *result.borrow_mut() = Some(entry.text().to_string());
         if let Some(window) = close.upgrade() {
             window.close();
         }
+        None
     });
     let text = entry.clone();
-    accept.connect_clicked(move |_| {
-        text.emit_activate();
-    });
+    accept.connect_clicked(move |_| text.emit_by_name::<()>("activate", &[]));
     show(&window, &entry).await;
     let result = value.borrow_mut().take();
     Ok(result)
@@ -769,7 +782,22 @@ mod tests {
         );
         assert!(!control_name_owned());
         interact(|window| {
-            press_picker_key(&window, gtk::gdk::Key::r, gtk::gdk::ModifierType::empty());
+            use gtk::gdk::{Key, ModifierType};
+            let search = widgets(window.upcast_ref())
+                .into_iter()
+                .find_map(|widget| widget.downcast::<gtk::Entry>().ok())
+                .unwrap();
+            assert!(!search.parent().unwrap().is_visible());
+            let focused_row = |window: &gtk::ApplicationWindow| {
+                widgets(&gtk::prelude::RootExt::focus(window).unwrap())
+                    .into_iter()
+                    .find_map(|widget| Some(widget.downcast::<gtk::Label>().ok()?.label()))
+                    .unwrap()
+            };
+            assert!(focused_row(&window).starts_with("Lock"));
+            press_picker_key(&window, Key::Down, ModifierType::empty());
+            assert!(focused_row(&window).starts_with("Reboot"));
+            press_picker_key(&window, Key::r, ModifierType::empty());
         });
         assert_eq!(
             choose_with_keys("Power", &["Lock".into(), "Reboot".into()], &['l', 'r'])
@@ -820,9 +848,9 @@ mod tests {
         interact(|window| {
             let entry = widgets(window.upcast_ref())
                 .into_iter()
-                .find_map(|widget| widget.downcast::<gtk::Entry>().ok())
+                .find_map(|widget| widget.downcast::<gtk::PasswordEntry>().ok())
                 .unwrap();
-            assert!(!gtk::prelude::EntryExt::is_visible(&entry));
+            assert!(entry.shows_peek_icon());
             entry.set_text("private fixture password");
             entry.emit_activate();
         });
