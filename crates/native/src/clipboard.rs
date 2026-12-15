@@ -350,6 +350,7 @@ fn load(path: &Path) -> Result<History> {
         return Ok(History::default());
     };
     History::read_from(BufReader::new(file), &blob_dir(path)?)
+        .map_err(|error| err(format!("{}: {error}", path.display())))
 }
 fn blob_dir(history: &Path) -> Result<PathBuf> {
     Ok(history
@@ -368,12 +369,12 @@ fn read_blob(blobs: &Path, name: &str, length: usize) -> Result<Vec<u8>> {
         return Err(err("Invalid clipboard blob reference"));
     }
     checked_dir(blobs)?;
-    let mut file = private_file(&blobs.join(name), length as u64)?
-        .ok_or_else(|| err("Missing clipboard blob"))?;
+    let path = blobs.join(name);
+    let mut file =
+        private_file(&path, length as u64)?.ok_or_else(|| err("Missing clipboard blob"))?;
     let mut data = vec![0; length];
-    file.read_exact(&mut data)
-        .context(blobs.join(name).display())?;
-    if file.read(&mut [0])? != 0 || blob_name(&data) != name {
+    file.read_exact(&mut data).context(path.display())?;
+    if file.read(&mut [0]).context(path.display())? != 0 || blob_name(&data) != name {
         return Err(err("Corrupt clipboard blob"));
     }
     Ok(data)
@@ -403,7 +404,7 @@ fn load_or_reset(path: &Path) -> Result<History> {
             .and_then(std::io::Error::raw_os_error)
             .is_some()
         {
-            return Err(error);
+            return Err(err(format!("{}: {error}", path.display())));
         }
         eprintln!("Clipboard history was malformed and moved aside: {error}");
         fs::rename(path, path.with_extension("bin.corrupt")).context(path.display())?;
@@ -822,9 +823,13 @@ fn start_owner(entry: &Entry, blobs: &Path) -> Result<()> {
         data: Data::Inline(entry.bytes(blobs)?.into_owned()),
     };
     let token = format!("{OWNER_TOKEN_PREFIX}{:032x}", rand::random::<u128>());
-    let (mut parent, child_socket) = UnixStream::pair()?;
-    parent.set_read_timeout(Some(OWNER_TIMEOUT))?;
-    parent.set_write_timeout(Some(OWNER_TIMEOUT))?;
+    let (mut parent, child_socket) = UnixStream::pair().context("clipboard owner socket")?;
+    parent
+        .set_read_timeout(Some(OWNER_TIMEOUT))
+        .context("clipboard owner socket")?;
+    parent
+        .set_write_timeout(Some(OWNER_TIMEOUT))
+        .context("clipboard owner socket")?;
     let owner = std::env::current_exe()
         .context("current executable")?
         .with_file_name("hype-status");
@@ -854,7 +859,8 @@ fn start_owner(entry: &Entry, blobs: &Path) -> Result<()> {
             let _ = child.kill();
             let _ = child.wait();
             Err(err(format!(
-                "Clipboard owner did not confirm selection readiness: {error}"
+                "Clipboard owner {} did not confirm selection readiness: {error}",
+                owner.display()
             )))
         }
     }
@@ -873,12 +879,22 @@ pub fn owner(token: &str) -> Result<()> {
         return Err(err("Invalid clipboard owner request"));
     }
     // The selecting process passes one entry over a private inherited socket.
-    let mut socket = UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned()?);
-    socket.set_read_timeout(Some(OWNER_TIMEOUT))?;
-    socket.set_write_timeout(Some(OWNER_TIMEOUT))?;
-    let entry = Entry::read_from(&mut socket, MAX_ENTRY_BYTES, None)?
+    let mut socket = UnixStream::from(
+        std::io::stdin()
+            .as_fd()
+            .try_clone_to_owned()
+            .context("clipboard owner socket")?,
+    );
+    socket
+        .set_read_timeout(Some(OWNER_TIMEOUT))
+        .context("clipboard owner socket")?;
+    socket
+        .set_write_timeout(Some(OWNER_TIMEOUT))
+        .context("clipboard owner socket")?;
+    let entry = Entry::read_from(&mut socket, MAX_ENTRY_BYTES, None)
+        .map_err(|error| err(format!("clipboard owner socket: {error}")))?
         .ok_or_else(|| err("Invalid clipboard owner entry"))?;
-    if socket.read(&mut [0])? != 0 {
+    if socket.read(&mut [0]).context("clipboard owner socket")? != 0 {
         return Err(err("Trailing clipboard owner data"));
     }
     let (Data::Inline(data)
@@ -1072,7 +1088,13 @@ mod tests {
         assert!(load(&path).is_err());
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         fs::write(&path, b"malformed").unwrap();
-        assert!(load(&path).is_err());
+        let Err(error) = load(&path) else {
+            panic!("loaded a malformed history");
+        };
+        assert!(
+            error.to_string().contains(&*path.to_string_lossy()),
+            "{error}"
+        );
         assert!(
             load(&temp.path().join("missing"))
                 .unwrap()

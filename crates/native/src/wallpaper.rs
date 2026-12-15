@@ -232,7 +232,7 @@ async fn ensure_daemon() -> Result<bool> {
             return Ok(child.is_some());
         }
         if let Some(child) = child.as_mut()
-            && let Some(status) = child.try_wait()?
+            && let Some(status) = child.try_wait().context("awww-daemon")?
         {
             return Err(err(format!("awww-daemon exited: {status}")));
         }
@@ -251,9 +251,13 @@ fn outputs(timeout: Duration) -> Result<Box<[BgInfo]>> {
     }
 }
 fn request_at(socket: &Path, request: RequestSend, timeout: Duration) -> Result<Answer> {
-    let stream = crate::ipc::connect_timeout(socket, timeout)?;
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
+    let stream = crate::ipc::connect_timeout(socket, timeout).context(socket.display())?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .context(socket.display())?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .context(socket.display())?;
     let mut answer = libc::pollfd {
         fd: stream.as_raw_fd(),
         events: libc::POLLIN,
@@ -965,6 +969,22 @@ mod tests {
         };
         assert_eq!(outputs[0].real_dim(), (1920, 1200));
         server.join().unwrap();
+    }
+    #[test]
+    fn missing_socket_error_names_the_socket() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("awww.sock");
+        let Err(error) = request_at(&path, RequestSend::Ping, Duration::from_millis(50)) else {
+            panic!("connected to a missing socket");
+        };
+        assert!(
+            error.to_string().contains(&*path.to_string_lossy()),
+            "{error}"
+        );
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::NotFound
+        );
     }
     #[test]
     fn silent_daemon_is_an_error_not_a_panic() {

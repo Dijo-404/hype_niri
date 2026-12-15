@@ -52,14 +52,17 @@ pub(crate) fn connect_timeout(path: &Path, timeout: Duration) -> std::io::Result
 pub fn request(request: Value) -> Result<Value> {
     let path = std::env::var_os("NIRI_SOCKET").ok_or_else(|| err("NIRI_SOCKET is unset"))?;
     let path = Path::new(&path);
-    let mut socket = connect_timeout(path, Duration::from_secs(2)).context(path.display())?;
-    socket.set_read_timeout(Some(Duration::from_secs(2)))?;
-    serde_json::to_writer(&mut socket, &request)?;
-    socket.write_all(b"\n")?;
     let mut line = String::new();
-    BufReader::new(socket)
-        .take(4 * 1024 * 1024)
-        .read_line(&mut line)?;
+    (|| -> std::io::Result<usize> {
+        let mut socket = connect_timeout(path, Duration::from_secs(2))?;
+        socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+        serde_json::to_writer(&mut socket, &request)?;
+        socket.write_all(b"\n")?;
+        BufReader::new(socket)
+            .take(4 * 1024 * 1024)
+            .read_line(&mut line)
+    })()
+    .context(path.display())?;
     decode(&line)
 }
 fn decode(line: &str) -> Result<Value> {

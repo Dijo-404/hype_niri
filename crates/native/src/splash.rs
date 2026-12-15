@@ -1,4 +1,4 @@
-use crate::{Result, err, reload};
+use crate::{Context, Result, err, reload};
 use futures_channel::oneshot;
 use gtk::{cairo, gdk, gio, glib, prelude::*};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
@@ -300,7 +300,10 @@ pub async fn run(components: &[String]) -> Result<()> {
     let (finish, finished) = oneshot::channel();
     let finish = Rc::new(RefCell::new(Some(finish)));
     let input = gio::DataInputStream::new(&gio_unix::InputStream::take_fd(
-        std::io::stdin().as_fd().try_clone_to_owned()?,
+        std::io::stdin()
+            .as_fd()
+            .try_clone_to_owned()
+            .context("standard input")?,
     ));
     glib::spawn_future_local({
         let (views, finish) = (views.clone(), finish.clone());
