@@ -1,5 +1,5 @@
 use super::*;
-use crate::{CommandOutput, Runner, error};
+use crate::test_support::{Calls, Fake};
 use std::{
     cell::RefCell,
     fs,
@@ -9,8 +9,7 @@ use std::{
 use tempfile::TempDir;
 
 #[derive(Default)]
-struct Fake {
-    calls: RefCell<Vec<Vec<String>>>,
+struct Options {
     decline: bool,
     build_fails: bool,
     binary_fails: &'static str,
@@ -25,37 +24,12 @@ struct Fake {
     blueman_plugins: String,
     rustc: &'static str,
     login_shell: &'static str,
-    messages: RefCell<Vec<String>>,
 }
 
-impl Fake {
-    fn record(&self, program: &str, args: &[&str]) {
-        self.calls.borrow_mut().push(
-            std::iter::once(program)
-                .chain(args.iter().copied())
-                .map(str::to_owned)
-                .collect(),
-        );
-    }
-
-    fn called(&self, program: &str, args: &[&str]) -> bool {
-        self.calls.borrow().iter().any(|call| {
-            call.iter()
-                .map(String::as_str)
-                .eq(std::iter::once(program).chain(args.iter().copied()))
-        })
-    }
-}
-
-impl Runner for Rc<Fake> {
-    fn output(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
-        self.record(program, args);
-        let success = |stdout: String| {
-            Ok(CommandOutput {
-                stdout,
-                ..Default::default()
-            })
-        };
+impl Options {
+    fn respond(&self, program: &str, args: &[&str]) -> Result<(i32, String)> {
+        let success = |stdout: String| Ok((0, stdout));
+        let failure = || Ok((1, String::new()));
         match (program, args) {
             ("cargo", ["-vV"]) => success("host: x86_64-unknown-linux-gnu\n".into()),
             ("rustc", ["-vV"]) if !self.rustc.is_empty() => success(self.rustc.into()),
@@ -82,20 +56,14 @@ impl Runner for Rc<Fake> {
                 "user:x:1000:1000::/home/user:{}\n",
                 self.login_shell
             )),
-            _ => Ok(CommandOutput {
-                code: 1,
-                ..Default::default()
-            }),
-        }
-    }
-
-    fn run(&self, program: &str, args: &[&str]) -> Result<()> {
-        self.record(program, args);
-        match (program, args) {
-            ("cargo", _) if self.build_fails => Err(error("cargo failed")),
+            ("rustc" | "xdg-user-dir" | "getent" | "dconf", _)
+            | ("systemctl", ["--user", "show-environment" | "reset-failed", ..])
+            | ("gsettings", ["get", ..] | ["set", "org.gnome.desktop.interface", ..])
+            | (_, ["display-scale", "--no-reload"]) => failure(),
+            ("cargo", _) if self.build_fails => failure(),
             ("niri", ["validate", "-c", path]) if self.invalid_niri => {
                 assert!(Path::new(path).with_file_name("outputs.kdl").is_file());
-                Err(error("invalid generated output"))
+                failure()
             }
             ("cargo", [targets @ .., "--target-dir", target]) => {
                 let host = targets
@@ -115,12 +83,18 @@ impl Runner for Rc<Fake> {
                     fs::write(&binary, b"staged executable")?;
                     fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))?;
                 }
-                Ok(())
+                success(String::new())
             }
-            ("flock", [path, "true"]) => Ok(fs::File::open(path)?.lock()?),
-            ("sudo", ["chmod", ..]) if self.chmod_fails => Err(error("chmod failed")),
-            ("git", _) if self.clone_fails => Err(error("git clone failed")),
-            ("git", ["init", "--quiet", repo]) => Ok(fs::create_dir_all(repo)?),
+            ("flock", [path, "true"]) => {
+                fs::File::open(path)?.lock()?;
+                success(String::new())
+            }
+            ("sudo", ["chmod", ..]) if self.chmod_fails => failure(),
+            ("git", _) if self.clone_fails => failure(),
+            ("git", ["init", "--quiet", repo]) => {
+                fs::create_dir_all(repo)?;
+                success(String::new())
+            }
             (
                 "git",
                 [
@@ -141,48 +115,40 @@ impl Runner for Rc<Fake> {
                         "return {'LazyVim/LazyVim'}",
                     )?;
                 }
-                Ok(())
+                success(String::new())
             }
             ("gsettings", ["set", "org.blueman.general", "notification-daemon", "false"])
                 if self.pairing_fails =>
             {
-                Err(error("no active session bus"))
+                failure()
             }
             _ if !self.binary_fails.is_empty()
                 && Path::new(program)
                     .file_name()
                     .is_some_and(|name| name == self.binary_fails) =>
             {
-                Err(error("binary validation failed"))
+                failure()
             }
-            _ => Ok(()),
+            _ => success(String::new()),
         }
-    }
-
-    fn confirm(&self, _: &str) -> Result<bool> {
-        Ok(!self.decline)
-    }
-    fn confirm_explicit(&self, prompt: &str) -> Result<bool> {
-        self.record("confirm_explicit", &[prompt]);
-        Ok(!self.decline)
-    }
-    fn input(&self, _: &str) -> Result<String> {
-        Err(error("unexpected input"))
-    }
-    fn available(&self, program: &str) -> bool {
-        matches!(
-            program,
-            "gsettings" | "xdg-user-dir" | "xdg-user-dirs-update" | "papirus-folders"
-        )
-    }
-    fn message(&self, message: std::fmt::Arguments<'_>, _: bool) {
-        self.messages.borrow_mut().push(message.to_string());
     }
 }
 
-fn fixture(fake: Fake) -> (TempDir, Installer, Rc<Fake>) {
+fn called(calls: &RefCell<Calls>, program: &str, args: &[&str]) -> bool {
+    let call = format!("{program} {}", args.join(" "));
+    calls.borrow().log.contains(&call)
+}
+
+fn fixture(options: Options) -> (TempDir, Installer, Rc<RefCell<Calls>>) {
     let temp = tempfile::tempdir().unwrap();
-    let fake = Rc::new(fake);
+    let fake = Rc::new(RefCell::new(Calls {
+        decline: options.decline,
+        unavailable: vec!["dconf".into(), "gtk-update-icon-cache".into()],
+        respond: Some(Box::new(move |_, program, args| {
+            Some(options.respond(program, args))
+        })),
+        ..Calls::default()
+    }));
     let installer = Installer {
         source: temp.path().join("checkout"),
         home: temp.path().join("home"),
@@ -200,7 +166,10 @@ fn fixture(fake: Fake) -> (TempDir, Installer, Rc<Fake>) {
             .map(str::to_owned)
             .collect(),
         ),
-        ..crate::test_support::installer(Rc::clone(&fake))
+        ..crate::test_support::installer(Fake {
+            calls: Rc::clone(&fake),
+            fixture: temp.path().into(),
+        })
     };
     for dir in [
         "config/niri",
@@ -274,7 +243,7 @@ fn write(path: PathBuf, contents: &str) {
 
 #[test]
 fn declined_backup_stops_before_overwrite() {
-    let (_temp, mut installer, _) = fixture(Fake {
+    let (_temp, mut installer, _) = fixture(Options {
         decline: true,
         ..Default::default()
     });
@@ -286,7 +255,7 @@ fn declined_backup_stops_before_overwrite() {
 
 #[test]
 fn backup_preserves_generated_config_mimeapps_and_dangling_links() {
-    let (_temp, mut installer, _) = fixture(Fake::default());
+    let (_temp, mut installer, _) = fixture(Options::default());
     write(
         installer.user(".config/gtk-3.0/settings.ini"),
         "old GTK settings",
@@ -318,7 +287,7 @@ fn backup_preserves_generated_config_mimeapps_and_dangling_links() {
 
 #[test]
 fn new_backup_keeps_the_oldest_and_two_newest_generated_backups() {
-    let (_temp, mut installer, _) = fixture(Fake::default());
+    let (_temp, mut installer, _) = fixture(Options::default());
     for name in [
         ".config-backup-100.aaaaaa",
         ".config-backup-200.bbbbbb",
@@ -360,7 +329,7 @@ fn new_backup_keeps_the_oldest_and_two_newest_generated_backups() {
 
 #[test]
 fn failed_directory_publication_leaves_previous_config() {
-    let (temp, installer, _) = fixture(Fake::default());
+    let (temp, installer, _) = fixture(Options::default());
     let old = installer.user(".config/niri/config.kdl");
     write(old.clone(), "previous config");
     assert!(replace_directory(&temp.path().join("missing-stage"), old.parent().unwrap()).is_err());
@@ -370,7 +339,7 @@ fn failed_directory_publication_leaves_previous_config() {
 #[test]
 fn build_and_binary_validation_failures_leave_configs_untouched() {
     for binary in ["cargo", "hype-notch", "hype-control", "hype-status"] {
-        let (_temp, mut installer, _) = fixture(Fake {
+        let (_temp, mut installer, _) = fixture(Options {
             build_fails: binary == "cargo",
             binary_fails: binary,
             ..Default::default()
@@ -385,19 +354,20 @@ fn build_and_binary_validation_failures_leave_configs_untouched() {
 
 #[test]
 fn only_the_stealth_build_requests_its_binary_and_uses_the_desktop_cache() {
-    let (_temp, mut installer, fake) = fixture(Fake::default());
+    let (_temp, mut installer, fake) = fixture(Options::default());
     let release = installer.build_programs().unwrap();
     assert!(!release.join("stealth").exists());
     let stealth = installer.build_stealth().unwrap();
     assert!(stealth.path().join("stealth").exists());
     assert!(!release.join("stealth").exists());
-    let calls = fake.calls.borrow();
+    let calls = fake.borrow();
     let builds: Vec<_> = calls
+        .log
         .iter()
-        .filter(|call| call[..2] == ["cargo", "build"])
+        .filter(|call| call.starts_with("cargo build "))
         .collect();
     assert_eq!(builds.len(), 2);
-    assert_eq!(builds[0].last(), builds[1].last());
+    assert_eq!(builds[0].rsplit(' ').next(), builds[1].rsplit(' ').next());
 }
 
 #[test]
@@ -447,7 +417,7 @@ fn shared_cargo_cache_prunes_only_for_a_reported_toolchain_change() {
         ("rustc 1.99.0\nhost: x\n", true),
         ("error: no default toolchain\n", false),
     ] {
-        let (_temp, installer, _) = fixture(Fake {
+        let (_temp, installer, _) = fixture(Options {
             rustc,
             ..Default::default()
         });
@@ -471,20 +441,20 @@ fn shared_cargo_cache_prunes_only_for_a_reported_toolchain_change() {
 
 #[test]
 fn hype_flow_builds_into_the_persistent_flow_cache() {
-    let (_temp, mut installer, fake) = fixture(Fake::default());
+    let (_temp, mut installer, fake) = fixture(Options::default());
     installer.optional_groups = Some(vec!["hype-flow".into()]);
     installer.setup_hype_flow().unwrap();
     let target = installer.user(".cache/hype-niri/flow-target");
     assert!(target.join(CACHE_LOCK).is_file());
-    assert!(fake.calls.borrow().iter().any(|call| {
-        call[..2] == ["cargo", "build"]
-            && call.ends_with(&["--target-dir".into(), target.display().to_string()])
+    assert!(fake.borrow().log.iter().any(|call| {
+        call.starts_with("cargo build ")
+            && call.ends_with(&format!(" --target-dir {}", target.display()))
     }));
 }
 
 #[test]
 fn shared_cargo_cache_rejects_writable_directories() {
-    let (_temp, installer, _) = fixture(Fake::default());
+    let (_temp, installer, _) = fixture(Options::default());
     let (target, lease) = installer
         .cargo_cache(".cache/hype-niri/flow-target")
         .unwrap();
@@ -500,7 +470,7 @@ fn shared_cargo_cache_rejects_writable_directories() {
 
 #[test]
 fn failed_niri_stage_keeps_existing_scripts_and_configuration() {
-    let (_temp, mut installer, _) = fixture(Fake::default());
+    let (_temp, mut installer, _) = fixture(Options::default());
     fs::remove_dir_all(installer.source.join("config/niri")).unwrap();
     let old = installer.user(".config/niri/config.kdl");
     write(old.clone(), "previous config");
@@ -513,7 +483,7 @@ fn failed_niri_stage_keeps_existing_scripts_and_configuration() {
 
 #[test]
 fn invalid_staged_config_is_rejected_before_any_publication() {
-    let (_temp, mut installer, fake) = fixture(Fake {
+    let (_temp, mut installer, fake) = fixture(Options {
         invalid_niri: true,
         ..Default::default()
     });
@@ -529,7 +499,13 @@ fn invalid_staged_config_is_rejected_before_any_publication() {
     assert_eq!(fs::read_to_string(outputs).unwrap(), "saved monitor config");
     assert_eq!(fs::read_to_string(launcher).unwrap(), "original launcher");
     assert!(!installer.user(".config/waybar").exists());
-    assert!(!fake.calls.borrow().iter().any(|call| call[0] == "pkill"));
+    assert!(
+        !fake
+            .borrow()
+            .log
+            .iter()
+            .any(|call| call.starts_with("pkill "))
+    );
 }
 
 #[test]
@@ -550,7 +526,7 @@ fn failed_publication_restores_all_earlier_directories() {
 
 #[test]
 fn binaries_are_executable_and_legacy_links_retire_after_publish() {
-    let (_temp, mut installer, fake) = fixture(Fake::default());
+    let (_temp, mut installer, fake) = fixture(Options::default());
     write(
         installer.user(".config/scripts/fullscreen-toggle.sh"),
         "legacy script",
@@ -573,7 +549,11 @@ fn binaries_are_executable_and_legacy_links_retire_after_publish() {
     );
     installer.copy_configs().unwrap();
     let uid = effective_uid().to_string();
-    assert!(fake.called("pkill", &["-USR2", "-x", "-U", &uid, "waybar"]));
+    assert!(called(
+        &fake,
+        "pkill",
+        &["-USR2", "-x", "-U", &uid, "waybar"]
+    ));
     let scripts = installer.user(".config/scripts");
     assert_ne!(
         scripts
@@ -644,10 +624,10 @@ fn binaries_are_executable_and_legacy_links_retire_after_publish() {
     }
     installer.build_programs().unwrap();
     assert_eq!(
-        fake.calls
-            .borrow()
+        fake.borrow()
+            .log
             .iter()
-            .filter(|call| call[..2] == ["cargo", "build"])
+            .filter(|call| call.starts_with("cargo build "))
             .count(),
         1
     );
@@ -655,7 +635,7 @@ fn binaries_are_executable_and_legacy_links_retire_after_publish() {
 
 #[test]
 fn reinstall_preserves_monitor_settings_and_moves_existing_drive_links() {
-    let (temp, mut installer, _) = fixture(Fake::default());
+    let (temp, mut installer, _) = fixture(Options::default());
     let saved = installer.user(".config/niri/outputs.kdl");
     write(saved.clone(), "output settings");
     let drives = installer.user("Drives");
@@ -695,7 +675,7 @@ fn reinstall_preserves_monitor_settings_and_moves_existing_drive_links() {
 
 #[test]
 fn republish_keeps_live_opacity_or_the_repository_default() {
-    let (_temp, mut installer, _) = fixture(Fake::default());
+    let (_temp, mut installer, _) = fixture(Options::default());
     write(
         installer.source.join("config/niri/opacity.kdl"),
         "default opacity",
@@ -710,7 +690,7 @@ fn republish_keeps_live_opacity_or_the_repository_default() {
 
 #[test]
 fn wallpaper_seed_handles_large_directories_and_keeps_existing_files_and_pointer() {
-    let (_temp, mut installer, _) = fixture(Fake::default());
+    let (_temp, mut installer, _) = fixture(Options::default());
     let wallpapers = installer.user("pictures/wallpapers");
     let first = wallpapers.join("00000 wallpaper.jpg");
     write(first.clone(), "user wallpaper");
@@ -739,7 +719,7 @@ fn wallpaper_seed_handles_large_directories_and_keeps_existing_files_and_pointer
 
 #[test]
 fn user_data_symlinks_stay_linked_without_copying_unrelated_collections() {
-    let (temp, mut installer, _) = fixture(Fake::default());
+    let (temp, mut installer, _) = fixture(Options::default());
     for (name, entry) in [
         ("pictures", "photo-collection"),
         (".cache", "unrelated-cache"),
@@ -764,7 +744,7 @@ fn user_data_symlinks_stay_linked_without_copying_unrelated_collections() {
 
 #[test]
 fn configs_phase_backs_up_existing_user_files_first() {
-    let (_temp, mut installer, _) = fixture(Fake::default());
+    let (_temp, mut installer, _) = fixture(Options::default());
     write(installer.user(".config/niri/config.kdl"), "user Niri");
     installer.run_phase("configs").unwrap();
     assert_eq!(
@@ -775,7 +755,7 @@ fn configs_phase_backs_up_existing_user_files_first() {
 
 #[test]
 fn top_level_config_symlink_target_remains_untouched() {
-    let (temp, mut installer, _) = fixture(Fake::default());
+    let (temp, mut installer, _) = fixture(Options::default());
     let external = temp.path().join("external-dotfiles");
     write(external.join("niri/config.kdl"), "external Niri");
     write(external.join("sentinel"), "unrelated settings");
@@ -810,7 +790,7 @@ fn top_level_config_symlink_target_remains_untouched() {
 
 #[test]
 fn generated_gtk_theme_detaches_directory_and_safely_replaces_settings_link() {
-    let (temp, mut installer, _) = fixture(Fake::default());
+    let (temp, mut installer, _) = fixture(Options::default());
     let original = temp.path().join("external-theme");
     write(original.join("settings.ini"), "original GTK3 settings");
     let gtk4 = temp.path().join("external-gtk4-settings");
@@ -838,7 +818,7 @@ fn generated_gtk_theme_detaches_directory_and_safely_replaces_settings_link() {
 
 #[test]
 fn papirus_folders_keeps_icon_caches_readable() {
-    let (_temp, mut installer, fake) = fixture(Fake::default());
+    let (_temp, mut installer, fake) = fixture(Options::default());
     let icons = installer.system("/usr/share/icons");
     let cache = |theme: &str| icons.join(theme).join("icon-theme.cache");
     for (theme, mode) in [
@@ -851,7 +831,8 @@ fn papirus_folders_keeps_icon_caches_readable() {
     }
     installer.setup_gtk().unwrap();
     let theme = icons.join("Papirus-Dark");
-    assert!(fake.called(
+    assert!(called(
+        &fake,
         "sh",
         &[
             "-c",
@@ -864,7 +845,8 @@ fn papirus_folders_keeps_icon_caches_readable() {
         ]
     ));
     let (dark, light) = (cache("Papirus-Dark"), cache("Papirus-Light"));
-    assert!(fake.called(
+    assert!(called(
+        &fake,
         "sudo",
         &[
             "chmod",
@@ -876,33 +858,35 @@ fn papirus_folders_keeps_icon_caches_readable() {
     for theme in ["Papirus-Dark", "Papirus-Light"] {
         fs::set_permissions(cache(theme), fs::Permissions::from_mode(0o644)).unwrap();
     }
-    fake.calls.borrow_mut().clear();
+    fake.borrow_mut().log.clear();
     installer.setup_gtk().unwrap();
     assert!(
         !fake
-            .calls
             .borrow()
+            .log
             .iter()
-            .any(|call| call.join(" ").starts_with("sudo chmod"))
+            .any(|call| call.starts_with("sudo chmod"))
     );
 }
 
 #[test]
 fn unreadable_papirus_caches_only_warn_when_sudo_chmod_fails() {
-    let (_temp, mut installer, fake) = fixture(Fake {
+    let (_temp, mut installer, fake) = fixture(Options {
         chmod_fails: true,
-        ..Fake::default()
+        ..Options::default()
     });
     let cache = installer.system("/usr/share/icons/Papirus-Dark/icon-theme.cache");
     write(cache.clone(), "cache");
     fs::set_permissions(&cache, fs::Permissions::from_mode(0o600)).unwrap();
     installer.setup_gtk().unwrap();
-    assert!(fake.called("sudo", &["chmod", "0644", cache.to_str().unwrap()]));
-    assert!(
-        fake.messages.borrow().iter().any(|message| {
-            message.starts_with("Could not make the Papirus icon caches readable")
-        })
-    );
+    assert!(called(
+        &fake,
+        "sudo",
+        &["chmod", "0644", cache.to_str().unwrap()]
+    ));
+    assert!(fake.borrow().messages.iter().any(|(message, _)| {
+        message.starts_with("Could not make the Papirus icon caches readable")
+    }));
 }
 
 #[test]
@@ -938,7 +922,7 @@ fn papirus_folders_runs_with_a_readable_umask_and_forwards_arguments() {
 #[test]
 fn user_dirs_adopt_legacy_and_keep_nonempty_conflicts_and_external_paths() {
     let external = tempfile::tempdir().unwrap();
-    let (_temp, mut installer, fake) = fixture(Fake {
+    let (_temp, mut installer, fake) = fixture(Options {
         configured_dir: Some(external.path().to_path_buf()),
         ..Default::default()
     });
@@ -967,7 +951,8 @@ fn user_dirs_adopt_legacy_and_keep_nonempty_conflicts_and_external_paths() {
         assert!(installer.user(dir).is_dir(), "{dir}");
     }
     for (name, dir) in [("PICTURES", "pictures"), ("DOWNLOAD", "downloads")] {
-        assert!(fake.called(
+        assert!(called(
+            &fake,
             "xdg-user-dirs-update",
             &["--set", name, installer.user(dir).to_str().unwrap()]
         ));
@@ -976,7 +961,7 @@ fn user_dirs_adopt_legacy_and_keep_nonempty_conflicts_and_external_paths() {
 
 #[test]
 fn lazyvim_clones_once_backs_up_old_settings_and_removes_git_metadata() {
-    let (_temp, mut installer, fake) = fixture(Fake::default());
+    let (_temp, mut installer, fake) = fixture(Options::default());
     let config = installer.user(".config/nvim");
     write(config.join("init.lua"), "old settings");
     installer.setup_lazyvim().unwrap();
@@ -1002,10 +987,10 @@ fn lazyvim_clones_once_backs_up_old_settings_and_removes_git_metadata() {
             .starts_with("-- customized")
     );
     assert_eq!(
-        fake.calls
-            .borrow()
+        fake.borrow()
+            .log
             .iter()
-            .filter(|call| call[0] == "git")
+            .filter(|call| call.starts_with("git "))
             .count(),
         1
     );
@@ -1014,7 +999,7 @@ fn lazyvim_clones_once_backs_up_old_settings_and_removes_git_metadata() {
 #[test]
 fn failed_or_incomplete_lazyvim_clone_keeps_previous_config_and_cleans_stage() {
     for clone_fails in [false, true] {
-        let (_temp, mut installer, _) = fixture(Fake {
+        let (_temp, mut installer, _) = fixture(Options {
             clone_fails,
             clone_incomplete: !clone_fails,
             ..Default::default()
@@ -1029,7 +1014,7 @@ fn failed_or_incomplete_lazyvim_clone_keeps_previous_config_and_cleans_stage() {
 
 #[test]
 fn default_browser_updates_mime_defaults_idempotently_and_keeps_other_settings() {
-    let (_temp, installer, _) = fixture(Fake::default());
+    let (_temp, installer, _) = fixture(Options::default());
     let mime = installer.user(".config/mimeapps.list");
     installer.set_default_browser().unwrap();
     assert!(
@@ -1066,7 +1051,7 @@ fn default_browser_updates_mime_defaults_idempotently_and_keeps_other_settings()
 
 #[test]
 fn default_browser_keeps_original_mimeapps_after_read_error() {
-    let (_temp, installer, _) = fixture(Fake::default());
+    let (_temp, installer, _) = fixture(Options::default());
     let mime = installer.user(".config/mimeapps.list");
     fs::create_dir_all(mime.parent().unwrap()).unwrap();
     let original = b"[Default Applications]\ntext/html=firefox.desktop;\n\xff";
@@ -1077,7 +1062,7 @@ fn default_browser_keeps_original_mimeapps_after_read_error() {
 
 #[test]
 fn bluetooth_pairing_failure_allows_service_and_audio_config_installation() {
-    let (temp, mut installer, fake) = fixture(Fake {
+    let (temp, mut installer, fake) = fixture(Options {
         pairing_fails: true,
         ..Default::default()
     });
@@ -1089,7 +1074,8 @@ fn bluetooth_pairing_failure_allows_service_and_audio_config_installation() {
     fs::create_dir(installer.user(".config")).unwrap();
     symlink(&external, installer.user(".config/systemd")).unwrap();
     installer.setup_desktop_integrations().unwrap();
-    assert!(fake.called(
+    assert!(called(
+        &fake,
         "gsettings",
         &["set", "org.blueman.general", "notification-daemon", "false"]
     ));
@@ -1116,12 +1102,12 @@ fn bluetooth_pairing_failure_allows_service_and_audio_config_installation() {
         fs::read_link(installer.user(".config/systemd/user/localsearch-3.service")).unwrap(),
         Path::new("/dev/null")
     );
-    assert!(!fake.called("systemctl", &["--user", "daemon-reload"]));
+    assert!(!called(&fake, "systemctl", &["--user", "daemon-reload"]));
 }
 
 #[test]
 fn indexer_unmask_survives_later_installs() {
-    let (_temp, mut installer, _) = fixture(Fake::default());
+    let (_temp, mut installer, _) = fixture(Options::default());
     installer.setup_desktop_integrations().unwrap();
     let unit = installer.user(".config/systemd/user/localsearch-3.service");
     assert_eq!(fs::read_link(&unit).unwrap(), Path::new("/dev/null"));
@@ -1132,7 +1118,7 @@ fn indexer_unmask_survives_later_installs() {
 
 #[test]
 fn indexer_mask_keeps_an_existing_user_unit() {
-    let (_temp, mut installer, _) = fixture(Fake::default());
+    let (_temp, mut installer, _) = fixture(Options::default());
     let unit = installer.user(".config/systemd/user/localsearch-3.service");
     fs::create_dir_all(unit.parent().unwrap()).unwrap();
     symlink("/usr/lib/systemd/user/localsearch-3.service", &unit).unwrap();
@@ -1146,7 +1132,7 @@ fn indexer_mask_keeps_an_existing_user_unit() {
 
 #[test]
 fn blueman_cleanup_removes_old_wrappers_and_keeps_user_overrides() {
-    let (_temp, mut installer, fake) = fixture(Fake {
+    let (_temp, mut installer, fake) = fixture(Options {
         manager_running: true,
         ..Default::default()
     });
@@ -1170,11 +1156,12 @@ fn blueman_cleanup_removes_old_wrappers_and_keeps_user_overrides() {
     assert!(!entry.exists());
     assert!(!dropin.join("hype-niri.conf").exists());
     assert!(!applet.exists());
-    assert!(!fake.called(
+    assert!(!called(
+        &fake,
         "gsettings",
         &["set", "org.blueman.general", "notification-daemon", "false"]
     ));
-    assert!(fake.called("systemctl", &["--user", "daemon-reload"]));
+    assert!(called(&fake, "systemctl", &["--user", "daemon-reload"]));
     let custom = "[Desktop Entry]\nExec=blueman-manager --custom\n";
     write(entry.clone(), custom);
     write(dropin.join("hype-niri.conf"), "installer override");
@@ -1190,7 +1177,7 @@ fn blueman_cleanup_removes_old_wrappers_and_keeps_user_overrides() {
 
 #[test]
 fn existing_blueman_gains_native_escape_when_extra_is_skipped() {
-    let (_temp, mut installer, _) = fixture(Fake::default());
+    let (_temp, mut installer, _) = fixture(Options::default());
     installer.optional_groups = Some(Vec::new());
     write(
         installer.system("/usr/share/applications/blueman-manager.desktop"),
@@ -1227,23 +1214,20 @@ fn existing_blueman_gains_native_escape_when_extra_is_skipped() {
 
 #[test]
 fn updater_rebuilds_and_replaces_its_registered_binary() {
-    let (_temp, installer, fake) = fixture(Fake::default());
+    let (_temp, installer, fake) = fixture(Options::default());
     let first = installer.home.join("previous-installer");
     write(first.clone(), "previous executable");
     let launcher = installer.publish_cli(&first).unwrap();
     installer.refresh_cli().unwrap();
     assert_eq!(fs::read_to_string(launcher).unwrap(), "staged executable");
-    assert!(fake.calls.borrow().iter().any(|call| {
-        call[..2] == ["cargo", "build"]
-            && call
-                .windows(2)
-                .any(|args| args == ["--package", "hype-install"])
+    assert!(fake.borrow().log.iter().any(|call| {
+        call.starts_with("cargo build ") && call.contains(" --package hype-install ")
     }));
 }
 
 #[test]
 fn updater_keeps_the_previous_binary_if_the_new_build_fails() {
-    let (_temp, installer, _) = fixture(Fake {
+    let (_temp, installer, _) = fixture(Options {
         build_fails: true,
         ..Default::default()
     });
@@ -1257,7 +1241,7 @@ fn updater_keeps_the_previous_binary_if_the_new_build_fails() {
 #[test]
 fn stale_audio_service_removes_legacy_links_without_touching_sources() {
     for manager_running in [false, true] {
-        let (temp, installer, fake) = fixture(Fake {
+        let (temp, installer, fake) = fixture(Options {
             manager_running,
             ..Default::default()
         });
@@ -1277,7 +1261,8 @@ fn stale_audio_service_removes_legacy_links_without_touching_sources() {
         assert!(!unit.is_symlink());
         assert!(external.is_file());
         if manager_running {
-            assert!(fake.called(
+            assert!(called(
+                &fake,
                 "systemctl",
                 &["--user", "disable", "--now", "audio-jack-switch.service"]
             ));
@@ -1303,7 +1288,7 @@ fn audio_cleanup_leaves_working_units_and_other_commands() {
             None,
         ),
     ] {
-        let (_temp, installer, fake) = fixture(Fake {
+        let (_temp, installer, fake) = fixture(Options {
             manager_running: true,
             ..Default::default()
         });
@@ -1316,7 +1301,7 @@ fn audio_cleanup_leaves_working_units_and_other_commands() {
         }
         installer.remove_stale_audio_service().unwrap();
         assert_eq!(fs::read_to_string(unit).unwrap(), command);
-        assert!(fake.calls.borrow().is_empty());
+        assert!(fake.borrow().log.is_empty());
     }
 }
 
@@ -1338,7 +1323,7 @@ fn blueman_connection_alerts_move_to_notifications_without_overriding_user_choic
             Some("['StatusIcon', 'ShowConnected', '!ConnectionNotifier']"),
         ),
     ] {
-        let (_temp, mut installer, fake) = fixture(Fake {
+        let (_temp, mut installer, fake) = fixture(Options {
             blueman_plugins: current.into(),
             ..Default::default()
         });
@@ -1349,7 +1334,8 @@ fn blueman_connection_alerts_move_to_notifications_without_overriding_user_choic
         });
         installer.setup_desktop_integrations().unwrap();
         let set = |value: &str| {
-            fake.called(
+            called(
+                &fake,
                 "gsettings",
                 &["set", "org.blueman.general", "plugin-list", value],
             )
@@ -1357,8 +1343,9 @@ fn blueman_connection_alerts_move_to_notifications_without_overriding_user_choic
         if let Some(value) = expected {
             assert!(set(value));
         } else {
-            assert!(!fake.calls.borrow().iter().any(|call| {
-                call.get(3).is_some_and(|key| key == "plugin-list") && call[1] == "set"
+            assert!(!fake.borrow().log.iter().any(|call| {
+                let words: Vec<_> = call.split(' ').collect();
+                words.get(3) == Some(&"plugin-list") && words.get(1) == Some(&"set")
             }));
         }
     }
@@ -1376,27 +1363,24 @@ fn tracker_indexing_preserves_user_exclusions_and_appends_only_missing_entries()
         (all.as_str(), None),
         ("", None),
     ] {
-        let (_temp, installer, fake) = fixture(Fake {
+        let (_temp, installer, fake) = fixture(Options {
             tracker_list: current.into(),
             ..Default::default()
         });
         installer.configure_file_indexing().unwrap();
-        let calls = fake.calls.borrow();
+        let calls = fake.borrow();
         let writes: Vec<_> = calls
+            .log
             .iter()
-            .filter(|call| call.get(1).is_some_and(|arg| arg == "set"))
+            .filter(|call| call.split(' ').nth(1) == Some("set"))
             .collect();
         if let Some(value) = expected {
             assert_eq!(writes.len(), 1);
             assert_eq!(
-                writes[0],
-                &[
-                    "gsettings",
-                    "set",
-                    "org.freedesktop.Tracker3.Miner.Files",
-                    "ignored-directories",
-                    value
-                ]
+                *writes[0],
+                format!(
+                    "gsettings set org.freedesktop.Tracker3.Miner.Files ignored-directories {value}"
+                )
             );
         } else {
             assert!(writes.is_empty());
@@ -1406,13 +1390,14 @@ fn tracker_indexing_preserves_user_exclusions_and_appends_only_missing_entries()
 
 #[test]
 fn core_selection_skips_optional_app_setup_and_persists_empty_tray_policy() {
-    let (_temp, mut installer, fake) = fixture(Fake::default());
+    let (_temp, mut installer, fake) = fixture(Options::default());
     installer.optional_groups = Some(Vec::new());
     installer.setup_lazyvim().unwrap();
     installer.setup_desktop_integrations().unwrap();
     assert!(!installer.user(".config/nvim").exists());
     assert!(!installer.user(".config/mimeapps.list").exists());
-    assert!(!fake.called(
+    assert!(!called(
+        &fake,
         "gsettings",
         &["set", "org.blueman.general", "notification-daemon", "false"]
     ));
@@ -1447,7 +1432,7 @@ fn core_selection_skips_optional_app_setup_and_persists_empty_tray_policy() {
 
 #[test]
 fn selected_firefox_sets_firefox_defaults_and_persists_selected_groups() {
-    let (_temp, mut installer, _) = fixture(Fake::default());
+    let (_temp, mut installer, _) = fixture(Options::default());
     installer.optional_groups = Some(vec!["browser-firefox".into(), "bluetooth".into()]);
     installer.set_default_browser().unwrap();
     let defaults = fs::read_to_string(installer.user(".config/mimeapps.list")).unwrap();
@@ -1462,7 +1447,7 @@ fn selected_firefox_sets_firefox_defaults_and_persists_selected_groups() {
 
 #[test]
 fn selected_indicators_are_added_to_the_staged_waybar_group() {
-    let (_temp, mut installer, _) = fixture(Fake::default());
+    let (_temp, mut installer, _) = fixture(Options::default());
     installer.optional_groups = Some(vec!["warp".into(), "stealth".into(), "bluetooth".into()]);
     installer.copy_configs().unwrap();
     assert!(
@@ -1481,7 +1466,7 @@ fn repository_waybar_template_has_the_connectivity_group_the_installer_rewrites(
 
 #[test]
 fn package_phase_selection_can_be_saved_for_later_manual_phases() {
-    let (_temp, mut installer, _fake) = fixture(Fake::default());
+    let (_temp, mut installer, _fake) = fixture(Options::default());
     installer.optional_groups = Some(vec!["bluetooth".into(), "editor-neovim".into()]);
     installer.save_optional_groups().unwrap();
     let path = installer.user(".config/hype-niri/optional-groups");
@@ -1500,7 +1485,7 @@ fn package_phase_selection_can_be_saved_for_later_manual_phases() {
 
 #[test]
 fn optional_cursor_theme_is_applied_only_when_selected() {
-    let (_temp, mut installer, _) = fixture(Fake::default());
+    let (_temp, mut installer, _) = fixture(Options::default());
     fs::write(
         installer.source.join("config/niri/config.kdl"),
         "cursor {\n    xcursor-theme \"Adwaita\"\n}\n",
@@ -1524,7 +1509,7 @@ fn optional_cursor_theme_is_applied_only_when_selected() {
 
 #[test]
 fn user_icon_theme_index_follows_the_installed_papirus() {
-    let (_temp, installer, _) = fixture(Fake::default());
+    let (_temp, installer, _) = fixture(Options::default());
     let index = installer.user(".local/share/icons/Papirus-Dark/index.theme");
     installer.setup_tray_icons().unwrap();
     assert_eq!(fs::read_to_string(&index).unwrap(), "Papirus Dark");
@@ -1546,31 +1531,41 @@ fn login_shell_comes_from_passwd_and_a_decline_is_remembered() {
         ("/bin/bash", false, true),
         ("/bin/bash", true, false),
     ] {
-        let (_temp, mut installer, fake) = fixture(Fake {
+        let (_temp, mut installer, fake) = fixture(Options {
             login_shell: shell,
             decline,
             ..Default::default()
         });
         installer.setup_shell().unwrap();
         let chsh = ["chsh", "-s", "/usr/bin/zsh", "user"];
-        assert_eq!(fake.called("sudo", &chsh), changed, "{shell} {decline}");
-        let asked = fake.called("confirm_explicit", &["Change default shell to zsh?"]);
+        assert_eq!(called(&fake, "sudo", &chsh), changed, "{shell} {decline}");
+        let asked = fake
+            .borrow()
+            .prompts
+            .iter()
+            .any(|prompt| prompt == "Change default shell to zsh?");
         assert_eq!(asked, shell != "/usr/bin/zsh", "{shell} {decline}");
         let marker = installer.user(".config/hype-niri/zsh-declined");
         assert_eq!(marker.exists(), decline, "{shell} {decline}");
     }
-    let (_temp, mut installer, fake) = fixture(Fake {
+    let (_temp, mut installer, fake) = fixture(Options {
         login_shell: "/bin/bash",
         ..Default::default()
     });
     write(installer.user(".config/hype-niri/zsh-declined"), "");
     installer.setup_shell().unwrap();
-    assert!(!fake.calls.borrow().iter().any(|call| call[0] == "sudo"));
+    assert!(
+        !fake
+            .borrow()
+            .log
+            .iter()
+            .any(|call| call.starts_with("sudo "))
+    );
 }
 
 #[test]
 fn toolchain_setup_moves_to_zshrc_local_once() {
-    let shell = || Fake {
+    let shell = || Options {
         login_shell: "/usr/bin/zsh",
         ..Default::default()
     };
@@ -1619,23 +1614,23 @@ fn toolchain_setup_moves_to_zshrc_local_once() {
         fs::read_to_string(installer.user(".zshrc.local")).unwrap(),
         "alias ll='ls -l'\n"
     );
-    assert!(fake.messages.borrow().iter().any(|message| {
+    assert!(fake.borrow().messages.iter().any(|(message, _)| {
         message.starts_with("~/.zshrc.local does not set up") && message.ends_with(TOOLCHAIN_SETUP)
     }));
-    fake.messages.borrow_mut().clear();
+    fake.borrow_mut().messages.clear();
     write(installer.user(".zshrc.local"), TOOLCHAIN_SETUP);
     installer.setup_shell().unwrap();
     assert!(
-        fake.messages
-            .borrow()
+        fake.borrow()
+            .messages
             .iter()
-            .all(|message| !message.contains(".zshrc.local"))
+            .all(|(message, _)| !message.contains(".zshrc.local"))
     );
 }
 
 #[test]
 fn busy_cargo_cache_waits_through_the_runner() {
-    let (_temp, installer, fake) = fixture(Fake::default());
+    let (_temp, installer, fake) = fixture(Options::default());
     let (target, lease) = installer
         .cargo_cache(".cache/hype-niri/cargo-target")
         .unwrap();
@@ -1648,17 +1643,17 @@ fn busy_cargo_cache_waits_through_the_runner() {
         .unwrap();
     release.join().unwrap();
     let lock = target.join(CACHE_LOCK);
-    assert!(fake.called("flock", &[lock.to_str().unwrap(), "true"]));
+    assert!(called(&fake, "flock", &[lock.to_str().unwrap(), "true"]));
 }
 
 #[test]
 fn failed_display_scale_is_reported() {
-    let (_temp, mut installer, fake) = fixture(Fake::default());
+    let (_temp, mut installer, fake) = fixture(Options::default());
     installer.copy_configs().unwrap();
     assert!(
-        fake.messages
-            .borrow()
+        fake.borrow()
+            .messages
             .iter()
-            .any(|message| message.starts_with("Could not set the display scale"))
+            .any(|(message, _)| message.starts_with("Could not set the display scale"))
     );
 }

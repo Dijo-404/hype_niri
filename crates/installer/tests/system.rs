@@ -148,7 +148,12 @@ impl Fixture {
     }
 
     fn messages(&self) -> Vec<String> {
-        self.calls.borrow().messages.clone()
+        self.calls
+            .borrow()
+            .messages
+            .iter()
+            .map(|(message, _)| message.clone())
+            .collect()
     }
 
     fn prepare_oom(&self) {

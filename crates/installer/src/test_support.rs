@@ -22,16 +22,23 @@ pub(crate) fn installer(runner: impl Runner + 'static) -> Installer {
     }
 }
 
+pub(crate) type Respond = Box<dyn Fn(&Calls, &str, &[&str]) -> Option<Result<(i32, String)>>>;
+
 #[derive(Default)]
 pub(crate) struct Calls {
     pub(crate) log: Vec<String>,
     pub(crate) overrides: HashMap<String, VecDeque<(i32, String)>>,
+    pub(crate) respond: Option<Respond>,
     pub(crate) answer: String,
+    pub(crate) answers: VecDeque<String>,
     pub(crate) unavailable: Vec<String>,
     pub(crate) interrupt: Option<&'static str>,
     pub(crate) decline: bool,
+    pub(crate) unattended: bool,
+    pub(crate) shielded: bool,
     pub(crate) prompts: Vec<String>,
-    pub(crate) messages: Vec<String>,
+    pub(crate) messages: Vec<(String, bool)>,
+    pub(crate) on_message: Option<Box<dyn Fn()>>,
     pub(crate) hooks: HashMap<String, Box<dyn FnOnce()>>,
 }
 
@@ -65,6 +72,12 @@ impl Runner for Fake {
         let (code, stdout) =
             if let Some(response) = calls.overrides.get_mut(key).and_then(VecDeque::pop_front) {
                 response
+            } else if let Some(response) = calls
+                .respond
+                .as_ref()
+                .and_then(|respond| respond(&calls, program, args))
+            {
+                response?
             } else if program == "cp" {
                 assert!(
                     args[args.len() - 2..]
@@ -132,20 +145,36 @@ impl Runner for Fake {
     }
 
     fn confirm_explicit(&self, prompt: &str) -> Result<bool> {
-        match self.calls.borrow().interrupt {
+        let mut calls = self.calls.borrow_mut();
+        calls.prompts.push(prompt.into());
+        match calls.interrupt {
             Some(topic) if prompt.contains(topic) => Err(error("Installation interrupted")),
-            _ => Ok(true),
+            _ => Ok(!calls.decline),
         }
     }
 
-    fn message(&self, message: std::fmt::Arguments<'_>, _: bool) {
-        self.calls.borrow_mut().messages.push(message.to_string());
+    fn message(&self, message: std::fmt::Arguments<'_>, warning: bool) {
+        let mut calls = self.calls.borrow_mut();
+        if let Some(check) = &calls.on_message {
+            check();
+        }
+        calls.messages.push((message.to_string(), warning));
     }
 
     fn input(&self, prompt: &str) -> Result<String> {
         let mut calls = self.calls.borrow_mut();
         calls.prompts.push(prompt.into());
-        Ok(calls.answer.clone())
+        let answer = calls.answers.pop_front();
+        Ok(answer.unwrap_or_else(|| calls.answer.clone()))
+    }
+
+    fn unattended(&self) -> bool {
+        self.calls.borrow().unattended
+    }
+
+    fn shield(&self, active: bool) -> Result<()> {
+        self.calls.borrow_mut().shielded = active;
+        Ok(())
     }
 
     fn available(&self, program: &str) -> bool {

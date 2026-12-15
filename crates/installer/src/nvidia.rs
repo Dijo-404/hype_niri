@@ -536,30 +536,19 @@ impl Installer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CommandOutput, Runner};
-    use std::{
-        cell::RefCell,
-        collections::{HashMap, VecDeque},
-        rc::Rc,
-    };
+    use crate::test_support::{Calls, Fake};
+    use std::{cell::RefCell, rc::Rc};
 
     #[derive(Default)]
-    struct State {
-        calls: Vec<String>,
-        replies: HashMap<String, VecDeque<(i32, String)>>,
+    struct Faults {
         failures: Vec<String>,
         interrupt_on: Option<String>,
         signal_on: Option<(String, libc::c_int)>,
         interrupted: bool,
-        cleaning: bool,
-        messages: Vec<(String, bool)>,
     }
-    struct Fake(Rc<RefCell<State>>);
-    impl Runner for Fake {
-        fn output(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
-            let call = format!("{program} {}", args.join(" "));
-            let mut state = self.0.borrow_mut();
-            let signal = state
+    impl Faults {
+        fn respond(&mut self, calls: &Calls, call: &str) -> Option<Result<(i32, String)>> {
+            let signal = self
                 .signal_on
                 .take_if(|(prefix, _)| call.starts_with(prefix.as_str()));
             if let Some((_, signal)) = signal {
@@ -570,61 +559,17 @@ mod tests {
                 );
                 unsafe { libc::raise(signal) };
             }
-            if state
+            let interrupt = self
                 .interrupt_on
-                .as_ref()
-                .is_some_and(|p| call.starts_with(p))
-            {
-                state.interrupt_on = None;
-                state.interrupted = true;
-                state.calls.push(call);
-                return Err(crate::error("Installation interrupted"));
+                .take_if(|prefix| call.starts_with(prefix.as_str()));
+            self.interrupted |= interrupt.is_some();
+            if interrupt.is_some() || self.interrupted && !calls.shielded {
+                return Some(Err(crate::error("Installation interrupted")));
             }
-            if state.interrupted && !state.cleaning {
-                return Err(crate::error("Installation interrupted"));
+            if self.failures.iter().any(|f| call.starts_with(f)) {
+                return Some(Ok((1, String::new())));
             }
-            state.calls.push(call.clone());
-            let (code, stdout) = state
-                .replies
-                .get_mut(&call)
-                .and_then(VecDeque::pop_front)
-                .unwrap_or_else(|| {
-                    let missing = call == "pacman -T NVIDIA-MODULE";
-                    (if missing { 127 } else { 0 }, String::new())
-                });
-            Ok(CommandOutput {
-                code,
-                stdout,
-                stderr: String::new(),
-            })
-        }
-        fn run(&self, program: &str, args: &[&str]) -> Result<()> {
-            let call = format!("{program} {}", args.join(" "));
-            let failed = self.0.borrow().failures.iter().any(|f| call.starts_with(f));
-            if self.output(program, args)?.success() && !failed {
-                Ok(())
-            } else {
-                Err(crate::error(format!("{program} failed")))
-            }
-        }
-        fn confirm(&self, _: &str) -> Result<bool> {
-            panic!("NVIDIA setup must not prompt")
-        }
-        fn input(&self, _: &str) -> Result<String> {
-            panic!("NVIDIA setup must not prompt")
-        }
-        fn available(&self, _: &str) -> bool {
-            true
-        }
-        fn message(&self, message: std::fmt::Arguments<'_>, warning: bool) {
-            let caught = CAUGHT.load(Ordering::Relaxed);
-            assert_eq!(caught, 0, "held signals must wait for the notice");
-            let message = message.to_string();
-            self.0.borrow_mut().messages.push((message, warning));
-        }
-        fn shield(&self, active: bool) -> Result<()> {
-            self.0.borrow_mut().cleaning = active;
-            Ok(())
+            (call == "pacman -T NVIDIA-MODULE").then(|| Ok((127, String::new())))
         }
     }
 
@@ -645,7 +590,8 @@ mod tests {
         _serial: std::sync::MutexGuard<'static, ()>,
         _dir: tempfile::TempDir,
         installer: Installer,
-        state: Rc<RefCell<State>>,
+        calls: Rc<RefCell<Calls>>,
+        faults: Rc<RefCell<Faults>>,
     }
     impl Fixture {
         fn empty() -> Self {
@@ -659,20 +605,36 @@ mod tests {
                 std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
                 std::fs::copy(repo.join(source), copy).unwrap();
             }
-            let state = Rc::new(RefCell::new(State::default()));
+            let faults = Rc::new(RefCell::new(Faults::default()));
+            let respond = Rc::clone(&faults);
+            let calls = Rc::new(RefCell::new(Calls {
+                respond: Some(Box::new(move |calls, program, args| {
+                    let call = format!("{program} {}", args.join(" "));
+                    respond.borrow_mut().respond(calls, &call)
+                })),
+                on_message: Some(Box::new(|| {
+                    let caught = CAUGHT.load(Ordering::Relaxed);
+                    assert_eq!(caught, 0, "held signals must wait for the notice");
+                })),
+                ..Calls::default()
+            }));
             let installer = Installer {
                 source: dir.path().join("source"),
                 home: dir.path().join("home"),
                 root: dir.path().join("system"),
                 optional_groups: Some(vec!["hardware-nvidia".into()]),
-                ..crate::test_support::installer(Fake(state.clone()))
+                ..crate::test_support::installer(Fake {
+                    calls: calls.clone(),
+                    fixture: dir.path().into(),
+                })
             };
             Self {
                 _catch: HoldSignals::new(catch),
                 _serial: serial,
                 _dir: dir,
                 installer,
-                state,
+                calls,
+                faults,
             }
         }
         fn card(device: &str) -> Self {
@@ -708,22 +670,27 @@ mod tests {
             );
         }
         fn reply(&self, call: &str, code: i32, stdout: &str) {
-            self.state
+            self.calls
                 .borrow_mut()
-                .replies
+                .overrides
                 .entry(call.into())
                 .or_default()
                 .push_back((code, stdout.into()));
         }
         fn mutated(&self) -> bool {
-            self.state
+            self.calls
                 .borrow()
-                .calls
+                .log
                 .iter()
                 .any(|call| call.starts_with("sudo") || call.starts_with("yay"))
         }
         fn decision(&self) -> Decision {
-            self.installer.nvidia_decision().unwrap()
+            let decision = self.installer.nvidia_decision().unwrap();
+            assert!(
+                self.calls.borrow().prompts.is_empty(),
+                "NVIDIA setup must not prompt"
+            );
+            decision
         }
         fn installs(&self, expected: Driver) {
             match self.decision() {
@@ -833,7 +800,7 @@ mod tests {
         assert_eq!(f.decision(), Decision::Present);
         f.setup();
         assert!(f.installer.nvidia.is_none());
-        let messages = &f.state.borrow().messages;
+        let messages = &f.calls.borrow().messages;
         assert_eq!(messages.len(), 1);
         assert!(messages[0].0.contains("already installed"));
         assert!(!messages[0].1, "an installed driver is not a warning");
@@ -937,7 +904,7 @@ mod tests {
         let mut f = Fixture::card("0x28e0");
         f.installer.optional_groups = Some(Vec::new());
         f.installer.setup_nvidia().unwrap();
-        assert!(f.state.borrow().calls.is_empty());
+        assert!(f.calls.borrow().log.is_empty());
         assert!(f.installer.nvidia.is_none());
     }
     #[test]
@@ -1011,26 +978,30 @@ mod tests {
     impl Fixture {
         fn setup(&mut self) {
             self.installer.setup_nvidia().unwrap();
+            assert!(
+                self.calls.borrow().prompts.is_empty(),
+                "NVIDIA setup must not prompt"
+            );
         }
         fn fail(&self, prefix: &str) {
-            self.state.borrow_mut().failures.push(prefix.into());
+            self.faults.borrow_mut().failures.push(prefix.into());
         }
         fn calls(&self, prefix: &str) -> Vec<String> {
-            let state = self.state.borrow();
-            let found = state.calls.iter().filter(|c| c.starts_with(prefix));
+            let calls = self.calls.borrow();
+            let found = calls.log.iter().filter(|c| c.starts_with(prefix));
             found.cloned().collect()
         }
         fn position(&self, prefix: &str) -> usize {
-            let state = self.state.borrow();
-            let found = state.calls.iter().position(|c| c.starts_with(prefix));
-            found.unwrap_or_else(|| panic!("no call {prefix}: {:?}", state.calls))
+            let calls = self.calls.borrow();
+            let found = calls.log.iter().position(|c| c.starts_with(prefix));
+            found.unwrap_or_else(|| panic!("no call {prefix}: {:?}", calls.log))
         }
         fn notice(&self) -> &crate::NvidiaNotice {
             self.installer.nvidia.as_ref().expect("a notice")
         }
         fn warned(&self) -> bool {
-            let state = self.state.borrow();
-            state.messages.last().expect("a message").1
+            let calls = self.calls.borrow();
+            calls.messages.last().expect("a message").1
         }
     }
 
@@ -1226,12 +1197,12 @@ mod tests {
     #[test]
     fn interrupted_driver_install_still_rolls_back() {
         let mut f = machine(BOTH, "base\n", AFTER);
-        f.state.borrow_mut().interrupt_on = Some(DRIVER.into());
+        f.faults.borrow_mut().interrupt_on = Some(DRIVER.into());
         f.setup();
         assert_eq!(f.calls(REMOVE).len(), 1);
         assert_eq!(f.calls(INITRAMFS).len(), 1);
         assert!(!f.notice().reboot_unsafe);
-        assert!(!f.state.borrow().cleaning);
+        assert!(!f.calls.borrow().shielded);
     }
     #[test]
     fn initramfs_failure_does_not_ask_to_remove_removed_packages() {
@@ -1286,7 +1257,7 @@ mod tests {
         for signal in HELD {
             let mut f = machine(BOTH, "base\n", AFTER);
             let before = handler(signal);
-            f.state.borrow_mut().signal_on = Some((DRIVER.into(), signal));
+            f.faults.borrow_mut().signal_on = Some((DRIVER.into(), signal));
             f.fail(DRIVER);
             f.setup();
             assert_eq!(f.calls(REMOVE).len(), 1, "{signal}");
@@ -1304,7 +1275,7 @@ mod tests {
     fn ctrl_c_during_rollback_does_not_stop_it() {
         let mut f = machine(BOTH, "base\n", AFTER);
         f.fail(DRIVER);
-        f.state.borrow_mut().signal_on = Some((REMOVE.into(), libc::SIGINT));
+        f.faults.borrow_mut().signal_on = Some((REMOVE.into(), libc::SIGINT));
         f.setup();
         assert_eq!(f.calls(INITRAMFS).len(), 1);
         assert!(!f.notice().reboot_unsafe);
@@ -1376,6 +1347,6 @@ mod tests {
         let mut f = Fixture::empty();
         f.setup();
         assert!(f.installer.nvidia.is_none());
-        assert!(f.state.borrow().messages.is_empty());
+        assert!(f.calls.borrow().messages.is_empty());
     }
 }
