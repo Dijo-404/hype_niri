@@ -211,6 +211,9 @@ fn shown_when_painted(
         let id = clock.connect_after_paint({
             let handler = handler.clone();
             move |clock| {
+                if backdrop.has_css_class("leaving") {
+                    return;
+                }
                 if !backdrop.has_css_class("visible") {
                     backdrop.add_css_class("visible");
                     return;
