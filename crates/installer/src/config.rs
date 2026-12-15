@@ -930,13 +930,9 @@ impl Installer {
     pub fn setup_tray_icons(&self) -> Result<()> {
         let theme = self.prepare_user_directory(".local/share/icons/Papirus-Dark")?;
         let index = theme.join("index.theme");
-        if !index.is_file() {
-            copy_regular(
-                &self.system("/usr/share/icons/Papirus-Dark/index.theme"),
-                &index,
-                None,
-                true,
-            )?;
+        let upstream = self.system("/usr/share/icons/Papirus-Dark/index.theme");
+        if fs::read(&index).ok() != Some(fs::read(&upstream)?) {
+            copy_regular(&upstream, &index, None, true)?;
         }
         let base = theme.join("16x16");
         prepare_generated_directory(&base)?;

@@ -1485,6 +1485,23 @@ fn optional_cursor_theme_is_applied_only_when_selected() {
 }
 
 #[test]
+fn user_icon_theme_index_follows_the_installed_papirus() {
+    let (_temp, installer, _) = fixture(Fake::default());
+    let index = installer.user(".local/share/icons/Papirus-Dark/index.theme");
+    installer.setup_tray_icons().unwrap();
+    assert_eq!(fs::read_to_string(&index).unwrap(), "Papirus Dark");
+    write(
+        installer.system("/usr/share/icons/Papirus-Dark/index.theme"),
+        "Papirus Dark with new directories",
+    );
+    installer.setup_tray_icons().unwrap();
+    assert_eq!(
+        fs::read_to_string(index).unwrap(),
+        "Papirus Dark with new directories"
+    );
+}
+
+#[test]
 fn login_shell_comes_from_passwd_and_a_decline_is_remembered() {
     for (shell, decline, changed) in [
         ("/usr/bin/zsh", false, false),
