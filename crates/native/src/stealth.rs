@@ -1664,6 +1664,49 @@ mod tests {
         assert_eq!(mac_policy(&settings).unwrap(), "");
     }
     #[test]
+    #[ignore = "needs CAP_NET_ADMIN over a dummy hx0 link and its network namespace's sysfs"]
+    fn link_mac_restore_sets_the_address_and_keeps_the_link_state() {
+        for (state, mac) in [("up", "02:11:22:33:44:55"), ("down", SCAN_MAC)] {
+            let set = std::process::Command::new("ip")
+                .args(["link", "set", "hx0", state])
+                .status()
+                .unwrap();
+            assert!(set.success());
+            restore_link_mac("hx0", mac).unwrap();
+            assert_eq!(current_mac("hx0").unwrap(), mac);
+            let flags = fs::read_to_string("/sys/class/net/hx0/flags").unwrap();
+            let flags = u32::from_str_radix(flags.trim().trim_start_matches("0x"), 16).unwrap();
+            assert_eq!(flags & libc::IFF_UP as u32 != 0, state == "up");
+        }
+        assert!(restore_link_mac("hx1", SCAN_MAC).is_err());
+        assert!(current_mac("hx1").is_err());
+    }
+    #[test]
+    fn link_mac_restore_runs_in_a_private_network_namespace() {
+        let namespace = |script: &str| {
+            std::process::Command::new("unshare")
+                .args(["--user", "--map-root-user", "--net", "--mount", "sh", "-ec"])
+                .arg(format!(
+                    "mount -t sysfs sysfs /sys; ip link add hx0 type dummy; {script}"
+                ))
+                .arg(std::env::current_exe().unwrap())
+                .output()
+                .unwrap()
+        };
+        if !namespace("").status.success() {
+            eprintln!("SKIP: needs unprivileged user and network namespaces with dummy links");
+            return;
+        }
+        let run = namespace(
+            r#"exec "$0" --ignored --exact stealth::tests::link_mac_restore_sets_the_address_and_keeps_the_link_state"#,
+        );
+        let output = String::from_utf8_lossy(&run.stdout) + String::from_utf8_lossy(&run.stderr);
+        assert!(
+            run.status.success() && output.contains("1 passed"),
+            "{output}"
+        );
+    }
+    #[test]
     fn wifi_clone_never_sends_hostname() {
         let mut settings = Settings::new();
         settings
