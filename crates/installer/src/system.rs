@@ -1346,16 +1346,16 @@ impl Installer {
         }
 
         self.validate_fonts();
-        for (unit, required) in SYSTEM_REQUIRED.iter().map(|unit| (*unit, true)).chain(
+        for unit in SYSTEM_REQUIRED.iter().copied().chain(
             [
                 ("bluetooth", "bluetooth.service"),
                 ("docker", "docker.socket"),
             ]
             .into_iter()
             .filter(|(group, _)| self.selected(group))
-            .map(|(_, unit)| (unit, true)),
+            .map(|(_, unit)| unit),
         ) {
-            all_ok &= self.validate_unit(unit, false, required, true);
+            all_ok &= self.validate_unit(unit, false, true, true);
         }
         if self.succeeded("systemctl", &["is-enabled", "--quiet", OOMD])
             && self.succeeded("systemctl", &["is-active", "--quiet", OOMD])
