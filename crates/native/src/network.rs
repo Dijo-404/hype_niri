@@ -58,12 +58,7 @@ impl Manager {
     ) -> Result<glib::Variant> {
         // Settings writes and secrets wait while polkit asks for a password.
         let timeout = match method {
-            "AddConnection"
-            | "AddConnectionUnsaved"
-            | "Update"
-            | "UpdateUnsaved"
-            | "Delete"
-            | "GetSecrets" => 120_000,
+            "AddConnection" | "Update" | "UpdateUnsaved" | "GetSecrets" => 120_000,
             _ => 5000,
         };
         bus::call(
@@ -395,7 +390,7 @@ async fn start(manager: &Manager) -> Result<()> {
             manager.deactivate(active.as_str()).await?;
         }
         secure_hotspot(&mut settings, "bg", 1);
-        manager.update(object.as_str(), &settings, false).await?;
+        manager.update(object.as_str(), &settings, true).await?;
         let active = manager.activate(object.as_str(), device.as_str()).await?;
         manager
             .wait_active(active.as_str(), Duration::from_secs(35))
