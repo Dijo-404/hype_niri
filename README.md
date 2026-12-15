@@ -123,6 +123,7 @@ Desktop commands use the installed binaries. Run `hype --help` for installer opt
 | `~/.config/scripts/hype-control clipboard clear`            | Clear stored clipboard history.                            |
 | `~/.config/scripts/hype-control clipboard import-cliphist`  | Import a legacy history using the installed cliphist tool. |
 | `~/.config/scripts/hype-control doctor`                     | Show memory, GPU use, niri.service strays and icon caches. |
+| `~/.config/scripts/hype-control doctor --perf`              | Same as `doctor`.                                          |
 | `~/.config/scripts/hype-notch --toggle`                     | Open or close the notch drawer.                            |
 | `./install.sh --help`                                       | Show bootstrap usage from a local checkout.                |
 
