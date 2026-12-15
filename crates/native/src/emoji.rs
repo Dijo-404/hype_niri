@@ -256,6 +256,9 @@ pub async fn run(args: &[String]) -> Result<()> {
     if !args.is_empty() {
         return Err(err("Usage: hype-control emoji"));
     }
+    if !dialog::claim()? {
+        return Ok(());
+    }
     let target = if std::env::var_os("NIRI_SOCKET").is_some() {
         Some(focused_window()?.ok_or_else(|| err("No focused application to receive the emoji"))?)
     } else {

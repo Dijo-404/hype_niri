@@ -710,6 +710,9 @@ pub async fn run(_command: &str, args: &[String]) -> Result<()> {
             }
         }
         "select" => {
+            if !crate::dialog::claim()? {
+                return Ok(());
+            }
             let images = images(&dir);
             if images.is_empty() {
                 return Ok(());

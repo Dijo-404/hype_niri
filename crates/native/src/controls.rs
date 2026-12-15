@@ -218,6 +218,9 @@ async fn power_profile_menu() -> Result<()> {
                 &error.to_string(),
                 None,
                 "",
+    if !dialog::claim()? {
+        return Ok(());
+    }
             )
             .await;
             return Err(error);

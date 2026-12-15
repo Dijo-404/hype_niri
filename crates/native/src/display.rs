@@ -355,6 +355,9 @@ fn stale_settings(output: &Output, mode: &Mode) -> &'static [&'static str] {
     }
 }
 async fn refresh() -> Result<()> {
+    if !crate::dialog::claim()? {
+        return Ok(());
+    }
     let outputs = outputs()?;
     if outputs.is_empty() {
         return Err(err("No monitors found"));

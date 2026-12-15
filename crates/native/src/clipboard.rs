@@ -956,6 +956,9 @@ pub async fn run(args: &[String]) -> Result<()> {
                     .iter()
                     .map(|entry| entry.label(&blobs))
                     .collect::<Vec<_>>(),
+            if !dialog::claim()? {
+                return Ok(());
+            }
             )
             .await?
             {
