@@ -395,7 +395,9 @@ impl Installer {
             }
             return Err(cause);
         }
-        self.refresh_cli()?;
+        if let Err(cause) = self.refresh_cli() {
+            self.warn(format_args!("{cause}"));
+        }
         heading(&format!("{operation} complete"), None);
         if let Some(backup) = &self.backup {
             println!("  Configuration backup: {}", backup.display());

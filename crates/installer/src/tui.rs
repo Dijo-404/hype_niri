@@ -180,6 +180,7 @@ pub fn run(
         }
     }
 
+    let mut cli = Ok(());
     let result = if action == Action::Flow {
         Ok(())
     } else {
@@ -199,7 +200,7 @@ pub fn run(
         if matches!(action, Action::Install | Action::Update) {
             ui.borrow_mut()
                 .working(action.label(), "Refreshing the Hype CLI")?;
-            installer.refresh_cli()?;
+            cli = installer.refresh_cli();
         }
         Ok(())
     });
@@ -236,6 +237,9 @@ pub fn run(
         Action::Install | Action::Update => completion_hint(installer.nvidia.as_ref()),
     };
     let reboot_unsafe = installer.nvidia.as_ref().is_some_and(|n| n.reboot_unsafe);
+    if let Err(cause) = cli {
+        summary.push_str(&format!("\n{cause}"));
+    }
     if let Some(backup) = &installer.backup {
         summary.push_str(&format!("\nConfiguration backup: {}", backup.display()));
     }
