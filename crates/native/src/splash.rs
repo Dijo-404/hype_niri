@@ -55,6 +55,9 @@ window.hype-reload {
 .hype-reload .chips {
   margin-top: 18px;
 }
+.hype-reload .chips > flowboxchild {
+  padding: 0;
+}
 .hype-reload .chip {
   background-color: rgba(255, 255, 255, 0.08);
   border-radius: 8px;
@@ -115,9 +118,14 @@ fn ring(target: Rc<Cell<f64>>, animate: bool) -> gtk::DrawingArea {
         }
     });
     if animate {
+        let last = Cell::new(None);
         area.add_tick_callback(move |area, clock| {
-            drawn.set(drawn.get() + (target.get() - drawn.get()) * 0.16);
-            spin.set(clock.frame_time() as f64 / 1_000_000.0 * TAU / 1.2);
+            let now = clock.frame_time();
+            let frames = last
+                .replace(Some(now))
+                .map_or(1.0, |then| (now - then) as f64 / 16_667.0);
+            drawn.set(drawn.get() + (target.get() - drawn.get()) * (1.0 - 0.84_f64.powf(frames)));
+            spin.set(now as f64 / 1_000_000.0 * TAU / 1.2);
             area.queue_draw();
             glib::ControlFlow::Continue
         });
@@ -148,6 +156,9 @@ fn view(
     window.init_layer_shell();
     window.set_namespace(Some("hype-reload"));
     window.set_monitor(Some(monitor));
+    let area = monitor.geometry();
+    // GTK otherwise sizes the surface from the card's natural width, so narrow outputs clip it.
+    window.set_default_size(area.width(), area.height());
     window.set_layer(Layer::Overlay);
     for edge in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
         window.set_anchor(edge, true);
@@ -168,9 +179,13 @@ fn view(
         label.add_css_class(class);
         card.append(&label);
     }
-    let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let row = gtk::FlowBox::new();
     row.add_css_class("chips");
     row.set_halign(gtk::Align::Center);
+    row.set_selection_mode(gtk::SelectionMode::None);
+    row.set_column_spacing(6);
+    row.set_row_spacing(6);
+    row.set_max_children_per_line(reload::CHIPS.len() as u32);
     let chips = chips
         .iter()
         .map(|(name, label)| {
