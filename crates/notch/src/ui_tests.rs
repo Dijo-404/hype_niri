@@ -728,12 +728,13 @@ fn gtk4_parity_and_native_dbus() {
     let large = other_filesystem.path().join("large.iso");
     std::fs::File::create(&large)
         .unwrap()
-        .set_len(1 << 30)
+        .set_len((64 << 20) + 1)
         .unwrap();
-    let linked = CachedFile::copy(&fixture.path().join("cache"), large.clone()).unwrap();
-    assert!(linked.path().is_symlink());
+    let snapshot = CachedFile::copy(&fixture.path().join("cache"), large.clone()).unwrap();
+    assert!(!snapshot.path().is_symlink());
+    let stored = snapshot.path().to_path_buf();
     let copied = shared.shelf_files()[0].path().to_path_buf();
-    shared.store_files(vec![linked]);
+    shared.store_files(vec![snapshot]);
     let dragged = |widget: gtk::Widget| -> Vec<PathBuf> {
         let source = widget
             .observe_controllers()
@@ -754,8 +755,8 @@ fn gtk4_parity_and_native_dbus() {
             .collect()
     };
     let tile = view.shelf.items.last_child().and_downcast::<gtk::Overlay>();
-    assert_eq!(dragged(tile.unwrap().child().unwrap()), [large.as_path()]);
-    assert_eq!(dragged(view.shelf.all.clone().upcast()), [copied, large]);
+    assert_eq!(dragged(tile.unwrap().child().unwrap()), [stored.as_path()]);
+    assert_eq!(dragged(view.shelf.all.clone().upcast()), [copied, stored]);
     shared.clear_files();
     view.open_shelf();
     clipboard

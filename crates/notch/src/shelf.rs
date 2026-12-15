@@ -18,6 +18,7 @@ use std::{
 const LIFETIME: Duration = Duration::from_secs(10 * 60);
 pub(crate) const MAX_ITEMS: usize = 64;
 const MAX_COPY: u64 = 64 << 20;
+const COPY_RESERVE: u64 = 2 << 30;
 const ITEM_PREFIX: &str = "item-";
 const MARKER: &str = ".hype-shelf-item";
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
@@ -59,18 +60,35 @@ fn complete(path: &Path, write: impl FnOnce(&Path) -> io::Result<()>) -> io::Res
     Ok(())
 }
 
-fn copy_or_link(from: &Path, to: &Path) -> io::Result<()> {
-    let source = fs::File::open(from)?;
-    if source.metadata()?.len() <= MAX_COPY {
-        return fs::copy(from, to).map(drop);
+fn room_for(len: u64, available: u64) -> bool {
+    len <= MAX_COPY || available.saturating_sub(len) >= COPY_RESERVE
+}
+
+fn available(file: &fs::File) -> io::Result<u64> {
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    if unsafe { libc::fstatvfs(file.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
     }
-    let target = fs::OpenOptions::new().write(true).open(to)?;
-    if unsafe { libc::ioctl(target.as_raw_fd(), libc::FICLONE, source.as_raw_fd()) } == 0 {
-        return target.set_permissions(source.metadata()?.permissions());
+    let stat = unsafe { stat.assume_init() };
+    Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
+}
+
+fn copy_snapshot(from: &Path, to: &Path) -> io::Result<()> {
+    let mut source = fs::File::open(from)?;
+    let metadata = source.metadata()?;
+    let mut target = fs::OpenOptions::new().write(true).open(to)?;
+    if unsafe { libc::ioctl(target.as_raw_fd(), libc::FICLONE, source.as_raw_fd()) } != 0 {
+        if !room_for(metadata.len(), available(&target)?) {
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "Not enough free space to store this file",
+            ));
+        }
+        io::copy(&mut source, &mut target)?;
     }
-    fs::remove_file(to)?;
-    let from = fs::canonicalize(from)?;
-    fs::hard_link(&from, to).or_else(|_| std::os::unix::fs::symlink(from, to))
+    target.set_permissions(fs::Permissions::from_mode(
+        metadata.permissions().mode() & 0o777,
+    ))
 }
 
 fn open_directory(path: &Path) -> io::Result<fs::File> {
@@ -111,8 +129,9 @@ fn stored(directory: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
     let mut fields = marker.split(|byte| *byte == 0).map(OsStr::from_bytes);
     let name = fields.next()?;
     let path = directory.join(name);
-    (Path::new(name).file_name() == Some(name) && path.is_file())
-        .then(|| (path, fields.next().map(PathBuf::from)))
+    (Path::new(name).file_name() == Some(name)
+        && fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file()))
+    .then(|| (path, fields.next().map(PathBuf::from)))
 }
 
 fn prune_item(item: fs::DirEntry, now: SystemTime) -> io::Result<Option<(CachedFile, SystemTime)>> {
@@ -219,7 +238,7 @@ impl CachedFile {
         let name = name.to_owned();
         let from = source.clone();
         Self::store(root, &name, Some(source), |partial| {
-            copy_or_link(&from, partial)
+            copy_snapshot(&from, partial)
         })
     }
 
@@ -551,7 +570,7 @@ mod tests {
     }
 
     #[test]
-    fn large_files_from_another_filesystem_are_linked_instead_of_copied() {
+    fn large_files_from_another_filesystem_are_private_copies() {
         let fixture = tempfile::tempdir().unwrap();
         let root = fixture.path().join("cache");
         let other = tempfile::tempdir_in("/dev/shm").unwrap();
@@ -560,23 +579,48 @@ mod tests {
         fs::set_permissions(&small, fs::Permissions::from_mode(0o640)).unwrap();
         let large = large(other.path());
         let copied = CachedFile::copy(&root, small.clone()).unwrap();
-        let linked = CachedFile::copy(&root, large.clone()).unwrap();
-        let metadata = fs::symlink_metadata(copied.path()).unwrap();
-        assert!(metadata.is_file());
-        assert_eq!(metadata.permissions().mode() & 0o777, 0o640);
-        assert_eq!(fs::read_link(linked.path()).unwrap(), large);
-        assert_eq!(fs::metadata(linked.path()).unwrap().len(), MAX_COPY + 1);
-        let path = linked.path().to_path_buf();
-        exit(linked);
+        let snapshot = CachedFile::copy(&root, large.clone()).unwrap();
+        for file in [&copied, &snapshot] {
+            let metadata = fs::symlink_metadata(file.path()).unwrap();
+            assert!(metadata.is_file());
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o640);
+        }
+        fs::remove_file(&large).unwrap();
+        fs::write(&large, "replaced").unwrap();
+        assert_eq!(fs::metadata(snapshot.path()).unwrap().len(), MAX_COPY + 1);
+        let path = snapshot.path().to_path_buf();
+        exit(snapshot);
         let restored = prune(&root, SystemTime::now()).unwrap();
-        let [(linked, _)] = <[_; 1]>::try_from(restored).ok().unwrap();
-        assert_eq!(linked.path(), path);
-        assert_eq!(linked.source.as_deref(), Some(large.as_path()));
-        drop(linked);
+        let [(snapshot, _)] = <[_; 1]>::try_from(restored).ok().unwrap();
+        assert_eq!(snapshot.path(), path);
+        assert_eq!(snapshot.source.as_deref(), Some(large.as_path()));
+        drop(snapshot);
         assert!(!path.exists());
-        assert!(large.is_file());
         drop(copied);
         assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn large_copies_keep_a_free_space_reserve() {
+        assert!(room_for(MAX_COPY, 0));
+        assert!(room_for(MAX_COPY + 1, MAX_COPY + 1 + COPY_RESERVE));
+        assert!(!room_for(MAX_COPY + 1, MAX_COPY + COPY_RESERVE));
+        assert!(!room_for(u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn restore_ignores_items_whose_file_became_a_link() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("cache");
+        let source = fixture.path().join("note.txt");
+        fs::write(&source, "note").unwrap();
+        let file = CachedFile::copy(&root, source.clone()).unwrap();
+        let path = file.path().to_path_buf();
+        exit(file);
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&source, &path).unwrap();
+        assert!(prune(&root, SystemTime::now()).unwrap().is_empty());
+        assert!(source.is_file());
     }
 
     #[test]
