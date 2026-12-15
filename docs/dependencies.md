@@ -67,7 +67,7 @@ browser-firefox editor-neovim bluetooth
 | `hardware-intel`                                              | Intel-specific media and Vulkan drivers                                                          |
 | `hardware-nvidia`                                             | Detects NVIDIA GPUs and installs the matching driver, see [NVIDIA](install.md#nvidia-drivers)    |
 
-Selections are recorded in `~/.config/hype-niri/optional-groups`. Missing or empty state means core only. Merely having Docker, Bluetooth or WARP installed does not select their setup during a full install. The tray starts Bluetooth/WARP applets only for their selected groups. Waybar shows the Stealth icon only when `stealth` is selected, and Stealth and Tor refresh it when they start, stop or fail instead of Waybar polling it.
+Selections are recorded in `~/.config/hype-niri/optional-groups`. Missing or empty state means core only. Merely having Docker, Bluetooth or WARP installed does not select their setup during a full install. The tray starts Bluetooth/WARP applets only for their selected groups. Waybar shows the Stealth icon only when `stealth` is selected, and Stealth and Tor refresh it when they start, stop or fail, and Waybar rechecks it every 5 minutes.
 
 Changing selections does not uninstall packages or stop previously enabled services. Existing running applications and personal package choices remain under the user's control. Review obsolete packages and services separately before removing them. Manual named phases explicitly request their operation; generic phases follow saved selections.
 
