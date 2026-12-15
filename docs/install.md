@@ -120,6 +120,8 @@ cp config/zsh/.p10k.zsh ~/
 # ./target/release/hype-install --source "$PWD" --phase lazyvim
 ```
 
+Keep conda, Bun, a user-local Node.js or other toolchain setup from your old `~/.zshrc` in `~/.zshrc.local`, which Hype's `.zshrc` sources last.
+
 The `user-dirs` phase also creates `~/pictures/screenshots` and `~/pictures/wallpapers`, and copies the repository wallpapers without replacing existing files.
 
 The Niri configuration sets `DE=generic`, so `xdg-open` and `xdg-settings` skip their X11 `xprop` checks and do not start Xwayland.
