@@ -33,7 +33,7 @@ fn xdg_dir(value: Option<OsString>, fallback: &str) -> PathBuf {
     value
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
-        .unwrap_or_else(|| home().unwrap_or_default().join(fallback))
+        .unwrap_or_else(|| glib::home_dir().join(fallback))
 }
 pub fn uid() -> u32 {
     unsafe { libc::geteuid() }
