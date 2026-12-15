@@ -81,7 +81,6 @@ def notch_shelf_survives_a_reload_but_not_a_quit(env, root):
     item = Path(env["XDG_CACHE_HOME"]) / "hype-niri/notch-shelf/item-fixture"
     item.mkdir(parents=True)
     (item / "kept.txt").write_text("kept")
-    # Without curl on PATH the notch cannot request weather from wttr.in.
     env = env | {"PATH": str(root / "empty"), "HOME": str(root / "home")}
     for sent, kept in ((signal.SIGUSR1, True), (signal.SIGTERM, False)):
         with (root / "notch.log").open("a") as log:

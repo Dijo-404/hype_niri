@@ -195,8 +195,6 @@ def interface_info(name, body):
 
 
 class BusFixture:
-    """Serve D-Bus objects from a private GLib thread and fail the test on handler errors."""
-
     def __init__(self, root, add_cleanup):
         self.root = root
         self.errors = []
