@@ -1,7 +1,6 @@
 include "outputs.kdl"
 
 environment {
-    XDG_SESSION_TYPE "wayland"
     DE "generic"
 }
 
@@ -193,14 +192,6 @@ window-rule {
 }
 
 window-rule {
-    match app-id="^hype-hotspot-credentials$"
-    open-floating true
-    open-focused true
-    default-column-width { fixed 325; }
-    default-window-height { fixed 460; }
-}
-
-window-rule {
     match app-id="^dev[.]hype_niri[.]Control"
     open-floating true
     open-focused true
@@ -230,10 +221,10 @@ binds {
 
     Mod+W { toggle-column-tabbed-display; }
     Mod+Shift+S repeat=false hotkey-overlay-title="Toggle Window Opacity" { spawn "~/.config/scripts/hype-control" "opacity-toggle"; }
-    Mod+Shift+F { spawn "~/.config/scripts/hype-control" "fullscreen-toggle"; }
+    Mod+Shift+F { fullscreen-window; }
     Mod+F { maximize-column; }
     Mod+O repeat=false { toggle-overview; }
-    Mod+L { spawn "~/.config/scripts/hype-control" "lock-dim"; }
+    Mod+L repeat=false { spawn "~/.config/scripts/hype-control" "lock-dim"; }
 
     Mod+Space { toggle-window-floating; }
     Mod+Shift+Space { switch-focus-between-floating-and-tiling; }
@@ -242,7 +233,6 @@ binds {
     Mod+Right { focus-column-right; }
     Mod+Up    { focus-window-up; }
     Mod+Down  { focus-window-down; }
-    Alt+Tab   { focus-window-down; }
 
     Mod+Ctrl+Left  { set-column-width "-30"; }
     Mod+Ctrl+Right { set-column-width "+30"; }
@@ -258,23 +248,23 @@ binds {
     Alt+Shift+Up    { move-window-up; }
     Alt+Shift+Down  { move-window-down; }
 
-    Mod+T hotkey-overlay-title="Terminal: alacritty" { spawn "alacritty"; }
-    Mod+E { spawn "nautilus" "-w"; }
+    Mod+T repeat=false hotkey-overlay-title="Terminal: alacritty" { spawn "alacritty"; }
+    Mod+E repeat=false { spawn "nautilus" "-w"; }
     Mod+Shift+D repeat=false hotkey-overlay-title="Display Refresh Rate" { spawn "~/.config/scripts/hype-control" "monitor-refresh"; }
-    Mod+U { spawn "~/.config/scripts/hype-control" "open-drives"; }
-    Mod+C { spawn "~/.config/scripts/hype-control" "launch-default" "neovim"; }
+    Mod+U repeat=false { spawn "~/.config/scripts/hype-control" "open-drives"; }
+    Mod+C repeat=false { spawn "~/.config/scripts/hype-control" "launch-default" "neovim"; }
     Mod+Shift+F23 repeat=false allow-when-locked=true hotkey-overlay-title="Copilot: VS Code / double press: lock displays or show password prompt" { spawn "~/.config/scripts/hype-control" "copilot-shortcut"; }
     Mod+Shift+XF86TouchpadOff repeat=false allow-when-locked=true { spawn "~/.config/scripts/hype-control" "copilot-shortcut"; }
     Mod+Shift+XF86Assistant repeat=false allow-when-locked=true { spawn "~/.config/scripts/hype-control" "copilot-shortcut"; }
     Mod+F23 repeat=false allow-when-locked=true { spawn "~/.config/scripts/hype-control" "copilot-shortcut"; }
     Mod+XF86Assistant repeat=false allow-when-locked=true { spawn "~/.config/scripts/hype-control" "copilot-shortcut"; }
     XF86Assistant repeat=false allow-when-locked=true { spawn "~/.config/scripts/hype-control" "copilot-shortcut"; }
-    Mod+B hotkey-overlay-title="Browser: Brave" { spawn "~/.config/scripts/hype-control" "launch-default" "brave"; }
-    Ctrl+Shift+Escape { spawn "~/.config/scripts/hype-control" "launch-default" "htop"; }
+    Mod+B repeat=false hotkey-overlay-title="Browser: Brave" { spawn "~/.config/scripts/hype-control" "launch-default" "brave"; }
+    Ctrl+Shift+Escape repeat=false { spawn "~/.config/scripts/hype-control" "launch-default" "htop"; }
 
     Mod+A repeat=false hotkey-overlay-title="Application Launcher" { spawn "~/.config/scripts/hype-control" "app-launcher"; }
     Mod+N repeat=false hotkey-overlay-title="Toggle Niri Notch" { spawn "~/.config/scripts/hype-notch" "--toggle"; }
-    Mod+M repeat=false hotkey-overlay-title="Cycle Power Profile" { spawn "~/.config/scripts/hype-control" "power-profile" "cycle"; }
+    Mod+M repeat=false hotkey-overlay-title="Cycle Power Profile" { spawn "~/.config/scripts/hype-status" "power-profile" "cycle"; }
     Mod+Tab { toggle-overview; }
     Mod+Period repeat=false { spawn "~/.config/scripts/hype-control" "emoji"; }
     Mod+V repeat=false { spawn "~/.config/scripts/hype-control" "clipboard" "pick"; }
@@ -288,16 +278,16 @@ binds {
     Mod+BracketRight { consume-or-expel-window-right; }
     Mod+Comma { consume-window-into-column; }
 
-    F10 allow-when-locked=true { spawn "~/.config/scripts/hype-status" "volume" "mute"; }
-    XF86AudioMute allow-when-locked=true { spawn "~/.config/scripts/hype-status" "volume" "mute"; }
+    F10 repeat=false allow-when-locked=true { spawn "~/.config/scripts/hype-status" "volume" "mute"; }
+    XF86AudioMute repeat=false allow-when-locked=true { spawn "~/.config/scripts/hype-status" "volume" "mute"; }
     F11 allow-when-locked=true { spawn "~/.config/scripts/hype-status" "volume" "down"; }
     F12 allow-when-locked=true { spawn "~/.config/scripts/hype-status" "volume" "up"; }
-    XF86AudioMicMute allow-when-locked=true { spawn "~/.config/scripts/hype-status" "mic" "mute"; }
+    XF86AudioMicMute repeat=false allow-when-locked=true { spawn "~/.config/scripts/hype-status" "mic" "mute"; }
     XF86AudioLowerVolume allow-when-locked=true { spawn "~/.config/scripts/hype-status" "volume" "down"; }
     XF86AudioRaiseVolume allow-when-locked=true { spawn "~/.config/scripts/hype-status" "volume" "up"; }
 
-    XF86AudioPlay allow-when-locked=true { spawn "~/.config/scripts/hype-status" "media" "play-pause"; }
-    XF86AudioPause allow-when-locked=true { spawn "~/.config/scripts/hype-status" "media" "play-pause"; }
+    XF86AudioPlay repeat=false allow-when-locked=true { spawn "~/.config/scripts/hype-status" "media" "play-pause"; }
+    XF86AudioPause repeat=false allow-when-locked=true { spawn "~/.config/scripts/hype-status" "media" "play-pause"; }
     XF86AudioNext allow-when-locked=true { spawn "~/.config/scripts/hype-status" "media" "next"; }
     XF86AudioPrev allow-when-locked=true { spawn "~/.config/scripts/hype-status" "media" "previous"; }
 
@@ -307,15 +297,15 @@ binds {
     Print { screenshot; }
     Ctrl+Print { screenshot-screen; }
     Alt+Print { screenshot-window; }
-    Mod+Shift+P { spawn "~/.config/scripts/hype-control" "launch-default" "color-picker"; }
+    Mod+Shift+P repeat=false { spawn "~/.config/scripts/hype-control" "launch-default" "color-picker"; }
 
-    Mod+Alt+Right { spawn "~/.config/scripts/hype-control" "wallpaper" "random"; }
-    Mod+Alt+Left { spawn "~/.config/scripts/hype-control" "wallpaper" "random"; }
+    Mod+Alt+Right repeat=false { spawn "~/.config/scripts/hype-control" "wallpaper" "random"; }
+    Mod+Alt+Left repeat=false { spawn "~/.config/scripts/hype-control" "wallpaper" "random"; }
     Mod+Shift+W repeat=false { spawn "~/.config/scripts/hype-control" "wallpaper" "select"; }
     Mod+Shift+H repeat=false hotkey-overlay-title="Hotspot controls" { spawn "~/.config/scripts/hype-control" "hotspot" "menu"; }
 
-    Mod+Alt+Up { spawn "~/.config/scripts/hype-control" "start-waybar" "--restart"; }
-    Mod+Alt+Down { spawn "~/.config/scripts/hype-control" "stop-waybar"; }
+    Mod+Alt+Up repeat=false { spawn "~/.config/scripts/hype-control" "start-waybar" "--restart"; }
+    Mod+Alt+Down repeat=false { spawn "~/.config/scripts/hype-control" "stop-waybar"; }
     Mod+Alt+R repeat=false hotkey-overlay-title="Reload the desktop" { spawn "~/.config/scripts/hype-control" "reload-desktop"; }
 
     Mod+1 { focus-workspace 1; }
@@ -354,7 +344,7 @@ binds {
     Mod+Shift+Alt+Right { move-column-to-monitor-right; }
 
     Mod+Escape allow-inhibiting=false { toggle-keyboard-shortcuts-inhibit; }
-    XF86PowerOff allow-when-locked=true { spawn "~/.config/scripts/hype-control" "suspend-now"; }
-    XF86Sleep allow-when-locked=true { spawn "~/.config/scripts/hype-control" "suspend-now"; }
-    XF86Suspend allow-when-locked=true { spawn "~/.config/scripts/hype-control" "suspend-now"; }
+    XF86PowerOff repeat=false allow-when-locked=true { spawn "~/.config/scripts/hype-control" "suspend-now"; }
+    XF86Sleep repeat=false allow-when-locked=true { spawn "~/.config/scripts/hype-control" "suspend-now"; }
+    XF86Suspend repeat=false allow-when-locked=true { spawn "~/.config/scripts/hype-control" "suspend-now"; }
 }

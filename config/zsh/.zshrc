@@ -57,14 +57,12 @@ alias free='free -h'
 alias psg='ps aux | grep -v grep | grep -i -e VSZ -e'
 alias ports='ss -tulnp'
 
-alias install='yay -S'
+alias yin='yay -S'
 alias remove='yay -Rns'
 alias search='yay -Ss'
 alias pkginfo='yay -Qi'
 
-syu() {
-    sudo pacman -Syu && yay -Syu
-}
+alias syu='yay -Syu'
 
 alias v='nvim'
 alias vim='nvim'
@@ -72,7 +70,7 @@ alias nv='nvim'
 alias e='nvim'
 
 alias lg='lazygit'
-alias ld='lazydocker'
+alias lzd='lazydocker'
 alias h='history'
 alias j='jobs -l'
 alias path='echo "$PATH" | tr ":" "\n"'
@@ -220,8 +218,12 @@ zle -N backward-delete-one-word
 bindkey -M emacs $'\e\x7f' backward-delete-one-word
 bindkey -M viins $'\e\x7f' backward-delete-one-word
 paste-clipboard() {
-    LBUFFER+="${$(wl-paste --no-newline --type text 2>/dev/null)//$'\r'}"
+    LBUFFER+="${$(timeout 2 wl-paste --no-newline --type text 2>/dev/null)//$'\r'}"
 }
 zle -N paste-clipboard
 bindkey -M emacs '^V' paste-clipboard
 bindkey -M viins '^V' paste-clipboard
+
+if [[ -r ~/.zshrc.local ]]; then
+    source ~/.zshrc.local
+fi

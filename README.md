@@ -149,9 +149,9 @@ See the [full keybinding reference](docs/keys.md).
 
 **Use the notch.** Hover over the pill below Waybar for a compact view and move within it to open the controls. Press `Super+N` to pin the drawer and focus search. You can also open controls from the grid button in the file shelf. Press `Esc` to close it. The drawer includes media controls, volume and brightness sliders, a 25-minute focus timer with a five-minute break, and a stopwatch. With Hype Flow installed, it also shows dictation status and controls. The speech worker loads on first use and unloads after 10 idle minutes by default.
 
-**Hold files in the notch.** Hover over the notch and press `Ctrl+V` to paste a screenshot, or drag local files onto the pill. Either action opens the file shelf. Use the folder button beside search to reopen the shelf when it contains files. Drag one item, or drag the grip button to copy them all to another app. Use the **×** on a tile to remove its cached copy, or the trash button to clear the shelf. Copies in `~/.cache/hype-niri/notch-shelf/` expire after 10 minutes. When the notch restarts, it restores copies that have not expired and clears the rest.
+**Hold files in the notch.** Hover over the notch and press `Ctrl+V` to paste a screenshot, or drag local files onto the pill. Either action opens the file shelf. Use the folder button beside search to reopen the shelf when it contains files. Drag one item, or drag the grip button to copy them all to another app. Use the **×** on a tile to remove its cached copy, or the trash button to clear the shelf. Copies in `~/.cache/hype-niri/notch-shelf/` expire after 10 minutes. When the notch restarts after a desktop reload or a crash, it restores copies that have not expired and clears the rest. Quitting the notch clears the shelf.
 
-**Reload the desktop.** Press `Super+Alt+R` to restart Waybar, the notch, the wallpaper daemon, notifications, tray applets, the idle daemon and the Hype watchers, for example after one of them crashes. A short splash on each display shows each part as it comes back, then fades out. Niri also reloads its configuration. Your windows stay open, and files on the notch shelf stay. If a part does not come back within 10 seconds, a notification names it.
+**Reload the desktop.** Press `Super+Alt+R` to restart Waybar, the notch, the wallpaper daemon, tray applets and the Hype watchers, for example after one of them crashes. Mako reloads its configuration, hypridle restarts when it runs as a service, and a missing Mako, hypridle or Polkit agent starts again. A short splash on each display shows each part as it comes back, then fades out. Niri also reloads its configuration. Your windows stay open, and files on the notch shelf stay. If a part does not come back within 10 seconds, a notification names it.
 
 **Copy and paste in Alacritty.** Select text and press `Ctrl+C` to copy it. Press `Ctrl+V` to paste text in the shell or a screenshot in Claude Code. Press `Ctrl+Shift+V` to paste text in any other program. Press `Ctrl+Shift+C` to interrupt a running command.
 
@@ -173,12 +173,17 @@ output "DP-1" {
 
 ### Environment variables
 
-| Variable              | Effect                                                                      |
-| :-------------------- | :-------------------------------------------------------------------------- |
-| `WALLPAPER_DIR`       | Override the wallpaper directory used by the desktop controls.              |
-| `WAYBAR_CONFIG`       | Override the config path used by `hype-control start-waybar`.               |
-| `XDG_STATE_HOME`      | Override the state root used for clipboard history and the saved wallpaper. |
-| `HYPE_CONTROL_BINARY` | Select the `hype-control` binary used by Python runtime tests.              |
+| Variable                            | Effect                                                                                                                                   |
+| :---------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------- |
+| `WALLPAPER_DIR`                     | Override the wallpaper directory used by the desktop controls.                                                                           |
+| `WAYBAR_CONFIG`                     | Override the config path used by `hype-control start-waybar`.                                                                            |
+| `XDG_STATE_HOME`                    | Override the state root used for clipboard history and the saved wallpaper.                                                              |
+| `HYPE_CONTROL_BINARY`               | Select the `hype-control` binary used by Python runtime tests.                                                                           |
+| `HYPE_INSTALL_BINARY`               | Select the `hype-install` binary used by the installer TUI tests.                                                                        |
+| `CARGO_TARGET_DIR`                  | The runtime, native, media, session and GUI suites look for debug binaries in this Cargo build directory, `target/` by default.          |
+| `HYPE_GUI_CASE`                     | Run only the `tests/gui.py` checks whose name contains this text.                                                                        |
+| `HYPE_NOTCH_SCREENSHOT`             | Save a PNG of the notch from the GUI parity check to this path.                                                                          |
+| `HYPE_TUI_PREVIEW`, `HYPE_TUI_SIZE` | Write ANSI previews of each installer page to this directory with the ignored `render_pages` test, at `WIDTHxHEIGHT` (default `100x30`). |
 
 ### Files it creates
 
@@ -196,7 +201,7 @@ output "DP-1" {
 
 ## Privacy and safety
 
-- Clipboard history keeps supported text and images locally, up to 64 entries, 8 MiB per entry, and 32 MiB total. It skips selections marked as sensitive by supported clipboard hints.
+- Clipboard history keeps supported text and images locally, up to 750 entries, 8 MiB per entry, and 32 MiB total. It skips selections marked as sensitive by supported clipboard hints.
 - The notch requests IP-based weather from wttr.in every 30 minutes. Selecting the web search result opens the query in DuckDuckGo in your default browser.
 - Hype Flow transcribes locally after the initial model download. The notch receives dictation state and microphone levels over session D-Bus. Transcript text stays with Hype Flow and the dictation output it produces.
 - The installer asks before replacing backed-up configurations or applying optional changes such as a display-manager switch or firewall setup.
@@ -212,7 +217,7 @@ flowchart LR
     D -->|"Wayland, Niri IPC, and D-Bus"| E["Desktop services"]
 ```
 
-`hype-control` handles desktop actions and dialogs. `hype-status` is the GTK-free headless binary: it streams temperature and hotspot state to Waybar, runs the clipboard and power-profile watchers and the Caffeine holder, and handles volume, microphone, brightness and media keys, so these start in a few milliseconds. A single GTK4 layer-shell process renders the notch on each active display and follows GTK's reduced-motion setting. Cargo pins the Niri configuration decoder to Niri 26.04 and the wallpaper client protocol to awww 0.12.1.
+`hype-control` handles desktop actions and dialogs. `hype-status` is the GTK-free headless binary: it streams temperature and hotspot state to Waybar, runs the clipboard and power-profile watchers and the Caffeine holder, and handles volume, microphone, brightness and media keys, so these start in a few milliseconds. A single GTK4 layer-shell process renders the notch on each active display and follows GTK's reduced-motion setting. Display changes are checked with the installed `niri validate`, and Cargo pins the wallpaper client protocol to awww 0.12.1.
 
 ## Tech stack
 
@@ -245,10 +250,10 @@ git clone https://github.com/Dijo-404/hype_niri.git
 cd hype_niri
 sudo pacman -Syu --needed base-devel rust gtk4 gtk4-layer-shell libpulse
 cargo test --workspace --locked
-cargo build --workspace --bins --locked
+cargo build --workspace --locked
 ```
 
-Run the regression suites against the debug binaries. The runtime tests use private Bubblewrap and D-Bus fixtures and need `python-gobject`, `bubblewrap`, and `dbus`. The GUI suite creates a private headless Sway session and requires Sway and `wtype`.
+Run the regression suites against the debug binaries. The runtime tests use private Bubblewrap and D-Bus fixtures and need `python-gobject`, `bubblewrap`, and `dbus`. The GUI suite and the Blueman module check in `tests/native.py` create a private headless Sway session and require Sway and `wtype`; the Blueman check also needs `gtk3`, and the reload splash check needs `grim`.
 
 ```bash
 /usr/bin/python3 tests/bootstrap.py

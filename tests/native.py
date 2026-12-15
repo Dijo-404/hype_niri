@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Exercise hype-control against private typed D-Bus services and temporary sysfs.
 
-Run with /usr/bin/python3 after cargo build -p hype-desktop. No desktop control
+Run with /usr/bin/python3 after cargo build --workspace. No desktop control
 commands are mocked: bubblewrap gives each real client a private PID namespace,
 network namespace, /proc, /run and /sys so Waybar signals cannot escape tests.
 """
@@ -12,6 +12,7 @@ import select
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -19,15 +20,8 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-try:
-    from gi.repository import Gio, GLib
-except ImportError:
-    Gio = GLib = None
+from fixture import BINARY, Gio, GLib, RuntimeFixture, start_bus, windows
 
-REPO = Path(__file__).resolve().parents[1]
-BINARY = Path(
-    os.environ.get("HYPE_CONTROL_BINARY", REPO / "target/debug/hype-control")
-).resolve()
 STATUS = BINARY.with_name("hype-status")
 NM = "org.freedesktop.NetworkManager"
 NM_ROOT = "/org/freedesktop/NetworkManager"
@@ -73,27 +67,13 @@ def settings_variant(value):
 
 
 class DesktopBus:
-    def __init__(self, root):
-        self.daemon = subprocess.Popen(
-            [
-                "dbus-daemon",
-                "--session",
-                "--nofork",
-                "--nopidfile",
-                "--print-address=1",
-                f"--address=unix:path={root / 'bus'}",
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        self.address = self.daemon.stdout.readline().strip()
-        if not self.address:
-            raise RuntimeError(self.daemon.stderr.read())
+    def __init__(self, root, add_cleanup):
+        self.address = start_bus(root, add_cleanup)
         self.ready = threading.Event()
         self.errors = []
         self.thread = threading.Thread(target=self._serve, daemon=True)
         self.thread.start()
+        add_cleanup(self.close)
         if not self.ready.wait(5):
             raise RuntimeError("Private D-Bus fixture did not start")
         if self.errors:
@@ -258,7 +238,11 @@ class DesktopBus:
     def get_property(self, _connection, _sender, path, iface, key):
         if iface == PP and key == "Profiles":
             self.power_reads += 1
-        return self.props[path, iface][key]
+        try:
+            return self.props[path, iface][key]
+        except KeyError as error:
+            self.errors.append(error)
+            raise
 
     def set_property(self, _connection, _sender, path, iface, key, value):
         self.power_sets.append(value.unpack())
@@ -463,16 +447,15 @@ class DesktopBus:
         if hasattr(self, "loop"):
             self.invoke(self.loop.quit)
         self.thread.join(timeout=3)
-        self.daemon.terminate()
-        self.daemon.communicate(timeout=3)
 
 
 @unittest.skipUnless(
-    Gio and shutil.which("dbus-daemon") and shutil.which("bwrap") and BINARY.is_file(),
-    "Build hype-control and install python-gobject, dbus-daemon and bubblewrap",
+    Gio and shutil.which("dbus-daemon") and shutil.which("bwrap"),
+    "Install python-gobject, dbus-daemon and bubblewrap",
 )
 class NativeRuntimeTests(unittest.TestCase):
     def setUp(self):
+        self.assertTrue(BINARY.is_file(), f"Build hype-control first: {BINARY}")
         temporary = tempfile.TemporaryDirectory(prefix="hype-native-runtime-")
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
@@ -480,8 +463,7 @@ class NativeRuntimeTests(unittest.TestCase):
         self.runtime.mkdir(mode=0o700)
         self.home = self.root / "home"
         self.home.mkdir()
-        self.bus = DesktopBus(self.root)
-        self.addCleanup(self.bus.close)
+        self.bus = DesktopBus(self.root, self.addCleanup)
         self.environment = os.environ | {
             "HOME": str(self.home),
             "XDG_RUNTIME_DIR": str(self.runtime),
@@ -947,6 +929,77 @@ esac
         self.assertEqual(
             Path(json.loads(cache.read_text())["path"]).name, "temp1_input"
         )
+
+
+BLUEMAN_CLIENT = """
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gio, Gtk
+
+app = Gtk.Application(application_id="org.blueman.Manager")
+
+
+def notify(*_):
+    print("quit", flush=True)
+    dialog = Gtk.MessageDialog(text="Device connected")
+    dialog.set_name("NotificationDialog")
+    dialog.connect("response", lambda _dialog, response: (print(response), app.quit()))
+    dialog.show()
+
+
+def activate(app):
+    action = Gio.SimpleAction.new("Quit", None)
+    action.connect("activate", notify)
+    app.add_action(action)
+    Gtk.ApplicationWindow(application=app, title="Bluetooth Devices").show()
+
+
+app.connect("activate", activate)
+raise SystemExit(app.run([]))
+"""
+
+
+class BluemanModuleTests(RuntimeFixture):
+    def test_escape_quits_manager_and_notifications_close_themselves(self):
+        module = self.binary.with_name("libhype_blueman_keys.so")
+        self.assertTrue(module.is_file(), f"Build the workspace first: {module}")
+        env = self.native_gui() | {
+            "GTK3_MODULES": str(module),
+            "GSETTINGS_BACKEND": "memory",
+            "NO_AT_BRIDGE": "1",
+        }
+        with subprocess.Popen(
+            [sys.executable, "-c", BLUEMAN_CLIENT],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        ) as client:
+            try:
+                for _ in range(150):
+                    if client.poll() is not None:
+                        self.fail(client.stderr.read())
+                    tree = subprocess.check_output(
+                        [self.gui_swaymsg, "-t", "get_tree"], env=env
+                    )
+                    if any(
+                        node.get("focused") and node.get("name") == "Bluetooth Devices"
+                        for node in windows(json.loads(tree))
+                    ):
+                        break
+                    time.sleep(0.02)
+                else:
+                    self.fail("Blueman Manager fixture did not get focus")
+                subprocess.run(
+                    [self.gui_wtype, "-s", "100", "-k", "Escape"],
+                    env=env,
+                    check=True,
+                    timeout=3,
+                )
+                stdout, stderr = client.communicate(timeout=10)
+            finally:
+                client.kill()
+        self.assertEqual(stdout.split(), ["quit", "-4"], stderr)
 
 
 if __name__ == "__main__":

@@ -16,14 +16,7 @@ anchor=top-right
 icon-path=/usr/share/icons/Papirus-Dark
 
 [urgency=low]
-background-color=#141414dd
 border-color=#666666
 
-[urgency=normal]
-background-color=#141414dd
-border-color=#ffffff
-
 [urgency=critical]
-background-color=#141414dd
-border-color=#ffffff
 default-timeout=0

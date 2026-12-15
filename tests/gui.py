@@ -67,8 +67,6 @@ def main():
             GDK_BACKEND="wayland",
             GSK_RENDERER="cairo",
             PULSE_SERVER=f"unix:{root / 'absent-pulse'}",
-            LD_LIBRARY_PATH=f"{Path.home() / '.local/lib'}:{prefix / 'lib'}",
-            PKG_CONFIG_PATH=f"{Path.home() / '.local/lib/pkgconfig'}:{prefix / 'lib/pkgconfig'}",
             HYPE_NATIVE_PROTOCOL_TESTS="1",
             HYPE_CONTROL_TEST_BINARY=os.environ.get(
                 "HYPE_CONTROL_BINARY",
@@ -77,6 +75,9 @@ def main():
                     / "debug/hype-control"
                 ),
             ),
+        )
+        libraries = os.pathsep.join(
+            filter(None, (str(prefix / "lib"), env.get("LD_LIBRARY_PATH")))
         )
         if not shutil.which("grim"):
             env["PATH"] += f":{Path(grim).parent}"
@@ -104,7 +105,7 @@ def main():
             with (root / "sway.log").open("w") as log:
                 compositor = subprocess.Popen(
                     [sway, "--unsupported-gpu", "-c", str(config)],
-                    env=env,
+                    env=env | {"LD_LIBRARY_PATH": libraries},
                     stdout=log,
                     stderr=log,
                 )

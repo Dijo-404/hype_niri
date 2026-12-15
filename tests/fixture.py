@@ -21,7 +21,11 @@ except ImportError:
 
 REPO = Path(__file__).resolve().parents[1]
 BINARY = Path(
-    os.environ.get("HYPE_CONTROL_BINARY", REPO / "target/debug/hype-control")
+    os.environ.get(
+        "HYPE_CONTROL_BINARY",
+        Path(os.environ.get("CARGO_TARGET_DIR", REPO / "target"))
+        / "debug/hype-control",
+    )
 ).resolve()
 SYSTEMD = "org.freedesktop.systemd1"
 LOGIN = "org.freedesktop.login1"
@@ -56,27 +60,43 @@ class NiriFixture(socketserver.StreamRequestHandler):
         self.wfile.write(json.dumps({"Ok": reply}).encode() + b"\n")
 
 
+def windows(node):
+    yield node
+    for child in node.get("nodes", []) + node.get("floating_nodes", []):
+        yield from windows(child)
+
+
+def start_bus(root, add_cleanup):
+    daemon = subprocess.Popen(
+        [
+            "dbus-daemon",
+            "--session",
+            "--nofork",
+            "--nopidfile",
+            "--print-address=1",
+            f"--address=unix:path={root / 'bus'}",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+    def stop():
+        daemon.terminate()
+        daemon.communicate(timeout=3)
+
+    add_cleanup(stop)
+    address = daemon.stdout.readline().strip()
+    if not address:
+        raise RuntimeError(daemon.stderr.read())
+    return address
+
+
 class PrivateBus:
     def __init__(self, root, add_cleanup):
         self.root = root
         self.inhibitors = queue.Queue()
-        self.daemon = subprocess.Popen(
-            [
-                "dbus-daemon",
-                "--session",
-                "--nofork",
-                "--nopidfile",
-                "--print-address=1",
-                f"--address=unix:path={root / 'bus'}",
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        add_cleanup(self.stop_daemon)
-        self.address = self.daemon.stdout.readline().strip()
-        if not self.address:
-            raise RuntimeError(self.daemon.stderr.read())
+        self.address = start_bus(root, add_cleanup)
         self.ready = threading.Event()
         self.error = None
         self.thread = threading.Thread(target=self.serve, daemon=True)
@@ -222,11 +242,15 @@ class PrivateBus:
             invocation.return_dbus_error("org.example.Fixture.Error", str(error))
 
     def property(self, _conn, _sender, path, interface, name):
-        if (interface, name) == (LOGIN + ".Session", "LockedHint"):
-            return GLib.Variant("b", (self.root / "locked").exists())
-        assert (interface, name) == (SYSTEMD + ".Unit", "ActiveState")
-        unit = next(unit for unit, key in UNIT_NAMES.items() if key == path)
-        return GLib.Variant("s", (self.root / unit).read_text())
+        try:
+            if (interface, name) == (LOGIN + ".Session", "LockedHint"):
+                return GLib.Variant("b", (self.root / "locked").exists())
+            assert (interface, name) == (SYSTEMD + ".Unit", "ActiveState")
+            unit = next(unit for unit, key in UNIT_NAMES.items() if key == path)
+            return GLib.Variant("s", (self.root / unit).read_text())
+        except Exception as error:
+            self.error = error
+            raise
 
     def prepare_for_sleep(self, sleeping):
         self.conn.emit_signal(
@@ -244,10 +268,6 @@ class PrivateBus:
         while not self.inhibitors.empty():
             _, reader = self.inhibitors.get_nowait()
             reader.close()
-
-    def stop_daemon(self):
-        self.daemon.terminate()
-        self.daemon.communicate(timeout=3)
 
 
 @unittest.skipUnless(
@@ -360,9 +380,9 @@ class RuntimeFixture(unittest.TestCase):
             "GDK_BACKEND": "wayland",
             "GSK_RENDERER": "cairo",
             "GTK_A11Y": "none",
-            "LD_LIBRARY_PATH": str(prefix / "lib")
-            + ":"
-            + os.environ.get("LD_LIBRARY_PATH", ""),
+            "LD_LIBRARY_PATH": os.pathsep.join(
+                filter(None, (str(prefix / "lib"), os.environ.get("LD_LIBRARY_PATH")))
+            ),
         }
         gui_env.pop("SWAYSOCK", None)
         gui_env.pop("WAYLAND_DISPLAY", None)
@@ -418,12 +438,6 @@ class RuntimeFixture(unittest.TestCase):
                     env=gui_env,
                     text=True,
                 )
-
-                def windows(node):
-                    yield node
-                    for child in node.get("nodes", []) + node.get("floating_nodes", []):
-                        yield from windows(child)
-
                 visible = [
                     node
                     for node in windows(json.loads(tree))
