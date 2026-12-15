@@ -224,7 +224,7 @@ async fn restart(name: &str) -> Result<bool> {
             if !wallpaper::daemon_answers(PING_WAIT) {
                 stop(Target::Name("awww-daemon"), libc::SIGTERM)?;
             }
-            wallpaper::run("wallpaper", &["init".into()]).await?;
+            wallpaper::run(&["init".into()]).await?;
             Ok(running(Target::Name("awww-daemon")) || !wallpaper::configured())
         }
         "notifications" => {

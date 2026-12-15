@@ -118,7 +118,7 @@ impl Drop for Locker {
         }
     }
 }
-async fn spawn_locker(sleep: bool) -> Result<Option<Locker>> {
+fn spawn_locker(sleep: bool) -> Result<Option<Locker>> {
     let Some(lock) = runtime::lock("hype-lock-screen.lock", Duration::ZERO)? else {
         return Ok(None);
     };
@@ -157,7 +157,7 @@ async fn ensure_locked(conn: &gio::DBusConnection, budget: Duration) -> Result<(
         return Ok(());
     }
     // A logind error must not keep the locker from starting.
-    let mut spawned = spawn_locker(true).await?;
+    let mut spawned = spawn_locker(true)?;
     let session = session?;
     loop {
         if ready(session_hint(conn, &session).await?, locker_running()) {
@@ -186,7 +186,7 @@ async fn lock(dim: bool) -> Result<()> {
     } else {
         None
     };
-    let Some(mut locker) = spawn_locker(false).await? else {
+    let Some(mut locker) = spawn_locker(false)? else {
         return Ok(());
     };
     let mut exit = glib::child_watch_future(glib::Pid(locker.child.as_ref().unwrap().id() as i32));

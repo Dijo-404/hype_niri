@@ -265,11 +265,11 @@ async fn unlock(conn: &gio::DBusConnection, devices: &Objects) -> Result<()> {
     }
     Ok(())
 }
-pub async fn run(_command: &str, args: &[String]) -> Result<()> {
+pub async fn run(args: &[String]) -> Result<()> {
     if !args.is_empty() {
         return Err(err("Usage: hype-control open-drives"));
     }
-    let Some(_lock) = runtime::lock("hype-open-drives.lock", Duration::ZERO)? else {
+    let Some(lock) = runtime::lock("hype-open-drives.lock", Duration::ZERO)? else {
         return Ok(());
     };
     let root = runtime::home()?.join("drives");
@@ -356,7 +356,7 @@ pub async fn run(_command: &str, args: &[String]) -> Result<()> {
     let mounting = mounting
         .and(aliases)
         .and(kernel_mounts.map(drop).map_err(Into::into));
-    drop(_lock);
+    drop(lock);
     let uri = gio::File::for_path(root).uri();
     let launched =
         gio::AppInfo::launch_default_for_uri_future(&uri, None::<&gio::AppLaunchContext>).await;

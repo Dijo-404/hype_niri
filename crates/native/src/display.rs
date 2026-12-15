@@ -292,7 +292,7 @@ fn validate_replacement(root: &Path, target: &Path, replacement: &str) -> Result
     )?;
     niri_validate(&staged)
 }
-async fn adopt_stable_ids(args: &[String]) -> Result<()> {
+fn adopt_stable_ids(args: &[String]) -> Result<()> {
     let Some(_guard) = runtime::lock("hype-niri-outputs.lock", Duration::from_secs(5))? else {
         return Ok(());
     };
@@ -355,6 +355,9 @@ fn stale_settings(output: &Output, mode: &Mode) -> &'static [&'static str] {
     }
 }
 async fn refresh() -> Result<()> {
+    if !crate::dialog::claim()? {
+        return Ok(());
+    }
     let outputs = outputs()?;
     if outputs.is_empty() {
         return Err(err("No monitors found"));
@@ -501,7 +504,7 @@ async fn toggle_opacity() -> Result<()> {
 }
 pub async fn run(command: &str, args: &[String]) -> Result<()> {
     let (result, id, title) = match command {
-        "display-scale" => return adopt_stable_ids(args).await,
+        "display-scale" => return adopt_stable_ids(args),
         "monitor-refresh" => (refresh().await, 2006, "Monitor refresh failed"),
         "opacity-toggle" => (toggle_opacity().await, 2007, "Opacity toggle failed"),
         _ => return Err(err(format!("Unknown display command: {command}"))),

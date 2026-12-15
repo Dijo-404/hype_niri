@@ -1,4 +1,4 @@
-use crate::{Result, dialog, err, runtime};
+use crate::{Context, Result, dialog, err, runtime};
 use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
@@ -300,24 +300,22 @@ fn preferred_mime(mimes: &[String]) -> Option<String> {
 }
 fn state_path() -> Result<PathBuf> {
     let directory = runtime::state_dir().join("hype-niri-clipboard");
-    fs::create_dir_all(
-        directory
-            .parent()
-            .ok_or_else(|| err("Missing state directory"))?,
-    )?;
+    let parent = directory
+        .parent()
+        .ok_or_else(|| err("Missing state directory"))?;
+    fs::create_dir_all(parent).context(parent.display())?;
     private_dir(&directory)?;
     Ok(directory.join("history.bin"))
 }
 fn private_dir(directory: &Path) -> Result<()> {
     match fs::DirBuilder::new().mode(0o700).create(directory) {
-        Ok(()) => (),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
-        Err(e) => return Err(e.into()),
+        created => created.context(directory.display())?,
     }
     checked_dir(directory)
 }
 fn checked_dir(directory: &Path) -> Result<()> {
-    let metadata = fs::symlink_metadata(directory)?;
+    let metadata = fs::symlink_metadata(directory).context(directory.display())?;
     if !metadata.is_dir()
         || metadata.file_type().is_symlink()
         || metadata.uid() != runtime::uid()
@@ -333,11 +331,10 @@ fn private_file(path: &Path, limit: u64) -> Result<Option<File>> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(path)
     {
-        Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
+        opened => opened.context(path.display())?,
     };
-    let metadata = file.metadata()?;
+    let metadata = file.metadata().context(path.display())?;
     if !metadata.is_file()
         || metadata.uid() != runtime::uid()
         || metadata.mode() & 0o077 != 0
@@ -374,7 +371,8 @@ fn read_blob(blobs: &Path, name: &str, length: usize) -> Result<Vec<u8>> {
     let mut file = private_file(&blobs.join(name), length as u64)?
         .ok_or_else(|| err("Missing clipboard blob"))?;
     let mut data = vec![0; length];
-    file.read_exact(&mut data)?;
+    file.read_exact(&mut data)
+        .context(blobs.join(name).display())?;
     if file.read(&mut [0])? != 0 || blob_name(&data) != name {
         return Err(err("Corrupt clipboard blob"));
     }
@@ -408,7 +406,7 @@ fn load_or_reset(path: &Path) -> Result<History> {
             return Err(error);
         }
         eprintln!("Clipboard history was malformed and moved aside: {error}");
-        fs::rename(path, path.with_extension("bin.corrupt"))?;
+        fs::rename(path, path.with_extension("bin.corrupt")).context(path.display())?;
         Ok(History::default())
     })
 }
@@ -426,34 +424,44 @@ fn save(path: &Path, history: &History) -> Result<()> {
         if let Some(bytes) = unsaved
             && read_blob(&blobs, name, bytes.len()).is_err()
         {
-            let mut staged = tempfile::NamedTempFile::new_in(&blobs)?;
+            let blob = blobs.join(name);
+            let mut staged = tempfile::NamedTempFile::new_in(&blobs).context(blobs.display())?;
             staged
                 .as_file()
                 .set_permissions(fs::Permissions::from_mode(0o600))?;
-            staged.write_all(bytes)?;
-            staged.as_file().sync_all()?;
-            staged.persist(blobs.join(name))?;
+            staged.write_all(bytes).context(blob.display())?;
+            staged.as_file().sync_all().context(blob.display())?;
+            staged
+                .persist(&blob)
+                .map_err(|error| error.error)
+                .context(blob.display())?;
         }
         kept.insert(name.as_str());
     }
-    let mut staged = tempfile::NamedTempFile::new_in(directory)?;
+    let mut staged = tempfile::NamedTempFile::new_in(directory).context(directory.display())?;
     staged
         .as_file()
         .set_permissions(fs::Permissions::from_mode(0o600))?;
     {
         let mut writer = BufWriter::new(staged.as_file_mut());
-        history.write_to(&mut writer)?;
-        writer.flush()?;
+        history
+            .write_to(&mut writer)
+            .map_err(|error| err(format!("{}: {error}", path.display())))?;
+        writer.flush().context(path.display())?;
     }
-    staged.as_file().sync_all()?;
-    staged.persist(path)?;
-    for file in fs::read_dir(&blobs)? {
-        let name = file?.file_name();
+    staged.as_file().sync_all().context(path.display())?;
+    staged
+        .persist(path)
+        .map_err(|error| error.error)
+        .context(path.display())?;
+    for file in fs::read_dir(&blobs).context(blobs.display())? {
+        let name = file.context(blobs.display())?.file_name();
         if let Some(name) = name.to_str()
             && is_blob_name(name)
             && !kept.contains(name)
         {
-            fs::remove_file(blobs.join(name))?;
+            let blob = blobs.join(name);
+            fs::remove_file(&blob).context(blob.display())?;
         }
     }
     Ok(())
@@ -948,6 +956,9 @@ pub async fn run(args: &[String]) -> Result<()> {
             start_owner(entry, &blobs)
         }
         "pick" if args.len() <= 1 => {
+            if !dialog::claim()? {
+                return Ok(());
+            }
             let (history, blobs) = snapshot()?;
             if let Some(index) = dialog::choose(
                 "Clipboard history",
@@ -971,6 +982,16 @@ pub async fn run(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn history_file_errors_name_the_path() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("missing/blobs");
+        let error = private_dir(&missing).unwrap_err().to_string();
+        assert!(
+            error.starts_with(&format!("{}: ", missing.display())),
+            "{error}"
+        );
+    }
     fn encode(history: &History) -> Vec<u8> {
         let mut bytes = Vec::new();
         history.write_to(&mut bytes).unwrap();

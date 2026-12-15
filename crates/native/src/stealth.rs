@@ -1,6 +1,6 @@
 use crate::{
     Result, bus, err,
-    network::{self, Manager, ObjectPath, Settings},
+    network::{self, ACTIVE, CONNECTION, DEVICE, DEVICE_WIFI, Manager, ObjectPath, Settings},
     runtime,
 };
 use gtk::{gio, glib, prelude::*};
@@ -18,19 +18,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-const DEVICE: &str = "org.freedesktop.NetworkManager.Device";
-const ACTIVE: &str = "org.freedesktop.NetworkManager.Connection.Active";
-const CONNECTION: &str = "org.freedesktop.NetworkManager.Settings.Connection";
 const WIFI: &str = "802-11-wireless";
 const CHECK_URL: &str = "https://check.torproject.org/api/ip";
 const SERVICE: &str = "stealth.service";
 const NM_DEVICE_TYPE_ETHERNET: u32 = 1;
-const NM_DEVICE_TYPE_WIFI: u32 = 2;
 const NM_DEVICE_STATE_UNAVAILABLE: u32 = 20;
 const NM_DEVICE_STATE_DISCONNECTED: u32 = 30;
 const NM_DEVICE_STATE_ACTIVATED: u32 = 100;
 const NFT_CTX_OUTPUT_JSON: u32 = 1 << 4;
 const NM_RELOAD_CONF: u32 = 1;
+const NM_TERNARY_FALSE: i32 = 0;
 const NM_DEFAULTS: &str = "/run/NetworkManager/conf.d/stealth.conf";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -213,7 +210,7 @@ impl Paths {
         let metadata = fs::symlink_metadata(&self.directory)?;
         if !metadata.is_dir()
             || metadata.file_type().is_symlink()
-            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.uid() != runtime::uid()
         {
             return Err(err("Unsafe Stealth state directory"));
         }
@@ -256,7 +253,7 @@ fn read_private(path: &Path) -> Result<String> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)?;
     let m = file.metadata()?;
-    if !m.is_file() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
+    if !m.is_file() || m.uid() != runtime::uid() || m.mode() & 0o077 != 0 {
         return Err(err("Unsafe Stealth recovery file"));
     }
     let mut text = String::new();
@@ -663,7 +660,10 @@ fn clone_settings(settings: &mut Settings, state: &State) {
     for family in ["ipv4", "ipv6"] {
         let ip = settings.entry(family.into()).or_default();
         ip.insert("dhcp-send-hostname".into(), false.to_variant());
-        ip.insert("dhcp-send-hostname-v2".into(), 0_i32.to_variant());
+        ip.insert(
+            "dhcp-send-hostname-v2".into(),
+            NM_TERNARY_FALSE.to_variant(),
+        );
     }
     settings
         .entry("ipv4".into())
@@ -698,7 +698,9 @@ trait Platform {
     async fn disconnect(&mut self, interface: &str) -> Result<()>;
     async fn activate(&mut self, interface: &str, uuid: &str) -> Result<()>;
     async fn wait_network(&mut self, interface: &str, uuid: &str) -> Result<()>;
-    async fn restore(&mut self, state: &State, require_network: bool) -> Result<Restored>;
+    async fn set_mac(&mut self, interface: &str, mac: &str) -> Result<()>;
+    async fn reconnect(&mut self, state: &State) -> Result<bool>;
+    async fn unmanage(&mut self, interface: &str) -> Result<()>;
     async fn delete_clone(&mut self, state: &State) -> Result<()>;
     async fn shutting_down(&mut self) -> bool;
     async fn unit_state(&mut self, unit: &str) -> Result<String>;
@@ -815,7 +817,7 @@ impl Platform for Native {
             .await?;
         let link = match kind {
             NM_DEVICE_TYPE_ETHERNET => Link::Ethernet,
-            NM_DEVICE_TYPE_WIFI
+            DEVICE_WIFI
                 if Path::new("/sys/class/net")
                     .join(interface)
                     .join("wireless")
@@ -959,7 +961,8 @@ impl Platform for Native {
                         f.len() > 3
                             && f[0] == interface
                             && f[1] == "00000000"
-                            && u32::from_str_radix(f[3], 16).is_ok_and(|flags| flags & 1 != 0)
+                            && u32::from_str_radix(f[3], 16)
+                                .is_ok_and(|flags| flags & u32::from(libc::RTF_UP) != 0)
                     });
                 Ok::<_, Box<dyn std::error::Error>>(!addresses.is_empty() && route)
             }
@@ -974,43 +977,23 @@ impl Platform for Native {
         }
         Err(err("Wi-Fi did not obtain a fresh IPv4 activation"))
     }
-    async fn restore(&mut self, state: &State, require_network: bool) -> Result<Restored> {
-        self.disconnect(&state.interface).await?;
-        restore_link_mac(&state.interface, &state.original_mac)?;
-        let activated = Self::activate_saved(&self.manager, &self.paths, state).await?;
-        let mut restored = Restored {
-            network: activated
-                && self
-                    .wait_network(&state.interface, &state.connection)
-                    .await
-                    .is_ok(),
-            unmanaged: false,
-        };
-        if mac_bytes(&current_mac(&state.interface)?) != mac_bytes(&state.original_mac)
-            && !require_network
-        {
-            let _ = self.disconnect(&state.interface).await;
-            let device = self.manager.device(&state.interface).await?;
-            bus::set_property(
-                &self.manager.connection,
-                network::NM,
-                device.as_str(),
-                DEVICE,
-                "Managed",
-                &false.to_variant(),
-            )
-            .await?;
-            restore_link_mac(&state.interface, &state.original_mac)?;
-            restored.network = false;
-            restored.unmanaged = true;
-        }
-        if mac_bytes(&current_mac(&state.interface)?) != mac_bytes(&state.original_mac) {
-            return Err(err("Original MAC address was not restored"));
-        }
-        if require_network && !restored.network {
-            return Err(err("Saved Wi-Fi profile could not reconnect"));
-        }
-        Ok(restored)
+    async fn set_mac(&mut self, interface: &str, mac: &str) -> Result<()> {
+        restore_link_mac(interface, mac)
+    }
+    async fn reconnect(&mut self, state: &State) -> Result<bool> {
+        Self::activate_saved(&self.manager, &self.paths, state).await
+    }
+    async fn unmanage(&mut self, interface: &str) -> Result<()> {
+        let device = self.manager.device(interface).await?;
+        bus::set_property(
+            &self.manager.connection,
+            network::NM,
+            device.as_str(),
+            DEVICE,
+            "Managed",
+            &false.to_variant(),
+        )
+        .await
     }
     async fn delete_clone(&mut self, state: &State) -> Result<()> {
         if !state.clone_uuid.is_empty()
@@ -1092,6 +1075,38 @@ struct Engine<P> {
     paths: Paths,
 }
 impl<P: Platform> Engine<P> {
+    async fn restore(&mut self, state: &State, require_network: bool) -> Result<Restored> {
+        let platform = &mut self.platform;
+        let interface = state.interface.as_str();
+        platform.disconnect(interface).await?;
+        platform.set_mac(interface, &state.original_mac).await?;
+        let mut restored = Restored {
+            network: platform.reconnect(state).await?
+                && platform
+                    .wait_network(interface, &state.connection)
+                    .await
+                    .is_ok(),
+            unmanaged: false,
+        };
+        if mac_bytes(&platform.mac(interface).await?) != mac_bytes(&state.original_mac)
+            && !require_network
+        {
+            let _ = platform.disconnect(interface).await;
+            platform.unmanage(interface).await?;
+            platform.set_mac(interface, &state.original_mac).await?;
+            restored = Restored {
+                network: false,
+                unmanaged: true,
+            };
+        }
+        if mac_bytes(&platform.mac(interface).await?) != mac_bytes(&state.original_mac) {
+            return Err(err("Original MAC address was not restored"));
+        }
+        if require_network && !restored.network {
+            return Err(err("Saved Wi-Fi profile could not reconnect"));
+        }
+        Ok(restored)
+    }
     fn checkpoint(&self) -> Result<()> {
         if self.platform.interrupted() {
             Err(err("Stealth change interrupted"))
@@ -1186,7 +1201,7 @@ impl<P: Platform> Engine<P> {
                         "NetworkManager defaults could not be restored: {error}"
                     ));
                 }
-                if let Err(error) = self.platform.restore(&state, true).await {
+                if let Err(error) = self.restore(&state, true).await {
                     self.paths.log(&format!(
                         "MAC restoration failed; manual recovery is required: {error}"
                     ));
@@ -1242,7 +1257,7 @@ impl<P: Platform> Engine<P> {
                     "Restoring {} to its saved MAC {}.",
                     state.interface, state.original_mac
                 ));
-                self.platform.restore(&state, false).await?
+                self.restore(&state, false).await?
             } else {
                 self.paths.log(&format!(
                     "{} is gone; it returns with its permanent MAC.",
@@ -1419,23 +1434,36 @@ pub async fn run(args: &[String]) -> Result<()> {
         return Ok(());
     }
     if action == "refresh-waybar" {
-        runtime::signal_user_waybars(18);
+        runtime::signal_user_waybars(runtime::WAYBAR_STEALTH);
         return Ok(());
     }
     if !matches!(
         action,
         "start" | "stop" | "status" | "manage-start" | "manage-stop"
     ) {
-        return Err(err("Usage: stealth {start|stop|status}"));
+        return Err(err(
+            "Usage: stealth {start|stop|status|version|refresh-waybar}",
+        ));
     }
-    if unsafe { libc::geteuid() } != 0 {
+    if runtime::uid() != 0 {
         return Err(err("Run this command with elevated privileges"));
     }
     match action {
-        "manage-start" => manage(true).await,
-        "manage-stop" => manage(false).await,
+        "manage-start" | "manage-stop" => {
+            manage(
+                &bus::system().await?,
+                action == "manage-start",
+                engaged,
+                execute,
+            )
+            .await
+        }
         _ => execute(action, true).await,
     }
+}
+fn engaged() -> Result<bool> {
+    let paths = Paths::system();
+    Ok(paths.active().exists() || paths.state().exists() || Nft::new()?.present()?)
 }
 async fn execute(action: &str, check_tor: bool) -> Result<()> {
     let paths = Paths::system();
@@ -1482,36 +1510,39 @@ async fn execute(action: &str, check_tor: bool) -> Result<()> {
         signal.remove();
     }
     if action != "status" {
-        runtime::signal_user_waybars(18);
+        runtime::signal_user_waybars(runtime::WAYBAR_STEALTH);
     }
     result
 }
-async fn manage(start: bool) -> Result<()> {
-    let connection = bus::system().await?;
+async fn manage(
+    connection: &gio::DBusConnection,
+    start: bool,
+    engaged: impl FnOnce() -> Result<bool>,
+    execute: impl AsyncFn(&str, bool) -> Result<()>,
+) -> Result<()> {
     if start {
-        let paths = Paths::system();
-        if paths.active().exists() || paths.state().exists() || Nft::new()?.present()? {
+        if engaged()? {
             return execute("status", true).await;
         }
-        if bus::unit_state(&connection, SERVICE).await? == "active" {
-            change_service(&connection, false).await?;
+        if bus::unit_state(connection, SERVICE).await? == "active" {
+            change_service(connection, false).await?;
         }
-        change_service(&connection, true).await?;
+        change_service(connection, true).await?;
         execute("status", false).await?;
         println!("✓ Stealth enabled");
         return Ok(());
     }
-    if bus::unit_state(&connection, SERVICE).await? == "activating" {
-        bus::unit_change(&connection, SERVICE, false, Duration::from_secs(120)).await?;
+    if bus::unit_state(connection, SERVICE).await? == "activating" {
+        bus::unit_change(connection, SERVICE, false, Duration::from_secs(120)).await?;
     }
     execute("stop", true).await?;
-    let current = bus::unit_state(&connection, SERVICE).await?;
+    let current = bus::unit_state(connection, SERVICE).await?;
     if current != "inactive" && current != "failed" {
-        change_service(&connection, false).await?;
+        change_service(connection, false).await?;
     }
-    if bus::unit_state(&connection, SERVICE).await? == "failed" {
+    if bus::unit_state(connection, SERVICE).await? == "failed" {
         bus::call(
-            &connection,
+            connection,
             bus::SYSTEMD,
             bus::SYSTEMD_PATH,
             bus::SYSTEMD_MANAGER,
@@ -1543,6 +1574,7 @@ mod tests {
     use super::*;
     const ORIGINAL: &str = "98:bd:80:57:0e:ae";
     const UUID: &str = "64595948-f950-4cf0-8a80-d234a3cb4448";
+    const SCAN_MAC: &str = "02:00:00:00:00:01";
     fn state(link: Link) -> State {
         State {
             interface: if link == Link::Wifi {
@@ -1632,6 +1664,49 @@ mod tests {
         assert_eq!(mac_policy(&settings).unwrap(), "");
     }
     #[test]
+    #[ignore = "needs CAP_NET_ADMIN over a dummy hx0 link and its network namespace's sysfs"]
+    fn link_mac_restore_sets_the_address_and_keeps_the_link_state() {
+        for (state, mac) in [("up", "02:11:22:33:44:55"), ("down", SCAN_MAC)] {
+            let set = std::process::Command::new("ip")
+                .args(["link", "set", "hx0", state])
+                .status()
+                .unwrap();
+            assert!(set.success());
+            restore_link_mac("hx0", mac).unwrap();
+            assert_eq!(current_mac("hx0").unwrap(), mac);
+            let flags = fs::read_to_string("/sys/class/net/hx0/flags").unwrap();
+            let flags = u32::from_str_radix(flags.trim().trim_start_matches("0x"), 16).unwrap();
+            assert_eq!(flags & libc::IFF_UP as u32 != 0, state == "up");
+        }
+        assert!(restore_link_mac("hx1", SCAN_MAC).is_err());
+        assert!(current_mac("hx1").is_err());
+    }
+    #[test]
+    fn link_mac_restore_runs_in_a_private_network_namespace() {
+        let namespace = |script: &str| {
+            std::process::Command::new("unshare")
+                .args(["--user", "--map-root-user", "--net", "--mount", "sh", "-ec"])
+                .arg(format!(
+                    "mount -t sysfs sysfs /sys; ip link add hx0 type dummy; {script}"
+                ))
+                .arg(std::env::current_exe().unwrap())
+                .output()
+                .unwrap()
+        };
+        if !namespace("").status.success() {
+            eprintln!("SKIP: needs unprivileged user and network namespaces with dummy links");
+            return;
+        }
+        let run = namespace(
+            r#"exec "$0" --ignored --exact stealth::tests::link_mac_restore_sets_the_address_and_keeps_the_link_state"#,
+        );
+        let output = String::from_utf8_lossy(&run.stdout) + String::from_utf8_lossy(&run.stderr);
+        assert!(
+            run.status.success() && output.contains("1 passed"),
+            "{output}"
+        );
+    }
+    #[test]
     fn wifi_clone_never_sends_hostname() {
         let mut settings = Settings::new();
         settings
@@ -1664,36 +1739,10 @@ mod tests {
     fn saved_profile_restoration_needs_no_secret_agent_and_resets_policy_after_failure() {
         use std::{
             cell::{Cell, RefCell},
-            os::unix::net::UnixStream,
             rc::Rc,
         };
         run(async {
-            let (server_socket, client_socket) = UnixStream::pair().unwrap();
-            let server_stream = gio::Socket::from_fd(server_socket.into())
-                .unwrap()
-                .connection_factory_create_connection();
-            let client_stream = gio::Socket::from_fd(client_socket.into())
-                .unwrap()
-                .connection_factory_create_connection();
-            let guid = gio::dbus_generate_guid();
-            let server = glib::spawn_future_local(gio::DBusConnection::new_future(
-                &server_stream,
-                Some(&guid),
-                gio::DBusConnectionFlags::AUTHENTICATION_SERVER
-                    | gio::DBusConnectionFlags::DELAY_MESSAGE_PROCESSING,
-                None,
-            ));
-            let client = gio::DBusConnection::new_future(
-                &client_stream,
-                None,
-                gio::DBusConnectionFlags::AUTHENTICATION_CLIENT,
-                None,
-            )
-            .await
-            .unwrap();
-            let server = server.await.unwrap().unwrap();
-            server.set_exit_on_close(false);
-            client.set_exit_on_close(false);
+            let (server, client) = bus::fake::peers().await;
             let xml = gio::DBusNodeInfo::for_xml(r#"<node>
               <interface name="org.freedesktop.NetworkManager.Settings">
                 <method name="GetConnectionByUuid"><arg type="s" direction="in"/><arg type="o" direction="out"/></method>
@@ -1862,6 +1911,73 @@ mod tests {
             }
             client.close_future().await.unwrap();
             let _ = server.close_future().await;
+        });
+    }
+    #[test]
+    fn manage_changes_the_service_around_the_root_engine() {
+        run(async {
+            let systemd = bus::fake::systemd(&[(SERVICE, "active")]).await;
+            let units = systemd.units.clone();
+            let execute = async |action: &str, check_tor: bool| {
+                units
+                    .borrow_mut()
+                    .calls
+                    .push(format!("{action} {check_tor}"));
+                Ok(())
+            };
+            let changes = || {
+                let mut units = units.borrow_mut();
+                let calls = std::mem::take(&mut units.calls);
+                calls
+                    .into_iter()
+                    .filter(|call| !call.starts_with("GetUnit") && call != "Subscribe")
+                    .collect::<Vec<_>>()
+            };
+            manage(&systemd.client, true, || Ok(false), &execute)
+                .await
+                .unwrap();
+            assert_eq!(
+                changes(),
+                [
+                    "StopUnit stealth.service",
+                    "StartUnit stealth.service",
+                    "status false"
+                ]
+            );
+            manage(&systemd.client, true, || Ok(true), &execute)
+                .await
+                .unwrap();
+            assert_eq!(changes(), ["status true"]);
+            manage(&systemd.client, false, || unreachable!(), &execute)
+                .await
+                .unwrap();
+            assert_eq!(changes(), ["stop true", "StopUnit stealth.service"]);
+            units
+                .borrow_mut()
+                .states
+                .insert(SERVICE.into(), "failed".into());
+            manage(&systemd.client, false, || unreachable!(), &execute)
+                .await
+                .unwrap();
+            assert_eq!(changes(), ["stop true", "ResetFailedUnit stealth.service"]);
+            units
+                .borrow_mut()
+                .states
+                .insert(SERVICE.into(), "activating".into());
+            manage(&systemd.client, false, || unreachable!(), &execute)
+                .await
+                .unwrap();
+            assert_eq!(changes(), ["StopUnit stealth.service", "stop true"]);
+            units
+                .borrow_mut()
+                .finish
+                .insert((SERVICE.into(), true), "failed".into());
+            assert!(
+                manage(&systemd.client, true, || Ok(false), &execute)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(changes(), ["StartUnit stealth.service"]);
         });
     }
     #[test]
@@ -2044,16 +2160,18 @@ mod tests {
         async fn wait_network(&mut self, _: &str, _: &str) -> Result<()> {
             self.event("network")
         }
-        async fn restore(&mut self, _: &State, required: bool) -> Result<Restored> {
-            self.event("restore")?;
-            self.mac = ORIGINAL.into();
-            if required && self.offline {
-                return Err(err("Offline"));
-            }
-            Ok(Restored {
-                network: !self.offline,
-                unmanaged: self.offline,
-            })
+        async fn set_mac(&mut self, _: &str, mac: &str) -> Result<()> {
+            self.event("set-mac")?;
+            self.mac = mac.into();
+            Ok(())
+        }
+        async fn reconnect(&mut self, _: &State) -> Result<bool> {
+            self.event("reconnect")?;
+            self.mac = if self.offline { SCAN_MAC } else { ORIGINAL }.into();
+            Ok(!self.offline)
+        }
+        async fn unmanage(&mut self, _: &str) -> Result<()> {
+            self.event("unmanage")
         }
         async fn delete_clone(&mut self, _: &State) -> Result<()> {
             self.event("delete-clone")?;
@@ -2130,10 +2248,13 @@ mod tests {
             assert_eq!(engine.platform.mac, ORIGINAL);
             assert!(!engine.platform.anonymized);
             assert_eq!(
-                &engine.platform.events[engine.platform.events.len() - 5..],
+                &engine.platform.events[engine.platform.events.len() - 8..],
                 [
                     "deanonymize",
-                    "restore",
+                    "disconnect",
+                    "set-mac",
+                    "reconnect",
+                    "network",
                     "delete-clone",
                     "tor-stop",
                     "firewall-remove"
@@ -2171,7 +2292,8 @@ mod tests {
                 "clone",
                 "disconnect",
                 "activate",
-                "restore",
+                "set-mac",
+                "reconnect",
                 "delete-clone",
                 "tor-start",
                 "tor-stop",
@@ -2205,10 +2327,18 @@ mod tests {
     #[test]
     fn failed_restore_or_clone_deletion_never_removes_firewall() {
         run(async {
-            for failure in ["deanonymize", "restore", "delete-clone", "tor-stop"] {
+            for failure in [
+                "deanonymize",
+                "set-mac",
+                "reconnect",
+                "unmanage",
+                "delete-clone",
+                "tor-stop",
+            ] {
                 let (_root, mut engine) = fixture(Link::Wifi);
                 engine.start().await.unwrap();
                 engine.platform.fail = Some(failure);
+                engine.platform.offline = failure == "unmanage";
                 assert!(engine.stop().await.is_err());
                 assert!(engine.platform.firewall);
                 assert!(engine.paths.state().is_file());
@@ -2231,6 +2361,36 @@ mod tests {
             assert!(!engine.platform.firewall);
             assert_eq!(engine.platform.mac, ORIGINAL);
             assert!(!engine.paths.state().exists());
+            assert!(
+                engine
+                    .platform
+                    .events
+                    .windows(4)
+                    .any(|events| events == ["reconnect", "disconnect", "unmanage", "set-mac"])
+            );
+            assert!(
+                fs::read_to_string(&engine.paths.log)
+                    .unwrap()
+                    .contains("NetworkManager control was disabled for MAC recovery on wlan0")
+            );
+        });
+    }
+    #[test]
+    fn rollback_without_network_keeps_the_device_managed_and_the_firewall() {
+        run(async {
+            let (_root, mut engine) = fixture(Link::Wifi);
+            engine.platform.fail = Some("verify");
+            engine.platform.offline = true;
+            assert!(engine.start().await.is_err());
+            assert!(!engine.platform.events.contains(&"unmanage".into()));
+            assert_eq!(engine.platform.mac, SCAN_MAC);
+            assert!(engine.platform.firewall);
+            assert!(engine.paths.state().is_file());
+            assert!(
+                fs::read_to_string(&engine.paths.log)
+                    .unwrap()
+                    .contains("MAC restoration failed; manual recovery is required")
+            );
         });
     }
     #[test]
@@ -2244,7 +2404,7 @@ mod tests {
             assert!(!engine.platform.clone);
             assert!(!engine.platform.anonymized);
             assert!(!engine.paths.state().exists());
-            assert!(!engine.platform.events.contains(&"restore".into()));
+            assert!(!engine.platform.events.contains(&"set-mac".into()));
         });
     }
     #[test]

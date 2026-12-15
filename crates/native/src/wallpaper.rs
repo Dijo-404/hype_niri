@@ -666,7 +666,7 @@ fn apply(path: &Path, outputs: &[BgInfo], animate: bool) -> Result<bool> {
     }
     Ok(true)
 }
-pub async fn run(_command: &str, args: &[String]) -> Result<()> {
+pub async fn run(args: &[String]) -> Result<()> {
     let action = args.first().map(String::as_str).unwrap_or("");
     // The sleep locker calls `ensure` in-process and must not wait behind a wallpaper change.
     let wait = Duration::from_secs(if action == "ensure" { 0 } else { 2 });
@@ -682,7 +682,7 @@ pub async fn run(_command: &str, args: &[String]) -> Result<()> {
                 outputs(Duration::from_millis(200)).ok()
             })?;
         }
-        "init" | "current" | "sync" => {
+        "init" | "sync" => {
             if current.is_file() {
                 let (started, outputs) = daemon().await?;
                 let restored = action == "init"
@@ -710,6 +710,9 @@ pub async fn run(_command: &str, args: &[String]) -> Result<()> {
             }
         }
         "select" => {
+            if !crate::dialog::claim()? {
+                return Ok(());
+            }
             let images = images(&dir);
             if images.is_empty() {
                 return Ok(());
@@ -748,7 +751,7 @@ pub async fn run(_command: &str, args: &[String]) -> Result<()> {
             let image = Path::new(path);
             if !image.is_file() {
                 return Err(err(
-                    "Usage: hype-control wallpaper {ensure|init|current|sync|random|select|<path>}",
+                    "Usage: hype-control wallpaper {ensure|init|sync|random|select|<path>}",
                 ));
             }
             let (_, outputs) = daemon().await?;
