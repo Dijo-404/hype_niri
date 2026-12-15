@@ -1,5 +1,5 @@
 use crate::{
-    Result, bus, err,
+    Context, Result, bus, err,
     network::{self, ACTIVE, CONNECTION, DEVICE, DEVICE_WIFI, Manager, ObjectPath, Settings},
     runtime,
 };
@@ -29,6 +29,10 @@ const NFT_CTX_OUTPUT_JSON: u32 = 1 << 4;
 const NM_RELOAD_CONF: u32 = 1;
 const NM_TERNARY_FALSE: i32 = 0;
 const NM_DEFAULTS: &str = "/run/NetworkManager/conf.d/stealth.conf";
+const TOR_TRANS_PORT: u16 = 9040;
+const TOR_DNS_PORT: u16 = 5353;
+const TCP_LISTEN: &str = "0A";
+const UDP_UNCONNECTED: &str = "07";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Link {
@@ -557,13 +561,14 @@ fn socket_present(text: &str, port: u16, tcp: bool) -> bool {
     text.lines().skip(1).any(|line| {
         let fields: Vec<_> = line.split_whitespace().collect();
         fields.get(1) == Some(&expected.as_str())
-            && fields.get(3) == Some(&if tcp { "0A" } else { "07" })
+            && fields.get(3) == Some(&if tcp { TCP_LISTEN } else { UDP_UNCONNECTED })
     })
 }
 fn tor_listeners() -> Result<bool> {
+    let read = |table| fs::read_to_string(table).context(table);
     Ok(
-        socket_present(&fs::read_to_string("/proc/net/tcp")?, 9040, true)
-            && socket_present(&fs::read_to_string("/proc/net/udp")?, 5353, false),
+        socket_present(&read("/proc/net/tcp")?, TOR_TRANS_PORT, true)
+            && socket_present(&read("/proc/net/udp")?, TOR_DNS_PORT, false),
     )
 }
 fn verified_ip(text: &str) -> Result<String> {
@@ -1399,6 +1404,7 @@ impl<P: Platform> Engine<P> {
     }
 }
 
+const ROOT_LOCK: &str = "/run/stealth.lock";
 struct RootLock(File);
 impl RootLock {
     fn acquire() -> Result<Self> {
@@ -1409,21 +1415,24 @@ impl RootLock {
             .truncate(false)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open("/run/stealth.lock")?;
-        if !file.metadata()?.is_file() || file.metadata()?.uid() != 0 {
+            .open(ROOT_LOCK)
+            .context(ROOT_LOCK)?;
+        let metadata = file.metadata().context(ROOT_LOCK)?;
+        if !metadata.is_file() || metadata.uid() != 0 {
             return Err(err("Unsafe Stealth lock file"));
         }
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(err("Another Stealth change is in progress"));
+        match file.try_lock() {
+            Ok(()) => Ok(Self(file)),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                Err(err("Another Stealth change is in progress"))
+            }
+            Err(std::fs::TryLockError::Error(error)) => Err(error).context(ROOT_LOCK)?,
         }
-        Ok(Self(file))
     }
 }
 impl Drop for RootLock {
     fn drop(&mut self) {
-        unsafe {
-            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
-        }
+        let _ = self.0.unlock();
     }
 }
 
@@ -1983,18 +1992,25 @@ mod tests {
     #[test]
     fn listeners_require_ipv4_loopback_and_correct_socket_state() {
         let tcp = "header\n0: 0100007F:2350 00000000:0000 0A\n";
-        assert!(socket_present(tcp, 9040, true));
+        assert!(socket_present(tcp, TOR_TRANS_PORT, true));
         assert!(!socket_present(
             &tcp.replace("0100007F", "00000000"),
-            9040,
+            TOR_TRANS_PORT,
             true
         ));
-        assert!(!socket_present(&tcp.replace("0A", "01"), 9040, true));
+        assert!(!socket_present(
+            &tcp.replace("0A", "01"),
+            TOR_TRANS_PORT,
+            true
+        ));
         assert!(socket_present(
             "header\n0: 0100007F:14E9 00000000:0000 07\n",
-            5353,
+            TOR_DNS_PORT,
             false
         ));
+        let torrc = include_str!("../../../system/stealth/torrc.conf");
+        assert!(torrc.contains(&format!("TransPort 127.0.0.1:{TOR_TRANS_PORT}\n")));
+        assert!(torrc.contains(&format!("DNSPort 127.0.0.1:{TOR_DNS_PORT}\n")));
     }
     #[test]
     fn verification_rejects_non_tor_and_malformed_exit_ip() {
