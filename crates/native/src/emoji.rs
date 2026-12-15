@@ -9,6 +9,7 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
+    process::{Command, Stdio},
     time::{Duration, Instant},
 };
 
@@ -99,24 +100,38 @@ fn recent_choices(text: &str, limit: usize) -> Vec<Choice> {
         .map(|(symbol, (_, _, label))| (symbol, label))
         .collect()
 }
+fn remote_choices(url: &str) -> Result<Vec<Choice>> {
+    // Without -L curl follows no redirect, and --proto keeps the list on https.
+    let output = Command::new("curl")
+        .args([
+            "-fsS",
+            "--proto",
+            "=https",
+            "--max-time",
+            "2",
+            "--max-filesize",
+        ])
+        .arg(MAX_LIST_BYTES.to_string())
+        .arg(url)
+        .stdin(Stdio::null())
+        .output()?;
+    if !output.status.success() {
+        return Err(err(String::from_utf8_lossy(&output.stderr)
+            .trim()
+            .to_owned()));
+    }
+    if output.stdout.len() as u64 > MAX_LIST_BYTES {
+        return Err(err("Emoji list exceeds size limit"));
+    }
+    Ok(parse_choices(&String::from_utf8_lossy(&output.stdout)))
+}
 fn custom_choices() -> Result<Vec<Choice>> {
     if let Some(path) = option_path("BEMOJI_CUSTOM_LIST") {
         if let Some(url) = path
             .to_str()
             .filter(|value| value.starts_with("https://") || value.starts_with("http://"))
         {
-            let response = reqwest::blocking::Client::builder()
-                .timeout(Duration::from_secs(2))
-                .build()?
-                .get(url)
-                .send()?
-                .error_for_status()?;
-            let mut bytes = Vec::new();
-            response.take(MAX_LIST_BYTES + 1).read_to_end(&mut bytes)?;
-            if bytes.len() as u64 > MAX_LIST_BYTES {
-                return Err(err("Emoji list exceeds size limit"));
-            }
-            return Ok(parse_choices(&String::from_utf8_lossy(&bytes)));
+            return remote_choices(url);
         }
         return Ok(parse_choices(&read_text(&path, MAX_LIST_BYTES, false)?));
     }
@@ -303,6 +318,13 @@ mod tests {
         let custom = parse_choices("󰣇 Arch Linux\nλ lambda\n👩🏽‍💻 Woman technologist \n");
         assert_eq!(custom[0], ("󰣇".into(), "󰣇 Arch Linux".into()));
         assert_eq!(custom[2], ("👩🏽‍💻".into(), "👩🏽‍💻 Woman technologist".into()));
+    }
+    #[test]
+    fn custom_lists_are_fetched_only_over_https() {
+        let error = remote_choices("http://127.0.0.1:9/list.txt")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Protocol \"http\""), "{error}");
     }
     #[test]
     fn bounded_history_reads_only_complete_recent_lines() {
