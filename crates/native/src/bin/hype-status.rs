@@ -26,8 +26,14 @@ async fn run(args: &[String]) -> Result<()> {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if let Err(error) = glib::MainContext::default().block_on(run(&args)) {
+    let args = std::env::args_os()
+        .skip(1)
+        .map(|arg| {
+            arg.into_string()
+                .map_err(|_| err("Invalid command argument"))
+        })
+        .collect::<Result<Vec<_>>>();
+    if let Err(error) = args.and_then(|args| glib::MainContext::default().block_on(run(&args))) {
         eprintln!("hype-status: {error}");
         std::process::exit(1);
     }
