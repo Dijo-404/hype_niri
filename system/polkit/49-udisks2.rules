@@ -1,5 +1,5 @@
 polkit.addRule(function(action, subject) {
-    if (!subject.isInGroup("wheel") || !subject.active) return;
+    if (!subject.isInGroup("wheel") || !subject.local || !subject.active) return;
 
     var allow = [
         "org.freedesktop.udisks2.filesystem-mount",
