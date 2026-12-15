@@ -48,6 +48,27 @@ fn only_a_settled_hidden_notch_uses_the_small_window() {
 }
 
 #[test]
+fn pasted_images_are_read_within_a_size_and_time_limit() {
+    let context = glib::MainContext::new();
+    let read = |stream: gio::InputStream, limit| {
+        context.block_on(read_limited(stream, limit, Duration::from_millis(100)))
+    };
+    let memory = |data: &'static [u8]| {
+        gio::MemoryInputStream::from_bytes(&glib::Bytes::from_static(data)).upcast()
+    };
+    assert_eq!(read(memory(b"image"), 5).as_deref(), Some(&b"image"[..]));
+    assert_eq!(read(memory(b"image!"), 5), None);
+    let (reader, writer) = std::io::pipe().unwrap();
+    let started = Instant::now();
+    assert_eq!(
+        read(gio_unix::InputStream::take_fd(reader.into()).upcast(), 5),
+        None
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+    drop(writer);
+}
+
+#[test]
 #[ignore = "requires an isolated session bus and Wayland layer-shell compositor"]
 fn gtk4_parity_and_native_dbus() {
     assert_eq!(

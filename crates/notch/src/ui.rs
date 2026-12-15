@@ -28,6 +28,8 @@ const PILL_PAD: i32 = 12;
 const SETTLE_DELAY: Duration = Duration::from_secs(2);
 const ROOM_TIMEOUT_US: i64 = 100_000;
 const GEOMETRY_TIMEOUT_US: i64 = 200_000;
+const PASTE_LIMIT: usize = 64 << 20;
+const PASTE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) fn window_height(state: State, settled: bool, top: i32, header: i32) -> i32 {
     if state == State::Hidden && settled {
@@ -1028,30 +1030,33 @@ impl View {
         let shared = self.shared.clone();
         let root = cache_dir();
         glib::spawn_future_local(async move {
-            let png = if clipboard.formats().contain_mime_type("image/png") {
-                read_png(&clipboard).await.filter(|png| is_png(png))
-            } else {
-                None
+            let (png, texture) = match read_image(&clipboard).await {
+                Some(data) if is_png(&data) => (Some(data), None),
+                Some(data) => {
+                    let texture = gio::spawn_blocking(move || {
+                        gdk::Texture::from_bytes(&glib::Bytes::from_owned(data)).ok()
+                    });
+                    (None, texture.await.ok().flatten())
+                }
+                None => (None, None),
             };
-            let texture = if png.is_some() {
-                None
-            } else if let Ok(Some(texture)) = clipboard.read_texture_future().await {
-                Some(texture)
-            } else {
+            if png.is_none() && texture.is_none() {
                 if let Some(this) = weak.upgrade()
                     && this.state.get() == State::Shelf
                 {
                     this.show_shelf_message("Copy a screenshot first");
                 }
                 return;
-            };
+            }
             if let Some(this) = weak.upgrade()
                 && this.state.get() != State::Hidden
             {
                 this.open_shelf();
             }
             let result = gio::spawn_blocking(move || {
-                let png = png.or_else(|| texture.map(|texture| texture.save_to_png_bytes()));
+                let png = png
+                    .map(glib::Bytes::from_owned)
+                    .or_else(|| texture.map(|texture| texture.save_to_png_bytes()));
                 CachedFile::screenshot(&root, png.as_deref().unwrap_or_default())
             })
             .await;
@@ -1927,20 +1932,43 @@ impl View {
         }
     }
 }
-async fn read_png(clipboard: &gdk::Clipboard) -> Option<glib::Bytes> {
+async fn read_image(clipboard: &gdk::Clipboard) -> Option<Vec<u8>> {
+    let formats = gdk::ContentFormats::new(&["image/png"]).union(
+        &gdk::ContentFormats::for_type(gdk::Texture::static_type()).union_deserialize_mime_types(),
+    );
+    let types = formats.mime_types();
+    let types: Vec<_> = types.iter().map(|mime| mime.as_str()).collect();
     let (stream, _) = clipboard
-        .read_future(&["image/png"], glib::Priority::DEFAULT)
+        .read_future(&types, glib::Priority::DEFAULT)
         .await
         .ok()?;
-    let png = gio::MemoryOutputStream::new_resizable();
-    png.splice_future(
-        &stream,
-        gio::OutputStreamSpliceFlags::CLOSE_SOURCE | gio::OutputStreamSpliceFlags::CLOSE_TARGET,
-        glib::Priority::DEFAULT,
-    )
-    .await
-    .ok()?;
-    Some(png.steal_as_bytes())
+    read_limited(stream, PASTE_LIMIT, PASTE_TIMEOUT).await
+}
+async fn read_limited(
+    stream: gio::InputStream,
+    limit: usize,
+    timeout: Duration,
+) -> Option<Vec<u8>> {
+    let read = async move {
+        let mut data = Vec::new();
+        loop {
+            let chunk = stream
+                .read_bytes_future(1 << 16, glib::Priority::DEFAULT)
+                .await
+                .ok()?;
+            if chunk.is_empty() {
+                return Some(data);
+            }
+            if data.len() + chunk.len() > limit {
+                return None;
+            }
+            data.extend_from_slice(&chunk);
+        }
+    };
+    glib::future_with_timeout(timeout, read)
+        .await
+        .ok()
+        .flatten()
 }
 fn shelf_full() -> String {
     format!("The shelf holds up to {MAX_ITEMS} files")
