@@ -40,10 +40,10 @@ fn celsius(raw: &str) -> Option<i64> {
     (-40..=150).contains(&value).then_some(value)
 }
 
-fn score(name: &str, label: &str, path: &Path) -> i32 {
+fn score(name: &str, label: &str) -> i32 {
     let name = name.to_lowercase();
     let label = label.to_lowercase();
-    let haystack = format!("{name} {label} {}", path.display()).to_lowercase();
+    let haystack = format!("{name} {label}");
     let contains = |text: &str, terms: &[&str]| terms.iter().any(|term| text.contains(term));
     let mut value = if contains(
         &haystack,
@@ -166,7 +166,7 @@ fn select(hwmon: &Path, thermal: &Path, cache: &Path) -> Option<(Sensor, i64)> {
         let Some(value) = read_sensor(&sensor) else {
             continue;
         };
-        let ranking = score(&sensor.name, &sensor.label, &sensor.path);
+        let ranking = score(&sensor.name, &sensor.label);
         if ranking > 0
             && best
                 .as_ref()
@@ -343,7 +343,7 @@ mod tests {
     #[test]
     fn concurrent_scans_publish_complete_cache_and_invalid_readings_rescan() {
         let root = tempfile::tempdir().unwrap();
-        let hwmon = root.path().join("hwmon");
+        let hwmon = root.path().join("usb-battery/hwmon");
         let thermal = root.path().join("thermal");
         let cache = root.path().join("cache");
         let first = sensor(&hwmon, "hwmon0", "coretemp", "Package\t\"CPU\"", "45000");
@@ -426,6 +426,7 @@ mod tests {
                 .unwrap()
                 .contains("Package \"CPU\"")
         );
-        assert!(score("amdgpu", "edge", Path::new("/sys/hwmon0/temp1_input")) < 0);
+        assert!(score("amdgpu", "edge") < 0);
+        assert!(score("coretemp", "Package id 0") > 0);
     }
 }
