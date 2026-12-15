@@ -58,10 +58,9 @@ fn close_tracked_menu(path: &Path) -> Result<bool> {
     let Some(process) = runtime::Process::open(pid)? else {
         return Ok(false);
     };
-    if menu_started(pid) != Some(started) || process.exited()? {
+    if menu_started(pid) != Some(started) || process.exited()? || !process.terminate()? {
         return Ok(false);
     }
-    process.terminate()?;
     let deadline = Instant::now() + MENU_WAIT;
     while !process.exited()? {
         if Instant::now() >= deadline {
@@ -110,25 +109,6 @@ fn menu_toggle(args: &[OsString]) -> Result<i32> {
     Ok(exit_code(status?))
 }
 
-async fn password_prompt(args: &[OsString]) -> Result<i32> {
-    let title = match args {
-        [] => "Password",
-        [flag, title] if flag == "-p" || flag == "--prompt" => title
-            .to_str()
-            .ok_or_else(|| err("Password prompt must be UTF-8"))?,
-        [flag] => flag
-            .to_str()
-            .and_then(|flag| flag.strip_prefix("--prompt="))
-            .ok_or_else(|| err("Usage: password-prompt [-p|--prompt TITLE]"))?,
-        _ => return Err(err("Usage: password-prompt [-p|--prompt TITLE]")),
-    };
-    let Some(password) = dialog::prompt(title, true).await? else {
-        return Ok(1);
-    };
-    println!("{password}");
-    Ok(0)
-}
-
 async fn logind_power(method: &str) -> Result<()> {
     bus::call(
         &bus::system().await?,
@@ -158,7 +138,7 @@ async fn power_action(action: &str) -> Result<()> {
         "lock" => return session::run("lock-screen", &[]).await,
         "suspend" => return session::run("suspend-now", &[]).await,
         "logout" | "shutdown" | "reboot" | "restart" => {
-            if let Err(error) = caffeine::run("caffeine", &["stop".into()]).await {
+            if let Err(error) = caffeine::run(&["stop".into()]).await {
                 eprintln!("Could not stop Caffeine: {error}");
             }
         }
@@ -181,7 +161,9 @@ fn app_with_theme(name: &str) -> Command {
 }
 
 fn load_blueman_module(command: &mut Command) -> Result<()> {
-    let module = env::current_exe()?.with_file_name("libhype_blueman_keys.so");
+    let module = env::current_exe()
+        .context("/proc/self/exe")?
+        .with_file_name("libhype_blueman_keys.so");
     if module.is_file() {
         let mut modules = env::var_os("GTK3_MODULES").unwrap_or_default();
         if !modules.is_empty() {
@@ -357,7 +339,6 @@ pub async fn run(command: &str, args: &[OsString]) -> Result<Option<i32>> {
             launcher::launch_default(&args[0].to_string_lossy()).await?;
         }
         "menu-toggle" => return menu_toggle(args).map(Some),
-        "password-prompt" => return password_prompt(args).await.map(Some),
         "power-menu" if args.is_empty() => power_menu().await?,
         "power-menu-action" => {
             let action = match args {
@@ -375,18 +356,20 @@ pub async fn run(command: &str, args: &[OsString]) -> Result<Option<i32>> {
             power_action(action).await?;
         }
         "start-idle" if args.is_empty() => {
+            let imported = watchers::import_environment();
             // Keep the start synchronous so fallback only runs when the service fails.
-            let _ = Command::new("dbus-update-activation-environment")
-                .arg("--systemd")
-                .args(watchers::USER_ENV)
-                .status();
-            if !Command::new("systemctl")
+            let idle = Command::new("systemctl")
                 .args(["--user", "start", "hypridle.service"])
                 .status()
-                .is_ok_and(|status| status.success())
-            {
+                .is_ok_and(|status| status.success());
+            let watchers = imported.and_then(|()| watchers::start_units());
+            if !idle {
+                if let Err(error) = watchers {
+                    eprintln!("hype-control: {error}");
+                }
                 return Err(Command::new("hypridle").exec().into());
             }
+            watchers?;
         }
         "start-tray-applets" if args.is_empty() => start_tray_applets().await?,
         "stop-waybar" if args.is_empty() => {

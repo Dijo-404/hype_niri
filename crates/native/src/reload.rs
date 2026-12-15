@@ -171,10 +171,6 @@ async fn name_owned(name: &str) -> Result<bool> {
     Ok(reply.get::<(bool,)>().is_some_and(|(owned,)| owned))
 }
 
-fn unit_active(unit: &str) -> bool {
-    watchers::systemctl(&["is-active", "--quiet", unit]).is_ok_and(|out| out.status.success())
-}
-
 fn healthy(child: &mut Child) -> Result<()> {
     match child.try_wait()? {
         Some(status) if !status.success() => Err(err(format!("Exited with {status}"))),
@@ -196,14 +192,15 @@ async fn ready(deadline: Instant, mut check: impl AsyncFnMut() -> Result<bool>) 
 
 async fn restart(name: &str) -> Result<bool> {
     let deadline = Instant::now() + DEADLINE;
-    let exe = env::current_exe()?;
+    let exe = env::current_exe().context("/proc/self/exe")?;
     match name {
         "bar" => {
             stop(Target::Name("waybar"), libc::SIGTERM)?;
             let mut start = Command::new(&exe)
                 .arg("start-waybar")
                 .stdin(Stdio::null())
-                .spawn()?;
+                .spawn()
+                .context(exe.display())?;
             ready(deadline, async || {
                 healthy(&mut start)?;
                 Ok(layers_present("waybar").unwrap_or(false))
@@ -275,7 +272,7 @@ async fn restart(name: &str) -> Result<bool> {
             .await
         }
         "idle" => {
-            if unit_active("hypridle.service") {
+            if watchers::unit_active("hypridle.service") {
                 return Ok(watchers::systemctl(&["restart", "hypridle.service"])?
                     .status
                     .success());
@@ -286,9 +283,10 @@ async fn restart(name: &str) -> Result<bool> {
             let mut start = Command::new(&exe)
                 .arg("start-idle")
                 .stdin(Stdio::null())
-                .spawn()?;
+                .spawn()
+                .context(exe.display())?;
             ready(deadline, async || {
-                if unit_active("hypridle.service") || running(Target::Name("hypridle")) {
+                if watchers::unit_active("hypridle.service") || running(Target::Name("hypridle")) {
                     return Ok(true);
                 }
                 healthy(&mut start)?;
@@ -316,7 +314,7 @@ async fn reload() -> Result<()> {
     let Some(_lock) = runtime::lock("hype-reload.lock", Duration::ZERO)? else {
         return Ok(());
     };
-    let exe = env::current_exe()?;
+    let exe = env::current_exe().context("/proc/self/exe")?;
     let components = plan(
         &runtime::home()?.join(".config/scripts"),
         &helpers::tray_applets(),

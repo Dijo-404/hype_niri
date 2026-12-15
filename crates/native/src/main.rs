@@ -64,7 +64,7 @@ async fn run_desktop(command: &str, arguments: &[String]) -> Result<()> {
         "wallpaper" => wallpaper::run(command, arguments).await,
         "monitors" | "prepare-sleep" | "suspend-now" | "lock-dim" | "copilot-shortcut"
         | "copilot-display" | "lock" | "lock-screen" => session::run(command, arguments).await,
-        "caffeine" => caffeine::run(command, arguments).await,
+        "caffeine" => caffeine::run(arguments).await,
         "hotspot" => network::run(command, arguments).await,
         "stealth" => hype_desktop::stealth_client::run(arguments).await,
         "open-drives" => drives::run(command, arguments).await,
@@ -78,7 +78,7 @@ async fn run_desktop(command: &str, arguments: &[String]) -> Result<()> {
         }
         "--help" | "help" | "" => {
             println!(
-                "Usage: hype-control <command> [arguments]\nCommands: monitors clipboard emoji app-launcher stop-waybar launch-default media temperature brightness volume mic power-profile auto-power-profile caffeine display-scale monitor-refresh opacity-toggle hotspot open-drives copilot-shortcut copilot-display prepare-sleep suspend-now lock-dim lock lock-screen wallpaper stealth fullscreen-toggle menu-toggle password-prompt power-menu power-menu-action blueman-manager start-idle start-watchers reload-desktop doctor start-tray-applets start-waybar stealth-indicator"
+                "Usage: hype-control <command> [arguments]\nCommands: monitors clipboard emoji app-launcher stop-waybar launch-default media temperature brightness volume mic power-profile auto-power-profile caffeine display-scale monitor-refresh opacity-toggle hotspot open-drives copilot-shortcut copilot-display prepare-sleep suspend-now lock-dim lock lock-screen wallpaper stealth fullscreen-toggle menu-toggle power-menu power-menu-action blueman-manager start-idle start-watchers reload-desktop doctor start-tray-applets start-waybar stealth-indicator"
             );
             Ok(())
         }

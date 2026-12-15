@@ -181,7 +181,7 @@ fn move_helpers(pid: u32, procs: &Path, origin: &str) {
     }
 }
 
-fn cgroup_of(pid: u32) -> Option<String> {
+pub(crate) fn cgroup_of(pid: u32) -> Option<String> {
     fs::read_to_string(format!("/proc/{pid}/cgroup"))
         .ok()?
         .lines()
@@ -194,15 +194,7 @@ fn process_tree() -> Vec<(u32, u32)> {
         .filter_map(|pid| {
             let pid = u32::try_from(pid).ok()?;
             let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-            // The command name may contain spaces or parentheses; fields follow the last ')'.
-            let ppid = stat
-                .rsplit_once(") ")?
-                .1
-                .split_whitespace()
-                .nth(1)?
-                .parse()
-                .ok()?;
-            Some((pid, ppid))
+            Some((pid, u32::try_from(runtime::stat_field(&stat, 1)?).ok()?))
         })
         .collect()
 }
