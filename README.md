@@ -94,7 +94,7 @@ Choose **Update packages and Hype Niri** to also refresh `~/hype-niri/source` fr
 
 Choose **Update Hype Flow only** to rebuild Hype Flow from its GitHub `main` branch. It needs no password and leaves packages and desktop configs unchanged.
 
-Installations made before the repository layout change must refresh the `hype` command once before a desktop update. Run `curl -fsSL https://raw.githubusercontent.com/Dijo-404/hype_niri/main/install.sh | bash -s -- --setup-cli`, then `hype update`.
+For installations made before the repository layout change, see [Updating](docs/install.md#updating).
 
 ### Uninstalling
 
@@ -151,7 +151,7 @@ See the [full keybinding reference](docs/keys.md).
 
 **Hold files in the notch.** Hover over the notch and press `Ctrl+V` to paste a screenshot, or drag local files onto the pill. Either action opens the file shelf. Use the folder button beside search to reopen the shelf when it contains files. Drag one item, or drag the grip button to copy them all to another app. Use the **×** on a tile to remove its cached copy, or the trash button to clear the shelf. Copies in `~/.cache/hype-niri/notch-shelf/` expire after 10 minutes. When the notch restarts after a desktop reload or a crash, it restores copies that have not expired and clears the rest. Quitting the notch clears the shelf.
 
-**Reload the desktop.** Press `Super+Alt+R` to restart Waybar, the notch, the wallpaper daemon, tray applets and the Hype watchers, for example after one of them crashes. Mako reloads its configuration, hypridle restarts when it runs as a service, and a missing Mako, hypridle or Polkit agent starts again. A short splash on each display shows each part as it comes back, then fades out. Niri also reloads its configuration. Your windows stay open, and files on the notch shelf stay. If a part does not come back within 10 seconds, a notification names it.
+**Reload the desktop.** Press `Super+Alt+R` to restart Waybar, the notch, the wallpaper daemon, tray applets and the Hype watchers, for example after one of them crashes. Mako reloads its configuration, hypridle restarts when it runs as a service, and a missing Mako, hypridle or Polkit agent starts again. A short splash on each display shows each part as it comes back, then fades out. Niri also reloads its configuration. Your windows stay open, a running focus timer or stopwatch keeps counting, and files on the notch shelf stay. If a part does not come back within 10 seconds, a notification names it.
 
 **Copy and paste in Alacritty.** Select text and press `Ctrl+C` to copy it. Press `Ctrl+V` to paste text in the shell or a screenshot in Claude Code. Press `Ctrl+Shift+V` to paste text in any other program. Press `Ctrl+Shift+C` to interrupt a running command.
 
@@ -180,9 +180,10 @@ output "DP-1" {
 | `XDG_STATE_HOME`                    | Override the state root used for clipboard history and the saved wallpaper.                                                              |
 | `HYPE_CONTROL_BINARY`               | Select the `hype-control` binary used by Python runtime tests.                                                                           |
 | `HYPE_INSTALL_BINARY`               | Select the `hype-install` binary used by the installer TUI tests.                                                                        |
-| `CARGO_TARGET_DIR`                  | The runtime, native, media, session and GUI suites look for debug binaries in this Cargo build directory, `target/` by default.          |
+| `CARGO_TARGET_DIR`                  | The Python suites look for debug binaries in this Cargo build directory, `target/` by default.                                           |
 | `HYPE_GUI_CASE`                     | Run only the `tests/gui.py` checks whose name contains this text.                                                                        |
 | `HYPE_NOTCH_SCREENSHOT`             | Save a PNG of the notch from the GUI parity check to this path.                                                                          |
+| `HWMON_ROOT`, `THERMAL_ROOT`        | Read temperature sensors from these directories instead of `/sys/class/hwmon` and `/sys/class/thermal`, as the native tests do.          |
 | `HYPE_TUI_PREVIEW`, `HYPE_TUI_SIZE` | Write ANSI previews of each installer page to this directory with the ignored `render_pages` test, at `WIDTHxHEIGHT` (default `100x30`). |
 
 ### Files it creates
@@ -248,12 +249,12 @@ flowchart LR
 ```bash
 git clone https://github.com/Dijo-404/hype_niri.git
 cd hype_niri
-sudo pacman -Syu --needed base-devel rust gtk4 gtk4-layer-shell libpulse
+sudo pacman -Syu --needed base-devel rust gtk4 gtk4-layer-shell libpulse niri
 cargo test --workspace --locked
 cargo build --workspace --locked
 ```
 
-Run the regression suites against the debug binaries. The runtime tests use private Bubblewrap and D-Bus fixtures and need `python-gobject`, `bubblewrap`, and `dbus`. The GUI suite and the Blueman module check in `tests/native.py` create a private headless Sway session and require Sway and `wtype`; the Blueman check also needs `gtk3`, and the reload splash check needs `grim`.
+The display unit tests run the installed `niri validate`. Run the regression suites against the debug binaries. The runtime tests use private Bubblewrap and D-Bus fixtures and need `python-gobject`, `bubblewrap`, and `dbus`; the Stealth checks in `tests/native.py` also need `nftables` and unprivileged user namespaces. The GUI suite and the Blueman module check in `tests/native.py` create a private headless Sway session and require Sway and `wtype`; the Blueman check also needs `gtk3`, and the reload splash check needs `grim`. Sway, `swaymsg` and `grim` are also found in `~/.cache/hype-niri/notch-build-deps/usr/bin`, with their libraries in its `lib` directory, when they are not installed.
 
 ```bash
 /usr/bin/python3 tests/bootstrap.py
