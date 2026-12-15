@@ -276,21 +276,32 @@ pub(crate) fn pids() -> impl Iterator<Item = i32> {
 pub(crate) fn named_processes(name: &str) -> impl Iterator<Item = i32> {
     pids().filter(move |pid| matches_process(*pid, name))
 }
-pub(crate) fn processes(matches: impl Fn(i32) -> bool) -> std::io::Result<Vec<Process>> {
-    let mut processes = Vec::new();
-    for pid in pids().filter(|pid| matches(*pid)) {
+pub(crate) fn processes(matches: impl Fn(i32) -> bool) -> Vec<Process> {
+    pids()
+        .filter(|pid| matches(*pid))
         // Recheck after opening the pidfd so PID reuse cannot signal another process.
-        if let Some(process) = Process::open(pid as u32)?
-            && matches(pid)
-        {
-            processes.push(process);
-        }
-    }
-    Ok(processes)
+        .filter_map(|pid| {
+            Process::open(pid as u32)
+                .ok()
+                .flatten()
+                .filter(|_| matches(pid))
+        })
+        .collect()
+}
+fn wayland_display(environ: &[u8]) -> &[u8] {
+    environ
+        .split(|byte| *byte == 0)
+        .find_map(|entry| entry.strip_prefix(b"WAYLAND_DISPLAY="))
+        .unwrap_or_default()
+}
+pub(crate) fn same_session(pid: i32) -> bool {
+    let display = std::env::var_os("WAYLAND_DISPLAY").unwrap_or_default();
+    fs::read(format!("/proc/{pid}/environ"))
+        .is_ok_and(|environ| wayland_display(&environ) == display.as_bytes())
 }
 pub(crate) fn signal_matching(signal: i32, matches: impl Fn(i32) -> bool) -> bool {
     let mut sent = false;
-    for process in processes(matches).unwrap_or_default() {
+    for process in processes(matches) {
         sent |= process.signal(signal).is_ok();
     }
     sent
@@ -345,6 +356,14 @@ mod tests {
         ] {
             assert_eq!(user_waybar(Path::new(exe), uid), expected, "{exe} {uid}");
         }
+    }
+    #[test]
+    fn session_follows_the_wayland_display_entry() {
+        let environ = b"HOME=/home/user\0WAYLAND_DISPLAY=wayland-1\0";
+        assert_eq!(wayland_display(environ), b"wayland-1");
+        assert_eq!(wayland_display(b"HOME=/home/user\0"), b"");
+        assert_eq!(wayland_display(b"XWAYLAND_DISPLAY=wayland-1\0"), b"");
+        assert!(same_session(std::process::id() as i32));
     }
     #[test]
     fn start_time_follows_the_last_parenthesis() {

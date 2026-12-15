@@ -521,6 +521,38 @@ class RuntimeTests(RuntimeFixture):
             self.control("reload-desktop", extra_env=SESSION)
         self.assertFalse(self.log.exists())
 
+    def test_bar_commands_leave_other_session_bars_alone(self):
+        self.waybar_fixture()
+        (self.root / "layers").mkdir()
+        self.mock(
+            "waybar",
+            'if [[ $WAYLAND_DISPLAY == other ]]; then\n'
+            '    printf "%s" "$$" > "$FIXTURE_ROOT/other.pid"\n'
+            "else\n"
+            "    trap 'rm -f \"$FIXTURE_ROOT/layers/waybar\"; exit 0' TERM\n"
+            '    touch "$FIXTURE_ROOT/layers/waybar"\n'
+            '    printf "%s" "$$" > "$FIXTURE_ROOT/mine.pid"\n'
+            "fi\n"
+            "while :; do sleep 0.05; done",
+        )
+        self.isolated(
+            "control start-waybar &\n"
+            'WAYLAND_DISPLAY=other waybar &\n'
+            'wait_for "$FIXTURE_ROOT/mine.pid"\n'
+            'wait_for "$FIXTURE_ROOT/other.pid"\n'
+            'other=$(cat "$FIXTURE_ROOT/other.pid")\n'
+            'rm "$FIXTURE_ROOT/mine.pid"\n'
+            "control reload-desktop bar\n"
+            'kill -0 "$other"\n'
+            'wait_for "$FIXTURE_ROOT/mine.pid"\n'
+            'mine=$(cat "$FIXTURE_ROOT/mine.pid")\n'
+            "control stop-waybar\n"
+            'while kill -0 "$mine" 2>/dev/null; do sleep 0.01; done\n'
+            'kill -0 "$other"',
+            extra_env=SESSION,
+            timeout=20,
+        )
+
     def test_reload_desktop_refuses_outside_the_niri_session(self):
         self.mock("waybar", 'touch "$FIXTURE_LOG"')
         for env in ({}, SESSION | {"NIRI_SOCKET": ""}):

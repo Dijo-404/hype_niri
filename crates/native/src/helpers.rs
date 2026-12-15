@@ -26,6 +26,10 @@ fn terminate_named(name: &str) -> bool {
     runtime::signal_matching(libc::SIGTERM, |pid| runtime::matches_process(pid, name))
 }
 
+fn session_waybar(pid: i32) -> bool {
+    runtime::matches_process(pid, "waybar") && runtime::same_session(pid)
+}
+
 fn exit_code(status: ExitStatus) -> i32 {
     status
         .code()
@@ -249,19 +253,26 @@ pub(crate) async fn start_tray_applets() -> Result<()> {
 
 async fn start_waybar(restart: bool) -> Result<()> {
     let began = Instant::now();
-    if restart && terminate_named("waybar") {
-        while runtime::named_processes("waybar").next().is_some() && began.elapsed() < WAYBAR_WAIT {
+    if restart && runtime::signal_matching(libc::SIGTERM, session_waybar) {
+        while runtime::pids().any(session_waybar) && began.elapsed() < WAYBAR_WAIT {
             thread::sleep(Duration::from_millis(20));
         }
     }
+    let display = env::var_os("WAYLAND_DISPLAY").unwrap_or_default();
     let Some(lock) = runtime::lock(
-        "hype-waybar.lock",
+        &format!(
+            "hype-waybar-{}.lock",
+            Path::new(&display)
+                .file_name()
+                .unwrap_or_default()
+                .display()
+        ),
         WAYBAR_WAIT.saturating_sub(began.elapsed()),
     )?
     else {
         return Ok(());
     };
-    if runtime::named_processes("waybar").next().is_some() {
+    if runtime::pids().any(session_waybar) {
         return Ok(());
     }
     let config = match env::var_os("WAYBAR_CONFIG").filter(|path| !path.is_empty()) {
@@ -379,7 +390,7 @@ pub async fn run(command: &str, args: &[OsString]) -> Result<Option<i32>> {
         }
         "start-tray-applets" if args.is_empty() => start_tray_applets().await?,
         "stop-waybar" if args.is_empty() => {
-            terminate_named("waybar");
+            runtime::signal_matching(libc::SIGTERM, session_waybar);
         }
         "start-waybar" if args.is_empty() => start_waybar(false).await?,
         "start-waybar" if args == ["--restart"] => start_waybar(true).await?,

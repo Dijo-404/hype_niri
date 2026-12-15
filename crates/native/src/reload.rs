@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::{
     env, fs,
     io::{BufRead, BufReader, Write},
-    os::unix::{ffi::OsStrExt, fs::MetadataExt, process::CommandExt},
+    os::unix::{fs::MetadataExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::mpsc,
@@ -85,14 +85,6 @@ enum Target<'a> {
     Exe(&'a Path),
 }
 
-fn same_session(environ: &[u8], display: &[u8]) -> bool {
-    environ
-        .split(|byte| *byte == 0)
-        .find_map(|entry| entry.strip_prefix(b"WAYLAND_DISPLAY="))
-        .unwrap_or_default()
-        == display
-}
-
 fn matches(target: Target, pid: i32) -> bool {
     let proc = PathBuf::from(format!("/proc/{pid}"));
     let found = match target {
@@ -103,15 +95,7 @@ fn matches(target: Target, pid: i32) -> bool {
                     .is_ok_and(|running| runtime::same_exe(&running, exe))
         }
     };
-    found
-        && fs::read(proc.join("environ")).is_ok_and(|environ| {
-            same_session(
-                &environ,
-                env::var_os("WAYLAND_DISPLAY")
-                    .unwrap_or_default()
-                    .as_bytes(),
-            )
-        })
+    found && runtime::same_session(pid)
 }
 
 fn running(target: Target) -> bool {
@@ -125,7 +109,7 @@ fn exited(processes: &[runtime::Process]) -> bool {
 }
 
 fn stop(target: Target, signal: i32) -> Result<()> {
-    let processes = runtime::processes(|pid| matches(target, pid))?;
+    let processes = runtime::processes(|pid| matches(target, pid));
     for process in &processes {
         process.signal(signal)?;
     }
@@ -509,11 +493,6 @@ mod tests {
             Path::new("/home/user/.config/scripts/hype-notch-old"),
             notch
         ));
-        let environ = b"HOME=/home/user\0WAYLAND_DISPLAY=wayland-1\0";
-        assert!(same_session(environ, b"wayland-1"));
-        assert!(!same_session(environ, b"wayland-2"));
-        assert!(!same_session(b"HOME=/home/user\0", b"wayland-1"));
-        assert!(same_session(b"HOME=/home/user\0", b""));
     }
 
     #[test]
