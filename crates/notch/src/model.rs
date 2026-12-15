@@ -41,6 +41,19 @@ mod tests {
     }
 
     #[test]
+    fn timer_waits_for_the_next_shown_second_or_the_deadline() {
+        let mut timer = FocusTimer::default();
+        assert_eq!(timer.wait(0, true), None);
+        timer.toggle(0);
+        assert_eq!(timer.wait(0, true), Some(1_000_000));
+        assert_eq!(timer.wait(250_000, true), Some(750_000));
+        assert_eq!(timer.wait(250_000, false), Some(1_499_750_000));
+        assert_eq!(timer.wait(1_500_000_001, true), Some(0));
+        let start = now();
+        assert!(start > 0 && now() >= start);
+    }
+
+    #[test]
     fn stopwatch_preserves_paused_time_and_formats_hours() {
         let mut watch = Stopwatch::default();
         watch.toggle(0);
@@ -142,6 +155,24 @@ impl FocusTimer {
             self.deadline = Some(now + i64::from(self.remaining) * 1_000_000);
         }
     }
+    pub fn wait(&self, now: i64, shown: bool) -> Option<i64> {
+        let left = self.deadline? - now;
+        Some(if shown && left > 0 {
+            (left - 1) % 1_000_000 + 1
+        } else {
+            left.max(0)
+        })
+    }
+}
+
+// CLOCK_BOOTTIME keeps counting through suspend; glib::monotonic_time does not.
+pub fn now() -> i64 {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut time) };
+    time.tv_sec * 1_000_000 + time.tv_nsec / 1_000
 }
 
 #[derive(Debug, Default, Clone)]

@@ -166,7 +166,10 @@ fn button(icon: &str, name: &str) -> gtk::Button {
     widget
 }
 fn set_button(widget: &gtk::Button, icon: &str, name: &str) {
-    widget.set_icon_name(icon);
+    // Setting the same icon again clears and reloads it, which queues a resize.
+    if widget.icon_name().as_deref() != Some(icon) {
+        widget.set_icon_name(icon);
+    }
     widget.set_tooltip_text(Some(name));
     widget.update_property(&[gtk::accessible::Property::Label(name)]);
 }
@@ -823,7 +826,7 @@ impl View {
                 let Some(shared) = shared.upgrade() else {
                     return;
                 };
-                let now = glib::monotonic_time();
+                let now = crate::model::now();
                 match operation {
                     0 => {
                         let completed = shared.timer.borrow_mut().toggle(now);
@@ -847,7 +850,7 @@ impl View {
                 let fraction = if focus {
                     f64::from(timer.remaining) / f64::from(timer.duration())
                 } else {
-                    (shared.stopwatch.borrow().elapsed(glib::monotonic_time()) % 60_000_000) as f64
+                    (shared.stopwatch.borrow().elapsed(crate::model::now()) % 60_000_000) as f64
                         / 60_000_000.0
                 };
                 let color = ring.color();
@@ -1515,7 +1518,7 @@ impl View {
         };
         let timer = shared.timer.borrow();
         let watch = shared.stopwatch.borrow();
-        let elapsed = watch.elapsed(glib::monotonic_time());
+        let elapsed = watch.elapsed(crate::model::now());
         let countdown = format!("{:02}:{:02}", timer.remaining / 60, timer.remaining % 60);
         self.countdown.set_text(&countdown);
         self.phase.set_text(timer.phase());
@@ -1591,7 +1594,10 @@ impl View {
             self.weather_temp.set_text("--");
             self.forecast_temp.set_text("--");
             self.forecast_condition.set_text("Weather unavailable");
-            self.forecast_detail.set_text("Retrying in 30 minutes");
+            self.forecast_detail.set_text(&format!(
+                "Retrying in {} minutes",
+                crate::controller::WEATHER_RETRY / 60
+            ));
             self.forecast_place.set_text("");
         }
         self.retarget();

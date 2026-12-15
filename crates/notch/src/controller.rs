@@ -73,7 +73,7 @@ pub struct Controller {
     pub media: RefCell<BTreeMap<String, gio::DBusProxy>>,
     pub selected: RefCell<Option<gio::DBusProxy>>,
     last_media: RefCell<Media>,
-    clock: RefCell<Option<(glib::SourceId, Duration)>>,
+    clock: RefCell<Option<glib::SourceId>>,
     shelf: RefCell<Shelf>,
     shelf_source: RefCell<Option<glib::SourceId>>,
     weather_source: RefCell<Option<glib::SourceId>>,
@@ -81,6 +81,7 @@ pub struct Controller {
     flow_watch: RefCell<Option<gio::WatcherId>>,
     bus_signal: RefCell<Option<gio::SignalSubscription>>,
     bluetooth_signal: RefCell<Option<gio::SignalSubscription>>,
+    sleep_signal: RefCell<Option<gio::SignalSubscription>>,
     weather_busy: Cell<bool>,
     hold: RefCell<Option<gio::ApplicationHoldGuard>>,
 }
@@ -111,6 +112,7 @@ impl Controller {
             flow_watch: RefCell::new(None),
             bus_signal: RefCell::new(None),
             bluetooth_signal: RefCell::new(None),
+            sleep_signal: RefCell::new(None),
             weather_busy: Cell::new(false),
             hold: RefCell::new(Some(app.hold())),
         });
@@ -222,54 +224,38 @@ impl Controller {
             .send_notification(Some("focus-timer"), &notification);
     }
     pub fn sync_clocks(self: &Rc<Self>) {
-        for view in self.views.borrow().iter() {
-            view.refresh_clocks();
-        }
-        let interval = self.clock_interval();
-        if self.clock.borrow().as_ref().map(|(_, current)| *current) == interval {
-            return;
-        }
-        if let Some((source, _)) = self.clock.take() {
+        self.update_clocks(true);
+    }
+    fn update_clocks(self: &Rc<Self>, hidden_too: bool) {
+        if let Some(source) = self.clock.take() {
             source.remove();
         }
-        let Some(interval) = interval else {
+        let now = crate::model::now();
+        let completed = self.timer.borrow_mut().update(now);
+        self.notify(completed);
+        let views = self.views.borrow();
+        for view in views.iter() {
+            if hidden_too || view.state.get() != State::Hidden {
+                view.refresh_clocks();
+            }
+        }
+        let visible = views.iter().any(|view| view.state.get() != State::Hidden);
+        drop(views);
+        let stopwatch = self.stopwatch.borrow().running;
+        let Some(delay) = clock_delay(visible, stopwatch, &self.timer.borrow(), now) else {
             return;
         };
         let weak = Rc::downgrade(self);
-        let source = glib::timeout_add_local(interval, move || {
-            let Some(this) = weak.upgrade() else {
-                return glib::ControlFlow::Break;
-            };
-            let completed = this.timer.borrow_mut().update(glib::monotonic_time());
-            this.notify(completed);
-            for view in this.views.borrow().iter() {
-                if view.state.get() != State::Hidden {
-                    view.refresh_clocks();
-                }
-            }
-            if this.clock_interval() == Some(interval) {
-                glib::ControlFlow::Continue
-            } else {
+        *self.clock.borrow_mut() = Some(glib::timeout_add_local_once(delay, move || {
+            if let Some(this) = weak.upgrade() {
                 this.clock.take();
-                this.sync_clocks();
-                glib::ControlFlow::Break
+                this.update_clocks(false);
             }
-        });
-        *self.clock.borrow_mut() = Some((source, interval));
-    }
-    fn clock_interval(&self) -> Option<Duration> {
-        clock_interval(
-            self.views
-                .borrow()
-                .iter()
-                .any(|view| view.state.get() != State::Hidden),
-            self.timer.borrow().running(),
-            self.stopwatch.borrow().running,
-        )
+        }));
     }
     fn start_services(self: &Rc<Self>) {
         self.fetch_weather();
-        self.watch_bluetooth();
+        self.watch_system_bus();
         prune_shelf(self);
         let weak = Rc::downgrade(self);
         *self.weather_source.borrow_mut() =
@@ -390,7 +376,7 @@ impl Controller {
             }
         });
     }
-    fn watch_bluetooth(self: &Rc<Self>) {
+    fn watch_system_bus(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let Ok(bus) = gio::bus_get_future(gio::BusType::System).await else {
@@ -424,6 +410,25 @@ impl Controller {
                 },
             );
             *this.bluetooth_signal.borrow_mut() = Some(signal);
+            let weak = Rc::downgrade(&this);
+            let signal = bus.subscribe_to_signal(
+                Some("org.freedesktop.login1"),
+                Some("org.freedesktop.login1.Manager"),
+                Some("PrepareForSleep"),
+                Some("/org/freedesktop/login1"),
+                None,
+                gio::DBusSignalFlags::NONE,
+                move |signal| {
+                    if signal.parameters.get::<(bool,)>() == Some((false,))
+                        && let Some(this) = weak.upgrade()
+                    {
+                        this.sync_clocks();
+                        this.sync_shelf();
+                        this.fetch_weather();
+                    }
+                },
+            );
+            *this.sleep_signal.borrow_mut() = Some(signal);
         });
     }
     fn fetch_weather(self: &Rc<Self>) {
@@ -443,7 +448,10 @@ impl Controller {
                         }
                         *this.weather.borrow_mut() = Some(weather);
                     }
-                    Err(_) => this.retry_weather(),
+                    Err(error) => {
+                        eprintln!("Weather: {error}");
+                        this.retry_weather();
+                    }
                 }
                 for view in this.views.borrow().iter() {
                     view.refresh_weather();
@@ -456,13 +464,15 @@ impl Controller {
             return;
         }
         let weak = Rc::downgrade(self);
-        *self.weather_retry.borrow_mut() =
-            Some(glib::timeout_add_seconds_local_once(120, move || {
+        *self.weather_retry.borrow_mut() = Some(glib::timeout_add_seconds_local_once(
+            WEATHER_RETRY,
+            move || {
                 if let Some(this) = weak.upgrade() {
                     this.weather_retry.take();
                     this.fetch_weather();
                 }
-            }));
+            },
+        ));
     }
     fn add_player(self: &Rc<Self>, name: &str) {
         let name = name.to_owned();
@@ -780,18 +790,18 @@ fn prune_shelf(controller: &Rc<Controller>) {
         }
     });
 }
-fn clock_interval(visible: bool, timer: bool, stopwatch: bool) -> Option<Duration> {
-    if visible && (timer || stopwatch) {
-        Some(Duration::from_millis(100))
-    } else if timer {
-        Some(Duration::from_secs(1))
-    } else {
-        None
+pub const WEATHER_RETRY: u32 = 120;
+
+fn clock_delay(visible: bool, stopwatch: bool, timer: &FocusTimer, now: i64) -> Option<Duration> {
+    if visible && stopwatch {
+        return Some(Duration::from_millis(100));
     }
+    let wait = timer.wait(now, visible)?;
+    Some(Duration::from_millis((wait as u64).div_ceil(1000)))
 }
 impl Drop for Controller {
     fn drop(&mut self) {
-        if let Some((source, _)) = self.clock.take() {
+        if let Some(source) = self.clock.take() {
             source.remove();
         }
         if let Some(source) = self.shelf_source.take() {
@@ -808,6 +818,7 @@ impl Drop for Controller {
         }
         self.bus_signal.take();
         self.bluetooth_signal.take();
+        self.sleep_signal.take();
         for view in self.views.get_mut().drain(..) {
             view.window.destroy();
         }
@@ -850,16 +861,34 @@ mod tests {
     }
 
     #[test]
-    fn clocks_slow_down_while_every_view_is_hidden() {
+    fn clocks_tick_on_shown_seconds_and_wait_for_the_deadline_while_hidden() {
+        let mut timer = FocusTimer::default();
         assert_eq!(
-            clock_interval(true, false, true),
+            clock_delay(true, true, &timer, 0),
             Some(Duration::from_millis(100))
         );
+        assert_eq!(clock_delay(false, true, &timer, 0), None);
+        assert_eq!(clock_delay(true, false, &timer, 0), None);
+        timer.toggle(0);
         assert_eq!(
-            clock_interval(false, true, true),
+            clock_delay(true, false, &timer, 250_000),
+            Some(Duration::from_millis(750))
+        );
+        assert_eq!(
+            clock_delay(true, false, &timer, 1_000_000),
             Some(Duration::from_secs(1))
         );
-        assert_eq!(clock_interval(false, false, true), None);
-        assert_eq!(clock_interval(true, false, false), None);
+        assert_eq!(
+            clock_delay(true, false, &timer, 1_000_001),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            clock_delay(false, true, &timer, 250_000),
+            Some(Duration::from_micros(1_499_750_000))
+        );
+        assert_eq!(
+            clock_delay(true, false, &timer, 1_600_000_000),
+            Some(Duration::ZERO)
+        );
     }
 }

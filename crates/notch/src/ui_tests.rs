@@ -383,7 +383,12 @@ fn gtk4_parity_and_native_dbus() {
         })
         .build()
         .unwrap();
-    let names = ["org.freedesktop.Notifications", "org.bluez"].map(|name| {
+    let names = [
+        "org.freedesktop.Notifications",
+        "org.bluez",
+        "org.freedesktop.login1",
+    ]
+    .map(|name| {
         gio::bus_own_name_on_connection(
             &bus,
             name,
@@ -420,6 +425,24 @@ fn gtk4_parity_and_native_dbus() {
         assert_eq!(notices[1].0, 7);
         assert_eq!(notices[1].2, "Disconnected");
     }
+    // A focus deadline that passed during suspend completes on resume.
+    shared
+        .timer
+        .borrow_mut()
+        .toggle(crate::model::now() - 1_500_000_001);
+    bus.emit_signal(
+        None,
+        "/org/freedesktop/login1",
+        "org.freedesktop.login1.Manager",
+        "PrepareForSleep",
+        Some(&(false,).to_variant()),
+    )
+    .unwrap();
+    until(|| shared.timer.borrow().on_break);
+    until(|| notices.borrow().len() == 3);
+    assert_eq!(notices.borrow()[2].1, "Focus complete");
+    *shared.timer.borrow_mut() = FocusTimer::default();
+    shared.sync_clocks();
     for name in names {
         gio::bus_unown_name(name);
     }
