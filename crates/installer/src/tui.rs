@@ -704,34 +704,14 @@ fn wipe(text: &mut String) {
     std::hint::black_box(bytes);
 }
 
-fn draw_outcome(shown: Result<()>, shielded: bool) -> Result<()> {
-    if shielded { Ok(()) } else { shown }
-}
-
-fn stop_on_key_error(shielded: bool) -> bool {
-    !shielded
-}
-
 fn command(program: &str, args: &[&str]) -> Command {
     let mut command = hype_install::spawn_command(program, args);
-    command
-        .stdin(Stdio::piped())
-        .env("GIT_TERMINAL_PROMPT", "0");
+    command.stdin(Stdio::null()).env("GIT_TERMINAL_PROMPT", "0");
     command
 }
 
-fn start(command: &mut Command) -> io::Result<Child> {
-    let mut child = command.spawn()?;
-    drop(child.stdin.take());
-    Ok(child)
-}
-
-fn last_line(text: &str) -> String {
-    text.lines()
-        .map(str::trim)
-        .rfind(|line| !line.is_empty())
-        .unwrap_or("sudo did not accept the password")
-        .to_owned()
+fn last_line(text: &str) -> Option<&str> {
+    text.lines().map(str::trim).rfind(|line| !line.is_empty())
 }
 
 struct TuiRunner(Rc<RefCell<Ui>>);
@@ -744,11 +724,12 @@ impl TuiRunner {
         }
         let errors = tempfile::NamedTempFile::new()?;
         let mut reader = errors.reopen()?;
+        // With -S, sudo writes PAM info such as fingerprint and security key cues to stdout.
         let mut child = command("sudo", &["-S", "-p", PROMPT, "-v"])
-            .stdout(Stdio::null())
+            .stdin(Stdio::piped())
+            .stdout(errors.as_file().try_clone()?)
             .stderr(errors.as_file().try_clone()?)
             .spawn()?;
-        self.0.borrow_mut().activity = "Checking the password".into();
         let result = self.answer(&mut child, &mut reader);
         self.0.borrow_mut().activity.clear();
         if result.is_err() && child.try_wait().ok().flatten().is_none() {
@@ -781,7 +762,11 @@ impl TuiRunner {
             if prompts > asked {
                 asked = prompts;
                 let before = text[..text.rfind(PROMPT).unwrap_or(0)].replace(PROMPT, "");
-                let problem = (asked > 1).then(|| last_line(&before));
+                let problem = (asked > 1).then(|| {
+                    last_line(&before)
+                        .unwrap_or("sudo did not accept the password")
+                        .to_owned()
+                });
                 let mut password = self.0.borrow_mut().password(problem.as_deref())?;
                 if let Some(pipe) = input.as_mut() {
                     let _ = pipe
@@ -798,31 +783,27 @@ impl TuiRunner {
                     Err(error(format!(
                         "sudo did not accept the password: {}",
                         last_line(&text.replace(PROMPT, ""))
+                            .unwrap_or("sudo did not accept the password")
                     )))
                 };
             }
-            self.0
-                .borrow_mut()
-                .draw(view::Page::Progress(view::Prompt::Working))?;
+            let mut ui = self.0.borrow_mut();
+            text.rsplit(PROMPT)
+                .next()
+                .and_then(last_line)
+                .unwrap_or("Checking the password")
+                .clone_into(&mut ui.activity);
+            ui.draw(view::Page::Progress(view::Prompt::Working))?;
+            drop(ui);
             self.0.borrow().screen.key(false)?;
         }
     }
 
     fn privileged<'a>(&self, program: &str, args: &[&'a str]) -> Result<Vec<&'a str>> {
-        let mut args = args.to_vec();
-        match program {
-            "sudo" => {
-                self.authorize()?;
-                args.insert(0, "-n");
-            }
-            "yay" => {
-                self.authorize()?;
-                args.splice(1.min(args.len())..1.min(args.len()), ["--sudoflags", "-n"]);
-            }
-            "env" => self.authorize()?,
-            _ => {}
+        if matches!(program, "sudo" | "yay") || (program == "env" && args.contains(&"makepkg")) {
+            self.authorize()?;
         }
-        Ok(args)
+        Ok(hype_install::no_prompt(program, args))
     }
 
     fn wait(
@@ -839,7 +820,9 @@ impl TuiRunner {
                     let shown = read(&mut ui, status.is_some())
                         .map_err(Into::into)
                         .and_then(|()| ui.draw(view::Page::Progress(view::Prompt::Working)));
-                    draw_outcome(shown, hype_install::shielded())?;
+                    if !hype_install::shielded() {
+                        shown?;
+                    }
                 }
                 if let Some(status) = status {
                     return if stopping {
@@ -856,7 +839,7 @@ impl TuiRunner {
                 match key {
                     Ok(Some(key)) => self.0.borrow_mut().navigate_log(key),
                     Ok(None) => {}
-                    Err(_) if stop_on_key_error(hype_install::shielded()) => {
+                    Err(_) if !hype_install::shielded() => {
                         unsafe { libc::kill(0, libc::SIGINT) };
                         self.0
                             .borrow_mut()
@@ -879,11 +862,10 @@ impl TuiRunner {
     fn captured(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
         let mut stdout = tempfile::tempfile()?;
         let mut stderr = tempfile::tempfile()?;
-        let mut child = start(
-            command(program, args)
-                .stdout(stdout.try_clone()?)
-                .stderr(stderr.try_clone()?),
-        )?;
+        let mut child = command(program, args)
+            .stdout(stdout.try_clone()?)
+            .stderr(stderr.try_clone()?)
+            .spawn()?;
         self.0.borrow_mut().activity = command_line(program, args);
         let status = self.wait(&mut child, |_, _| Ok(()));
         self.0.borrow_mut().activity.clear();
@@ -914,11 +896,10 @@ impl TuiRunner {
                 (file.as_file().try_clone()?, file.reopen()?)
             }
         };
-        let mut child = start(
-            command(program, args)
-                .stdout(sink.try_clone()?)
-                .stderr(sink),
-        )?;
+        let mut child = command(program, args)
+            .stdout(sink.try_clone()?)
+            .stderr(sink)
+            .spawn()?;
         self.0.borrow_mut().activity = command_line(program, args);
         let mut pending = Vec::new();
         let status = self.wait(&mut child, |ui, finished| {
@@ -1071,15 +1052,6 @@ impl Runner for TuiRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn shielded_command_survives_a_lost_terminal() {
-        let lost = || Err(error("Installer terminal disconnected"));
-        assert!(draw_outcome(lost(), true).is_ok());
-        assert!(draw_outcome(lost(), false).is_err());
-        assert!(!stop_on_key_error(true));
-        assert!(stop_on_key_error(false));
-    }
 
     #[test]
     fn shielded_install_ignores_interrupts() {
