@@ -89,6 +89,33 @@ impl Stopwatch {
         self.running = !self.running;
     }
 }
+pub fn clocks_text(timer: &FocusTimer, watch: &Stopwatch) -> String {
+    let deadline = timer
+        .deadline
+        .map_or_else(|| "-".into(), |time| time.to_string());
+    format!(
+        "{} {} {deadline} {} {} {}",
+        timer.on_break, timer.remaining, watch.running, watch.started, watch.accumulated
+    )
+}
+pub fn parse_clocks(text: &str) -> Option<(FocusTimer, Stopwatch)> {
+    let mut fields = text.split_ascii_whitespace();
+    let mut next = || fields.next();
+    let timer = FocusTimer {
+        on_break: next()?.parse().ok()?,
+        remaining: next()?.parse().ok()?,
+        deadline: match next()? {
+            "-" => None,
+            time => Some(time.parse().ok()?),
+        },
+    };
+    let watch = Stopwatch {
+        running: next()?.parse().ok()?,
+        started: next()?.parse().ok()?,
+        accumulated: next()?.parse().ok()?,
+    };
+    (next().is_none() && timer.remaining <= timer.duration()).then_some((timer, watch))
+}
 pub fn stopwatch_text(elapsed: i64) -> String {
     let tenths = elapsed / 100_000;
     let seconds = tenths / 10;
@@ -283,6 +310,33 @@ mod tests {
         assert_eq!(watch.elapsed(10_500_000), 2_500_000);
         assert_eq!(stopwatch_text(61_250_000), "01:01.2");
         assert_eq!(stopwatch_text(3_725_000_000), "1:02:05");
+    }
+
+    #[test]
+    fn clocks_survive_a_restart_as_text() {
+        let mut timer = FocusTimer::default();
+        let mut watch = Stopwatch::default();
+        timer.skip(0);
+        timer.toggle(5_000_000);
+        watch.toggle(1_000_000);
+        watch.toggle(3_000_000);
+        watch.toggle(4_000_000);
+        let (restored, restored_watch) = parse_clocks(&clocks_text(&timer, &watch)).unwrap();
+        assert!(restored.on_break && restored.running());
+        assert_eq!(restored.wait(5_000_000, false), Some(300_000_000));
+        assert_eq!(restored_watch.elapsed(9_000_000), 7_000_000);
+        let (paused, _) =
+            parse_clocks(&clocks_text(&FocusTimer::default(), &Stopwatch::default())).unwrap();
+        assert!(!paused.running());
+        assert_eq!(paused.remaining, 1500);
+        for text in [
+            "",
+            "false 1500 - false 0",
+            "false 1501 - false 0 0",
+            "false 1500 - false 0 0 0",
+        ] {
+            assert!(parse_clocks(text).is_none(), "{text}");
+        }
     }
 
     #[test]

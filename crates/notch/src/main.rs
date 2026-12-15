@@ -110,39 +110,35 @@ fn main() -> glib::ExitCode {
             _ => glib::ExitCode::from(2),
         }
     });
-    let reload = state.clone();
+    let signals = quit_on_signals(&app, state.clone());
     app.connect_shutdown(move |_| {
         state.take();
     });
-    let weak = app.downgrade();
-    let term = glib_unix::unix_signal_add_local(libc::SIGTERM, move || {
-        if let Some(app) = weak.upgrade() {
-            app.quit();
-        }
-        glib::ControlFlow::Continue
-    });
-    let weak = app.downgrade();
-    let interrupt = glib_unix::unix_signal_add_local(libc::SIGINT, move || {
-        if let Some(app) = weak.upgrade() {
-            app.quit();
-        }
-        glib::ControlFlow::Continue
-    });
-    let weak = app.downgrade();
-    let restart = glib_unix::unix_signal_add_local(libc::SIGUSR1, move || {
-        if let Some(controller) = reload.borrow().as_ref() {
-            controller.keep_shelf();
-        }
-        if let Some(app) = weak.upgrade() {
-            app.quit();
-        }
-        glib::ControlFlow::Continue
-    });
     let result = app.run_with_args(&args);
-    term.remove();
-    interrupt.remove();
-    restart.remove();
+    for signal in signals {
+        signal.remove();
+    }
     result
+}
+fn quit_on_signals(
+    app: &gtk::Application,
+    state: Rc<RefCell<Option<Rc<controller::Controller>>>>,
+) -> [glib::SourceId; 3] {
+    [libc::SIGTERM, libc::SIGINT, libc::SIGUSR1].map(|signal| {
+        let app = app.downgrade();
+        let state = state.clone();
+        glib_unix::unix_signal_add_local(signal, move || {
+            if signal == libc::SIGUSR1
+                && let Some(controller) = state.borrow().as_ref()
+            {
+                controller.keep_state();
+            }
+            if let Some(app) = app.upgrade() {
+                app.quit();
+            }
+            glib::ControlFlow::Continue
+        })
+    })
 }
 
 #[cfg(test)]
