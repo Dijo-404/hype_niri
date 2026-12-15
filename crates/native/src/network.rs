@@ -343,10 +343,10 @@ async fn start(manager: &Manager) -> Result<()> {
         set(&mut settings, "802-11-wireless", "mode", "ap");
         set(&mut settings, "ipv4", "method", "shared");
         set(&mut settings, "ipv6", "method", "disabled");
-        let mut bytes = [0_u8; 12];
-        use std::io::Read;
-        std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-        let password = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let password = rand::random::<[u8; 12]>()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
         set(&mut settings, "802-11-wireless-security", "psk", password);
         secure_hotspot(
             &mut settings,
