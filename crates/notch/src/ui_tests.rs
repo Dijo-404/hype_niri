@@ -231,8 +231,19 @@ fn gtk4_parity_and_native_dbus() {
     view.volume.scale.set_value(77.0);
     shared.volume_writes.borrow_mut().finish();
     shared.volume_writes.borrow_mut().finish();
-    view.volume_read_done(stale_read, Some(40.0));
+    view.volume_read_done(stale_read, Some((40.0, false)));
     assert_eq!(view.volume.scale.value(), 77.0);
+    let current = shared.volume_writes.borrow().revision();
+    view.volume_read_done(current, Some((30.0, true)));
+    assert_eq!(
+        view.volume.icon.icon_name().as_deref(),
+        Some("audio-volume-muted-symbolic")
+    );
+    view.volume_read_done(current, Some((30.0, false)));
+    assert_eq!(
+        view.volume.icon.icon_name().as_deref(),
+        Some("audio-volume-high-symbolic")
+    );
     // Exercise the write queue without touching real backlight hardware.
     view.brightness.device.take();
     view.brightness.scale.set_value(20.0);
@@ -241,7 +252,11 @@ fn gtk4_parity_and_native_dbus() {
     settle();
     assert!(!shared.brightness_writes.borrow().busy());
     assert_eq!(view.brightness.value.text(), "85%");
-    view.show_message("");
+    view.pin(false);
+    view.show_message("Audio service unavailable");
+    assert!(view.message.property::<bool>("visible"));
+    view.collapse();
+    assert!(!view.message.property::<bool>("visible"));
     let bus = gio::bus_get_sync(gio::BusType::Session, None::<&gio::Cancellable>).unwrap();
     let xml = r#"<node><interface name="org.mpris.MediaPlayer2.Player">
     <method name="PlayPause"/><method name="Next"/><method name="Previous"/>
@@ -603,6 +618,16 @@ fn gtk4_parity_and_native_dbus() {
     until(|| shared.shelf_files().len() == 1);
     let pasted = std::fs::read(shared.shelf_files()[0].path()).unwrap();
     assert!(crate::shelf::is_png(&pasted));
+    // One decode fills the preview on every view.
+    until(|| {
+        shared.views.borrow().iter().all(|view| {
+            view.shelf_items
+                .first_child()
+                .and_downcast::<gtk::Overlay>()
+                .and_then(|tile| tile.child()?.first_child())
+                .is_some_and(|preview| preview.is::<gtk::Picture>())
+        })
+    });
     shared.clear_files();
     view.open_shelf();
     clipboard

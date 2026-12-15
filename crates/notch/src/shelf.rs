@@ -1,6 +1,6 @@
 use gtk::{gdk, gdk_pixbuf, gio, glib, prelude::*};
 use std::{
-    cell::OnceCell,
+    cell::{Cell, OnceCell},
     ffi::OsStr,
     fs, io,
     os::unix::{
@@ -29,6 +29,7 @@ pub struct CachedFile {
     _directory: ItemDir,
     _lock: fs::File,
     pub thumbnail: OnceCell<Option<gdk::Texture>>,
+    pub thumbnail_started: Cell<bool>,
 }
 
 struct ItemDir(PathBuf);
@@ -124,6 +125,7 @@ fn prune_item(item: fs::DirEntry, now: SystemTime) -> io::Result<Option<(CachedF
                                 _directory: ItemDir(item.path()),
                                 _lock: lock,
                                 thumbnail: OnceCell::new(),
+                                thumbnail_started: Cell::new(false),
                             },
                             expires,
                         )));
@@ -181,6 +183,7 @@ impl CachedFile {
             _directory: directory,
             _lock: lock,
             thumbnail: OnceCell::new(),
+            thumbnail_started: Cell::new(false),
         })
     }
 

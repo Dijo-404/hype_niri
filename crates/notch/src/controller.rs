@@ -186,7 +186,7 @@ impl Controller {
     pub fn keep_shelf(&self) {
         self.shelf.take().keep();
     }
-    fn sync_shelf(self: &Rc<Self>) {
+    pub fn sync_shelf(self: &Rc<Self>) {
         if let Some(source) = self.shelf_source.take() {
             source.remove();
         }

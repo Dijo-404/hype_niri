@@ -35,6 +35,7 @@ pub(crate) fn window_height(state: State, settled: bool, top: i32, header: i32) 
 
 pub struct Level {
     pub row: gtk::Box,
+    icon: gtk::Image,
     pub scale: gtk::Scale,
     value: gtk::Label,
     syncing: Cell<bool>,
@@ -43,7 +44,8 @@ pub struct Level {
 impl Level {
     fn new(icon: &str, name: &str, min: f64) -> Self {
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-        row.append(&gtk::Image::from_icon_name(icon));
+        let icon = gtk::Image::from_icon_name(icon);
+        row.append(&icon);
         let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, min, 100.0, 1.0);
         scale.set_draw_value(false);
         scale.set_hexpand(true);
@@ -56,6 +58,7 @@ impl Level {
         row.append(&value);
         Self {
             row,
+            icon,
             scale,
             value,
             syncing: Cell::new(false),
@@ -107,6 +110,7 @@ pub struct View {
     header_wave: gtk::DrawingArea,
     card_wave: gtk::DrawingArea,
     wave_tick: RefCell<Option<gtk::TickCallbackId>>,
+    animations_handler: RefCell<Option<(gtk::Settings, glib::SignalHandlerId)>>,
     media_card: gtk::Box,
     pub title: gtk::Label,
     artist: gtk::Label,
@@ -564,6 +568,7 @@ impl View {
             header_wave,
             card_wave,
             wave_tick: RefCell::new(None),
+            animations_handler: RefCell::new(None),
             media_card,
             title,
             artist,
@@ -910,15 +915,15 @@ impl View {
             }
         });
         let weak = Rc::downgrade(self);
-        self.window
-            .settings()
-            .connect_gtk_enable_animations_notify(move |_| {
-                if let Some(this) = weak.upgrade() {
-                    this.refresh_media_wave();
-                    this.retarget();
-                    this.sync_geometry();
-                }
-            });
+        let settings = self.window.settings();
+        let handler = settings.connect_gtk_enable_animations_notify(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.refresh_media_wave();
+                this.retarget();
+                this.sync_geometry();
+            }
+        });
+        *self.animations_handler.borrow_mut() = Some((settings, handler));
     }
     fn wire_shelf(self: &Rc<Self>) {
         let target = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
@@ -1146,21 +1151,17 @@ impl View {
             } else {
                 item.append(&image);
             }
-            if content_type.starts_with("image/") && file.thumbnail.get().is_none() {
+            if content_type.starts_with("image/") && !file.thumbnail_started.replace(true) {
                 let path = gio::File::for_path(file.path());
                 let file = Rc::downgrade(file);
-                let image = image.downgrade();
+                let shared = self.shared.clone();
                 glib::spawn_future_local(async move {
                     let preview = thumbnail(path).await.map(|texture| texture.upcast());
-                    let Some(file) = file.upgrade() else {
-                        return;
-                    };
-                    if let Some(preview) = file.thumbnail.get_or_init(|| preview)
-                        && let Some(image) = image.upgrade()
-                        && let Some(item) = image.parent().and_downcast::<gtk::Box>()
+                    if let Some(file) = file.upgrade()
+                        && file.thumbnail.get_or_init(|| preview).is_some()
+                        && let Some(shared) = shared.upgrade()
                     {
-                        item.prepend(&shelf_preview(preview));
-                        item.remove(&image);
+                        shared.sync_shelf();
                     }
                 });
             }
@@ -1237,6 +1238,7 @@ impl View {
         self.header
             .update_state(&[gtk::accessible::State::Expanded(Some(state == State::Open))]);
         if state == State::Hidden {
+            self.message.set_visible(false);
             if !was_hidden {
                 self.settle_later();
             }
@@ -1651,7 +1653,7 @@ impl View {
         self.sync_geometry();
     }
     fn refresh_media_wave(self: &Rc<Self>) {
-        let animate = self.state.get() != State::Hidden
+        let animate = matches!(self.state.get(), State::Peek | State::Open)
             && self.header_wave.is_visible()
             && self.window.settings().is_gtk_enable_animations();
         if !animate {
@@ -1783,7 +1785,7 @@ impl View {
             Err(_) => self.brightness.row.set_visible(false),
         }
     }
-    fn volume_read_done(self: &Rc<Self>, revision: u64, result: Option<f64>) {
+    fn volume_read_done(self: &Rc<Self>, revision: u64, result: Option<(f64, bool)>) {
         let Some(shared) = self.shared.upgrade() else {
             return;
         };
@@ -1793,7 +1795,14 @@ impl View {
             return;
         }
         match result {
-            Some(value) => self.volume.sync(value),
+            Some((value, muted)) => {
+                self.volume.sync(value);
+                self.volume.icon.set_icon_name(Some(if muted {
+                    "audio-volume-muted-symbolic"
+                } else {
+                    "audio-volume-high-symbolic"
+                }));
+            }
             None => self.volume.row.set_visible(false),
         }
         self.retarget();
@@ -1946,6 +1955,9 @@ impl Drop for View {
         }
         if let Some(tick) = self.wave_tick.take() {
             tick.remove();
+        }
+        if let Some((settings, handler)) = self.animations_handler.take() {
+            settings.disconnect(handler);
         }
     }
 }

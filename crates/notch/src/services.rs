@@ -59,11 +59,11 @@ pub struct Audio(Rc<RefCell<Option<mpsc::Sender<VolumeRequest>>>>);
 
 struct VolumeRequest {
     set: Option<f64>,
-    reply: Option<gio::GioFutureResult<Result<f64>>>,
+    reply: Option<gio::GioFutureResult<Result<(f64, bool)>>>,
 }
 
 impl VolumeRequest {
-    fn resolve(&mut self, result: Result<f64>) {
+    fn resolve(&mut self, result: Result<(f64, bool)>) {
         if let Some(reply) = self.reply.take() {
             reply.resolve(result);
         }
@@ -77,7 +77,7 @@ impl Drop for VolumeRequest {
 }
 
 impl Audio {
-    pub async fn volume(&self, set: Option<f64>) -> Result<f64> {
+    pub async fn volume(&self, set: Option<f64>) -> Result<(f64, bool)> {
         gio::GioFuture::new(self, move |audio, _, reply| {
             let mut request = VolumeRequest {
                 set,
@@ -132,18 +132,18 @@ fn serve(requests: mpsc::Receiver<VolumeRequest>) {
     }
 }
 
-fn volume(pulse: &mut Pulse, set: Option<f64>) -> std::io::Result<f64> {
+fn volume(pulse: &mut Pulse, set: Option<f64>) -> std::io::Result<(f64, bool)> {
     let mut sink = pulse.read(false)?;
     let Some(value) = set else {
         let percent = f64::from(sink.channels.max().0) / f64::from(Volume::NORMAL.0) * 100.0;
-        return Ok(percent.clamp(0.0, 100.0));
+        return Ok((percent.clamp(0.0, 100.0), sink.muted));
     };
     let percent = value.clamp(0.0, 100.0);
     sink.channels.scale(Volume(
         (percent / 100.0 * f64::from(Volume::NORMAL.0)).round() as u32,
     ));
     pulse.set_sink_volume(sink.index, &sink.channels)?;
-    Ok(percent)
+    Ok((percent, sink.muted))
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
