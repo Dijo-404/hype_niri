@@ -376,9 +376,15 @@ impl Installer {
             "--target-dir",
             path_arg(&target)?,
         ]);
+        let needs = if binaries == ["hype-install"] {
+            "rust"
+        } else {
+            "rust, gtk4, gtk4-layer-shell and libpulse"
+        };
         self.command("cargo", &args).map_err(|err| {
             error(format!(
-                "Could not build native desktop programs: {err}. Check rust, gtk4, gtk4-layer-shell and libpulse."
+                "Could not build {}: {err}. Check {needs}.",
+                binaries.join(", ")
             ))
         })?;
         let release = target.join(host).join("release");
@@ -584,7 +590,14 @@ impl Installer {
             self.note(format_args!("Copied {dir} to ~/.config/{dir}"));
         }
         let control = config.join("scripts/hype-control");
-        let _ = self.output(path_arg(&control)?, &["display-scale", "--no-reload"]);
+        match self.output(path_arg(&control)?, &["display-scale", "--no-reload"]) {
+            Ok(scale) if scale.success() => {}
+            Ok(scale) => self.warn(format_args!(
+                "Could not set the display scale: {}",
+                scale.stderr.trim()
+            )),
+            Err(cause) => self.warn(format_args!("Could not set the display scale: {cause}")),
+        }
         self.save_optional_groups()
     }
 

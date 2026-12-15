@@ -142,9 +142,11 @@ impl View<'_> {
         let area = frame.area();
         if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
             frame.render_widget(
-                Paragraph::new("Resize to 44 × 16 or press Esc.")
-                    .style(theme.fg(TEXT))
-                    .wrap(Wrap { trim: true }),
+                Paragraph::new(format!(
+                    "Resize to {MIN_WIDTH} × {MIN_HEIGHT} or press Esc."
+                ))
+                .style(theme.fg(TEXT))
+                .wrap(Wrap { trim: true }),
                 area,
             );
             return;
@@ -463,7 +465,7 @@ fn password_popup(
     let mut lines = vec![
         Line::styled("sudo needs your password.", theme.strong(BRIGHT)),
         Line::styled(
-            "Asked here once. The install then runs without stopping.",
+            "Asked once. Some optional steps still ask before changing system settings.",
             theme.fg(DIM),
         ),
         Line::raw(""),

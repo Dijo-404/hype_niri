@@ -23,6 +23,7 @@ struct Fake {
     tracker_list: String,
     blueman_plugins: String,
     rustc: &'static str,
+    messages: RefCell<Vec<String>>,
 }
 
 impl Fake {
@@ -161,6 +162,9 @@ impl Runner for Rc<Fake> {
             program,
             "gsettings" | "xdg-user-dir" | "xdg-user-dirs-update" | "papirus-folders"
         )
+    }
+    fn message(&self, message: std::fmt::Arguments<'_>, _: bool) {
+        self.messages.borrow_mut().push(message.to_string());
     }
 }
 
@@ -1472,5 +1476,17 @@ fn optional_cursor_theme_is_applied_only_when_selected() {
         fs::read_to_string(installer.user(".config/niri/config.kdl"))
             .unwrap()
             .contains("xcursor-theme \"Adwaita\"")
+    );
+}
+
+#[test]
+fn failed_display_scale_is_reported() {
+    let (_temp, mut installer, fake) = fixture(Fake::default());
+    installer.copy_configs().unwrap();
+    assert!(
+        fake.messages
+            .borrow()
+            .iter()
+            .any(|message| message.starts_with("Could not set the display scale"))
     );
 }
