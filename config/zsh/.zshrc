@@ -125,18 +125,6 @@ if command -v bat &> /dev/null; then
     export MANPAGER="sh -c 'col -bx | bat -l man -p'"
 fi
 
-if [ -d "$HOME/miniconda3" ]; then
-    __conda_setup="$("$HOME/miniconda3/bin/conda" 'shell.zsh' 'hook' 2> /dev/null)"
-    if [ $? -eq 0 ]; then
-        eval "$__conda_setup"
-    elif [ -f "$HOME/miniconda3/etc/profile.d/conda.sh" ]; then
-        . "$HOME/miniconda3/etc/profile.d/conda.sh"
-    else
-        export PATH="$HOME/miniconda3/bin:$PATH"
-    fi
-    unset __conda_setup
-fi
-
 
 HISTFILE=~/.zsh_history
 HISTSIZE=10000
@@ -193,19 +181,7 @@ autoload -Uz colors && colors
 export ZSH_AUTOSUGGEST_HIGHLIGHT_STYLE="fg=245"
 
 
-[[ -f "$HOME/.local/bin/env" ]] && . "$HOME/.local/bin/env"
 [[ ":$PATH:" == *":$HOME/bin:"* ]] || export PATH="$HOME/bin:$PATH"
-
-
-[[ -d "$HOME/.opencode/bin" ]] && export PATH="$HOME/.opencode/bin:$PATH"
-[[ -d "$HOME/.npm-global/bin" ]] && export PATH="$HOME/.npm-global/bin:$PATH"
-[[ -d "$HOME/.local/opt/node/bin" ]] && export PATH="$PATH:$HOME/.local/opt/node/bin"
-
-if [[ -d "$HOME/.bun" ]]; then
-    export BUN_INSTALL="$HOME/.bun"
-    export PATH="$BUN_INSTALL/bin:$PATH"
-    [ -s "$HOME/.bun/_bun" ] && source "$HOME/.bun/_bun"
-fi
 
 [[ -f "$HOME/.local/share/stealth/stealth.zsh" ]] && \
     source "$HOME/.local/share/stealth/stealth.zsh"

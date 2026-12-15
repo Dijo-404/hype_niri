@@ -6,6 +6,7 @@ commands are mocked: bubblewrap gives each real client a private PID namespace,
 network namespace, /proc, /run and /sys so Waybar signals cannot escape tests.
 """
 
+import ctypes.util
 import json
 import os
 import select
@@ -14,13 +15,21 @@ import signal
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from fixture import BINARY, Gio, GLib, RuntimeFixture, start_bus, windows
+from fixture import (
+    BINARY,
+    BusFixture,
+    Gio,
+    GLib,
+    RuntimeFixture,
+    interface_info,
+    sandbox,
+    windows,
+)
 
 STATUS = BINARY.with_name("hype-status")
 NM = "org.freedesktop.NetworkManager"
@@ -46,9 +55,7 @@ def interface(name, methods=(), properties=()):
     body += "".join(
         f'<property name="{n}" type="{t}" access="{a}"/>' for n, t, a in properties
     )
-    return Gio.DBusNodeInfo.new_for_xml(
-        f'<node><interface name="{name}">{body}</interface></node>'
-    ).interfaces[0]
+    return interface_info(name, body)
 
 
 def settings_variant(value):
@@ -66,183 +73,104 @@ def settings_variant(value):
     return result
 
 
-class DesktopBus:
-    def __init__(self, root, add_cleanup):
-        self.address = start_bus(root, add_cleanup)
-        self.ready = threading.Event()
-        self.errors = []
-        self.thread = threading.Thread(target=self._serve, daemon=True)
-        self.thread.start()
-        add_cleanup(self.close)
-        if not self.ready.wait(5):
-            raise RuntimeError("Private D-Bus fixture did not start")
-        if self.errors:
-            raise self.errors[0]
-
-    def _serve(self):
-        self.context = GLib.MainContext.new()
-        self.context.push_thread_default()
-        try:
-            self.connection = Gio.DBusConnection.new_for_address_sync(
-                self.address,
-                Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT
-                | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
-                None,
-                None,
-            )
-            self.profiles = {}
-            self.active_connections = {}
-            self.events = []
-            self.fail_five = False
-            self.deactivation_delay_ms = 0
-            self.expected_device = DEVICE
-            self.power_sets = []
-            self.power_reads = 0
-            self.profile_reads = 0
-            self.props = {
-                (NM_ROOT, NM): {"ActiveConnections": GLib.Variant("ao", [])},
-                (DEVICE, NM + ".Device"): {
-                    "DeviceType": GLib.Variant("u", 2),
-                    "Interface": GLib.Variant("s", "wlan-fixture"),
-                },
-                (DEVICE, NM + ".Device.Wireless"): {
-                    "WirelessCapabilities": GLib.Variant("u", 0x440)
-                },
-                (UP_ROOT, UP): {"OnBattery": GLib.Variant("b", True)},
-                (BATTERY, UP + ".Device"): {
-                    "IsPresent": GLib.Variant("b", True),
-                    "Type": GLib.Variant("u", 2),
-                    "Percentage": GLib.Variant("d", 70.0),
-                },
-                (PP_ROOT, PP): {
-                    "ActiveProfile": GLib.Variant("s", "performance"),
-                    "Profiles": GLib.Variant(
-                        "aa{sv}",
-                        [
-                            {"Profile": GLib.Variant("s", p)}
-                            for p in ["performance", "balanced", "power-saver"]
-                        ],
-                    ),
-                },
-            }
-            self.registrations = []
-            self.register(
-                NM_ROOT,
-                interface(
-                    NM,
+class DesktopBus(BusFixture):
+    def serve(self):
+        self.connection = self.connect()
+        self.profiles = {}
+        self.active_connections = {}
+        self.events = []
+        self.fail_five = False
+        self.deactivation_delay_ms = 0
+        self.expected_device = DEVICE
+        self.power_sets = []
+        self.evaluations = 0
+        self.profile_reads = 0
+        self.notifications = []
+        self.brightness = []
+        self.props = {
+            (NM_ROOT, NM): {"ActiveConnections": GLib.Variant("ao", [])},
+            (DEVICE, NM + ".Device"): {
+                "DeviceType": GLib.Variant("u", 2),
+                "Interface": GLib.Variant("s", "wlan-fixture"),
+            },
+            (DEVICE, NM + ".Device.Wireless"): {
+                "WirelessCapabilities": GLib.Variant("u", 0x440)
+            },
+            (UP_ROOT, UP): {"OnBattery": GLib.Variant("b", True)},
+            (BATTERY, UP + ".Device"): {
+                "IsPresent": GLib.Variant("b", True),
+                "Type": GLib.Variant("u", 2),
+                "Percentage": GLib.Variant("d", 70.0),
+            },
+            (PP_ROOT, PP): {
+                "ActiveProfile": GLib.Variant("s", "performance"),
+                "Profiles": GLib.Variant(
+                    "aa{sv}",
                     [
-                        ("GetDevices", [], ["ao"]),
-                        ("GetDeviceByIpIface", ["s"], ["o"]),
-                        ("ActivateConnection", ["o", "o", "o"], ["o"]),
-                        ("DeactivateConnection", ["o"], []),
-                    ],
-                    [("ActiveConnections", "ao", "read")],
-                ),
-            )
-            self.register(
-                SETTINGS,
-                interface(
-                    NM + ".Settings",
-                    [
-                        ("ListConnections", [], ["ao"]),
-                        ("AddConnection", ["a{sa{sv}}"], ["o"]),
+                        {"Profile": GLib.Variant("s", p)}
+                        for p in ["performance", "balanced", "power-saver"]
                     ],
                 ),
-            )
-            for path, iface in [
-                (DEVICE, NM + ".Device"),
-                (DEVICE, NM + ".Device.Wireless"),
-                (UP_ROOT, UP),
-                (BATTERY, UP + ".Device"),
-                (PP_ROOT, PP),
-            ]:
-                self.register(
-                    path,
-                    interface(
-                        iface,
-                        properties=[
-                            (
-                                key,
-                                value.get_type_string(),
-                                "readwrite" if key == "ActiveProfile" else "read",
-                            )
-                            for key, value in self.props[path, iface].items()
-                        ],
-                    ),
-                )
-            self.register(
-                "/org/freedesktop/Notifications",
+            },
+        }
+        self.export(
+            NM_ROOT,
+            interface(
+                NM,
+                [
+                    ("GetDevices", [], ["ao"]),
+                    ("GetDeviceByIpIface", ["s"], ["o"]),
+                    ("ActivateConnection", ["o", "o", "o"], ["o"]),
+                    ("DeactivateConnection", ["o"], []),
+                ],
+                [("ActiveConnections", "ao", "read")],
+            ),
+        )
+        self.export(
+            SETTINGS,
+            interface(
+                NM + ".Settings",
+                [
+                    ("ListConnections", [], ["ao"]),
+                    ("AddConnection", ["a{sa{sv}}"], ["o"]),
+                ],
+            ),
+        )
+        for path, iface in [
+            (DEVICE, NM + ".Device"),
+            (DEVICE, NM + ".Device.Wireless"),
+            (UP_ROOT, UP),
+            (BATTERY, UP + ".Device"),
+            (PP_ROOT, PP),
+        ]:
+            self.export(
+                path,
                 interface(
-                    "org.freedesktop.Notifications",
-                    [("Notify", ["s", "u", "s", "s", "s", "as", "a{sv}", "i"], ["u"])],
+                    iface,
+                    properties=[
+                        (
+                            key,
+                            value.get_type_string(),
+                            "readwrite" if key == "ActiveProfile" else "read",
+                        )
+                        for key, value in self.props[path, iface].items()
+                    ],
                 ),
             )
-            for name in [NM, UP, PP, "org.freedesktop.Notifications"]:
-                self.name("RequestName", name)
-            self.loop = GLib.MainLoop.new(self.context, False)
-            self.ready.set()
-            self.loop.run()
-            self.connection.close_sync(None)
-        except Exception as error:  # noqa: BLE001 - relay fixture callback failures to unittest.
-            self.errors.append(error)
-            self.ready.set()
-        finally:
-            self.context.pop_thread_default()
-
-    def invoke(self, callback):
-        done = threading.Event()
-        result = []
-        errors = []
-
-        def call(_data):
-            try:
-                result.append(callback())
-            except Exception as error:  # noqa: BLE001 - relay fixture callback failures to unittest.
-                errors.append(error)
-            finally:
-                done.set()
-            return GLib.SOURCE_REMOVE
-
-        self.context.invoke_full(GLib.PRIORITY_DEFAULT, call, None)
-        if not done.wait(5):
-            raise RuntimeError("Private D-Bus fixture stopped responding")
-        if errors:
-            raise errors[0]
-        return result[0]
-
-    def name(self, method, name):
-        args = (
-            GLib.Variant("(su)", (name, 0))
-            if method == "RequestName"
-            else GLib.Variant("(s)", (name,))
+        self.export(
+            "/org/freedesktop/Notifications",
+            interface(
+                "org.freedesktop.Notifications",
+                [("Notify", ["s", "u", "s", "s", "s", "as", "a{sv}", "i"], ["u"])],
+            ),
         )
-        return self.connection.call_sync(
-            "org.freedesktop.DBus",
-            "/org/freedesktop/DBus",
-            "org.freedesktop.DBus",
-            method,
-            args,
-            None,
-            Gio.DBusCallFlags.NONE,
-            3000,
-            None,
-        )
-
-    def register(self, path, info):
-        self.registrations.append(
-            self.connection.register_object(
-                path, info, self.method, self.get_property, self.set_property
-            )
-        )
+        for name in [NM, UP, PP, "org.freedesktop.Notifications"]:
+            self.name("RequestName", name)
 
     def get_property(self, _connection, _sender, path, iface, key):
-        if iface == PP and key == "Profiles":
-            self.power_reads += 1
-        try:
-            return self.props[path, iface][key]
-        except KeyError as error:
-            self.errors.append(error)
-            raise
+        if (iface, key) == (UP, "OnBattery"):
+            self.evaluations += 1
+        return self.props[path, iface][key]
 
     def set_property(self, _connection, _sender, path, iface, key, value):
         self.power_sets.append(value.unpack())
@@ -282,7 +210,7 @@ class DesktopBus:
         return path
 
     def register_profile(self, path):
-        self.register(
+        self.export(
             path,
             interface(
                 CONNECTION,
@@ -296,142 +224,136 @@ class DesktopBus:
         )
 
     def method(self, _connection, _sender, path, iface, method, args, invocation):
-        try:
-            if method == "Notify":
-                invocation.return_value(GLib.Variant("(u)", (1,)))
-            elif method == "ListConnections":
-                invocation.return_value(GLib.Variant("(ao)", (list(self.profiles),)))
-            elif method == "GetDevices":
-                devices = [
-                    p for p, interface in self.props if interface == NM + ".Device"
-                ]
-                invocation.return_value(GLib.Variant("(ao)", (devices,)))
-            elif method == "GetDeviceByIpIface":
-                (name,) = args.unpack()
-                device = next(
-                    path
-                    for (path, interface), props in self.props.items()
-                    if interface == NM + ".Device"
-                    and props["Interface"].unpack() == name
-                )
-                invocation.return_value(GLib.Variant("(o)", (device,)))
-            elif method == "GetSettings":
-                self.profile_reads += 1
-                settings = {
-                    section: dict(values)
-                    for section, values in self.profiles[path].items()
-                }
-                settings.get("802-11-wireless-security", {}).pop("psk", None)
-                invocation.return_value(GLib.Variant("(a{sa{sv}})", (settings,)))
-            elif method == "GetSecrets":
-                assert args.unpack() == ("802-11-wireless-security",), args
-                invocation.return_value(
-                    GLib.Variant(
-                        "(a{sa{sv}})",
-                        (
-                            {
-                                "802-11-wireless": {},
-                                "802-11-wireless-security": self.profiles[path].get(
-                                    "802-11-wireless-security", {}
-                                ),
-                            },
-                        ),
-                    )
-                )
-            elif method == "AddConnection":
-                new_path = f"{SETTINGS}/{len(self.profiles) + 1}"
-                self.profiles[new_path] = settings_variant(args.get_child_value(0))
-                self.profiles[new_path]["connection"]["uuid"] = GLib.Variant(
-                    "s", "created-fixture-uuid"
-                )
-                self.register_profile(new_path)
-                self.events.append(("add", new_path))
-                invocation.return_value(GLib.Variant("(o)", (new_path,)))
-            elif method in ("Update", "UpdateUnsaved"):
-                settings = settings_variant(args.get_child_value(0))
-                # NM merges saved system secrets omitted by Update (GetSettings excludes them).
-                secret = (
-                    self.profiles[path].get("802-11-wireless-security", {}).get("psk")
-                )
-                if secret is not None:
-                    settings.setdefault("802-11-wireless-security", {}).setdefault(
-                        "psk", secret
-                    )
-                self.profiles[path] = settings
-                self.events.append(
-                    (method, path, settings["802-11-wireless"]["band"].unpack())
-                )
-                invocation.return_value(None)
-            elif method == "ActivateConnection":
-                profile, device, specific = args.unpack()
-                assert device == self.expected_device and specific == "/", (
-                    "Activation selected another Wi-Fi adapter"
-                )
-                assert not any(
-                    self.props[p, NM + ".Connection.Active"]["State"].unpack() == 3
-                    for p in self.active_connections
-                ), "Activation raced an unfinished deactivation"
-                settings = self.profiles[profile]
-                band = settings["802-11-wireless"]["band"].unpack()
-                active = f"{NM_ROOT}/ActiveConnection/{len(self.events) + 1}"
-                self.props[active, NM + ".Connection.Active"] = {
-                    "Connection": GLib.Variant("o", profile),
-                    "State": GLib.Variant(
-                        "u", 4 if self.fail_five and band == "a" else 2
-                    ),
-                }
-                self.register(
-                    active,
-                    interface(
-                        NM + ".Connection.Active",
-                        properties=[
-                            ("Connection", "o", "read"),
-                            ("State", "u", "read"),
-                        ],
+        if method == "Notify":
+            self.notifications.append(args.unpack())
+            invocation.return_value(GLib.Variant("(u)", (1,)))
+        elif method == "SetBrightness":
+            self.brightness.append(args.unpack())
+            invocation.return_value(None)
+        elif method == "ListConnections":
+            invocation.return_value(GLib.Variant("(ao)", (list(self.profiles),)))
+        elif method == "GetDevices":
+            devices = [p for p, interface in self.props if interface == NM + ".Device"]
+            invocation.return_value(GLib.Variant("(ao)", (devices,)))
+        elif method == "GetDeviceByIpIface":
+            (name,) = args.unpack()
+            device = next(
+                path
+                for (path, interface), props in self.props.items()
+                if interface == NM + ".Device" and props["Interface"].unpack() == name
+            )
+            invocation.return_value(GLib.Variant("(o)", (device,)))
+        elif method == "GetSettings":
+            self.profile_reads += 1
+            settings = {
+                section: dict(values) for section, values in self.profiles[path].items()
+            }
+            settings.get("802-11-wireless-security", {}).pop("psk", None)
+            invocation.return_value(GLib.Variant("(a{sa{sv}})", (settings,)))
+        elif method == "GetSecrets":
+            assert args.unpack() == ("802-11-wireless-security",), args
+            invocation.return_value(
+                GLib.Variant(
+                    "(a{sa{sv}})",
+                    (
+                        {
+                            "802-11-wireless": {},
+                            "802-11-wireless-security": self.profiles[path].get(
+                                "802-11-wireless-security", {}
+                            ),
+                        },
                     ),
                 )
-                self.active_connections[active] = profile
+            )
+        elif method == "AddConnection":
+            new_path = f"{SETTINGS}/{len(self.profiles) + 1}"
+            self.profiles[new_path] = settings_variant(args.get_child_value(0))
+            self.profiles[new_path]["connection"]["uuid"] = GLib.Variant(
+                "s", "created-fixture-uuid"
+            )
+            self.register_profile(new_path)
+            self.events.append(("add", new_path))
+            invocation.return_value(GLib.Variant("(o)", (new_path,)))
+        elif method in ("Update", "UpdateUnsaved"):
+            settings = settings_variant(args.get_child_value(0))
+            # NM merges saved system secrets omitted by Update (GetSettings excludes them).
+            secret = self.profiles[path].get("802-11-wireless-security", {}).get("psk")
+            if secret is not None:
+                settings.setdefault("802-11-wireless-security", {}).setdefault(
+                    "psk", secret
+                )
+            self.profiles[path] = settings
+            self.events.append(
+                (method, path, settings["802-11-wireless"]["band"].unpack())
+            )
+            invocation.return_value(None)
+        elif method == "ActivateConnection":
+            profile, device, specific = args.unpack()
+            assert device == self.expected_device and specific == "/", (
+                "Activation selected another Wi-Fi adapter"
+            )
+            assert not any(
+                self.props[p, NM + ".Connection.Active"]["State"].unpack() == 3
+                for p in self.active_connections
+            ), "Activation raced an unfinished deactivation"
+            settings = self.profiles[profile]
+            band = settings["802-11-wireless"]["band"].unpack()
+            active = f"{NM_ROOT}/ActiveConnection/{len(self.events) + 1}"
+            self.props[active, NM + ".Connection.Active"] = {
+                "Connection": GLib.Variant("o", profile),
+                "State": GLib.Variant("u", 4 if self.fail_five and band == "a" else 2),
+            }
+            self.export(
+                active,
+                interface(
+                    NM + ".Connection.Active",
+                    properties=[
+                        ("Connection", "o", "read"),
+                        ("State", "u", "read"),
+                    ],
+                ),
+            )
+            self.active_connections[active] = profile
+            self.props[NM_ROOT, NM]["ActiveConnections"] = GLib.Variant(
+                "ao", list(self.active_connections)
+            )
+            self.events.append(("activate", profile, band))
+            invocation.return_value(GLib.Variant("(o)", (active,)))
+        elif method == "DeactivateConnection":
+            (active,) = args.unpack()
+            self.events.append(("deactivate", active))
+            self.props[active, NM + ".Connection.Active"]["State"] = GLib.Variant(
+                "u", 3
+            )
+
+            def complete(_data=None):
+                self.active_connections.pop(active)
                 self.props[NM_ROOT, NM]["ActiveConnections"] = GLib.Variant(
                     "ao", list(self.active_connections)
                 )
-                self.events.append(("activate", profile, band))
-                invocation.return_value(GLib.Variant("(o)", (active,)))
-            elif method == "DeactivateConnection":
-                (active,) = args.unpack()
-                self.events.append(("deactivate", active))
                 self.props[active, NM + ".Connection.Active"]["State"] = GLib.Variant(
-                    "u", 3
+                    "u", 4
                 )
+                return GLib.SOURCE_REMOVE
 
-                def complete(_data=None):
-                    self.active_connections.pop(active)
-                    self.props[NM_ROOT, NM]["ActiveConnections"] = GLib.Variant(
-                        "ao", list(self.active_connections)
-                    )
-                    self.props[active, NM + ".Connection.Active"]["State"] = (
-                        GLib.Variant("u", 4)
-                    )
-                    return GLib.SOURCE_REMOVE
-
-                if self.deactivation_delay_ms:
-                    source = GLib.timeout_source_new(self.deactivation_delay_ms)
-                    source.set_callback(complete)
-                    source.attach(self.context)
-                else:
-                    complete()
-                invocation.return_value(None)
+            if self.deactivation_delay_ms:
+                source = GLib.timeout_source_new(self.deactivation_delay_ms)
+                source.set_callback(complete)
+                source.attach(self.context)
             else:
-                raise AssertionError(f"Unexpected fixture method {iface}.{method}")
-        except Exception as error:  # noqa: BLE001 - relay fixture callback failures to unittest.
-            self.errors.append(error)
-            invocation.return_dbus_error("org.example.Fixture.Error", str(error))
+                complete()
+            invocation.return_value(None)
+        else:
+            raise AssertionError(f"Unexpected fixture method {iface}.{method}")
 
     def snapshot(self):
         return self.invoke(
             lambda: {
                 "events": list(self.events),
                 "sets": list(self.power_sets),
-                "reads": self.power_reads,
+                "evaluations": self.evaluations,
+                "notifications": list(self.notifications),
+                "brightness": list(self.brightness),
                 "profile_reads": self.profile_reads,
                 "profiles": {
                     p: {
@@ -442,11 +364,6 @@ class DesktopBus:
                 },
             }
         )
-
-    def close(self):
-        if hasattr(self, "loop"):
-            self.invoke(self.loop.quit)
-        self.thread.join(timeout=3)
 
 
 @unittest.skipUnless(
@@ -476,39 +393,18 @@ class NativeRuntimeTests(unittest.TestCase):
             "DISPLAY": "",
             "WAYLAND_DISPLAY": "",
         }
-        self.launch = [
-            "bwrap",
-            "--die-with-parent",
-            "--unshare-pid",
-            "--unshare-net",
-            "--ro-bind",
-            "/",
-            "/",
-            "--bind",
-            str(self.root),
-            str(self.root),
-            "--proc",
-            "/proc",
-            "--dev",
-            "/dev",
-            "--tmpfs",
-            "/run",
+        self.launch = sandbox(
+            self.root,
             "--tmpfs",
             "/sys",
-            "--",
-            str(BINARY),
-        ]
-
-    def tearDown(self):
-        self.assertEqual(
-            self.bus.errors,
-            [],
-            "The typed D-Bus fixture encountered an unexpected request",
+            "--bind-try",
+            str(self.root / "backlight"),
+            "/sys/class/backlight",
         )
 
     def run_control(self, *args, success=True, binary=BINARY):
         result = subprocess.run(
-            self.launch[:-1] + [str(binary), *args],
+            self.launch + [str(binary), *args],
             env=self.environment,
             capture_output=True,
             text=True,
@@ -520,7 +416,7 @@ class NativeRuntimeTests(unittest.TestCase):
 
     def start_policy(self):
         process = subprocess.Popen(
-            self.launch[:-1] + [str(STATUS), "auto-power-profile"],
+            self.launch + [str(STATUS), "auto-power-profile"],
             env=self.environment,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -552,12 +448,15 @@ class NativeRuntimeTests(unittest.TestCase):
         )
 
     def change(self, path, iface, key, kind, value):
-        before = self.bus.snapshot()["reads"]
-        self.bus.invoke(
-            lambda: self.bus.change(path, iface, key, GLib.Variant(kind, value))
-        )
-        self.wait_for(lambda state: state["reads"] > before)
-        time.sleep(0.15)
+        def emit():
+            started = self.bus.evaluations
+            self.bus.change(path, iface, key, GLib.Variant(kind, value))
+            return started
+
+        before = self.bus.invoke(emit)
+        self.wait_for(lambda state: state["evaluations"] > before)
+        self.bus.invoke(emit)
+        self.wait_for(lambda state: state["evaluations"] > before + 1)
 
     def test_hotspot_status_and_name_collisions_are_read_only(self):
         self.assertEqual(
@@ -602,7 +501,7 @@ class NativeRuntimeTests(unittest.TestCase):
     ):
         profile = self.bus.invoke(self.bus.add_profile)
         process = subprocess.Popen(
-            self.launch[:-1] + [str(STATUS), "hotspot"],
+            self.launch + [str(STATUS), "hotspot"],
             env=self.environment,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -611,10 +510,19 @@ class NativeRuntimeTests(unittest.TestCase):
         )
         self.addCleanup(self.stop_policy, process)
 
+        pending = bytearray()
+
         def read():
-            ready, _, _ = select.select([process.stdout], [], [], 2)
-            self.assertTrue(ready, "Hotspot stream did not publish an update")
-            return json.loads(process.stdout.readline())["class"]
+            while b"\n" not in pending:
+                ready, _, _ = select.select([process.stdout], [], [], 2)
+                self.assertTrue(ready, "Hotspot stream did not publish an update")
+                chunk = os.read(process.stdout.fileno(), 65536)
+                self.assertTrue(chunk, "Hotspot stream ended")
+                pending.extend(chunk)
+            end = pending.index(b"\n") + 1
+            line = bytes(pending[:end])
+            del pending[:end]
+            return json.loads(line)["class"]
 
         self.assertEqual(read(), "inactive")
         before = self.bus.snapshot()["profile_reads"]
@@ -624,7 +532,7 @@ class NativeRuntimeTests(unittest.TestCase):
             self.bus.props[active, NM + ".Connection.Active"] = {
                 "Connection": GLib.Variant("o", profile)
             }
-            self.bus.register(
+            self.bus.export(
                 active,
                 interface(
                     NM + ".Connection.Active",
@@ -711,7 +619,7 @@ class NativeRuntimeTests(unittest.TestCase):
                 ),
             ]:
                 self.bus.props[device, iface] = values
-                self.bus.register(
+                self.bus.export(
                     device,
                     interface(
                         iface,
@@ -929,6 +837,105 @@ esac
         self.assertEqual(
             Path(json.loads(cache.read_text())["path"]).name, "temp1_input"
         )
+
+    def test_brightness_ramps_the_backlight_and_falls_back_to_logind(self):
+        light = self.root / "backlight/intel_backlight"
+        light.mkdir(parents=True)
+        for key, value in [("max_brightness", "1000"), ("brightness", "500")]:
+            (light / key).write_text(value + "\n")
+        self.run_control("brightness", "up")
+        self.assertEqual((light / "brightness").read_text(), "510")
+        (*_, summary, _, _, hints, _) = self.bus.snapshot()["notifications"][-1]
+        self.assertEqual(summary, "󰃟  Brightness: 51%")
+        self.assertEqual((hints["value"], hints["category"]), (51, "brightness"))
+
+        def logind():
+            self.bus.export(
+                "/org/freedesktop/login1/session/auto",
+                interface(
+                    "org.freedesktop.login1.Session",
+                    [("SetBrightness", ["s", "s", "u"], [])],
+                ),
+            )
+            self.bus.name("RequestName", "org.freedesktop.login1")
+
+        self.bus.invoke(logind)
+        (light / "brightness").chmod(0o444)
+        self.run_control("brightness", "down")
+        self.assertEqual(
+            self.bus.snapshot()["brightness"],
+            [
+                ("backlight", "intel_backlight", value)
+                for value in (509, 508, 507, 505, 504, 503, 502, 500)
+            ],
+        )
+        self.assertEqual((light / "brightness").read_text(), "510")
+
+
+class StealthManageTests(RuntimeFixture):
+    def setUp(self):
+        super().setUp()
+        if not ctypes.util.find_library("nftables"):
+            self.skipTest("Install nftables")
+        if subprocess.run(
+            [shutil.which("bwrap"), "--unshare-user", "--ro-bind", "/", "/", "true"],
+            capture_output=True,
+            check=False,
+        ).returncode:
+            self.skipTest("Stealth tests need unprivileged user namespaces")
+        stealth = self.binary.with_name("stealth")
+        self.assertTrue(stealth.is_file(), f"Build the workspace first: {stealth}")
+        (self.bin / "stealth").symlink_to(stealth)
+        self.mock("pkexec", 'exec "$@"')
+        end = self.launch.index("--")
+        self.launch[end:end] = [
+            "--unshare-user",
+            "--uid",
+            "0",
+            "--gid",
+            "0",
+            "--cap-add",
+            "ALL",
+            "--tmpfs",
+            "/var/log",
+        ]
+        self.set_unit("tor.service", "inactive")
+
+    def systemd_calls(self):
+        return [json.loads(line) for line in self.take_lines(self.root / "systemd-log")]
+
+    def test_start_resets_a_failed_service_and_reports_a_failed_start(self):
+        self.set_unit("stealth.service", "failed", StartUnit="failed")
+        result = self.control("stealth", "start", status=1)
+        self.assertIn("Stealth service failed", result.stderr)
+        self.assertIn("Stealth operation did not complete", result.stderr)
+        self.assertEqual(
+            self.systemd_calls(),
+            [["ResetFailedUnit", "stealth.service"], ["StartUnit", "stealth.service"]],
+        )
+
+    def test_start_restarts_an_active_service_and_rejects_it_without_its_firewall(
+        self,
+    ):
+        self.set_unit("stealth.service", "active")
+        result = self.control("stealth", "start", status=1)
+        self.assertIn("service is active without its stealth firewall", result.stdout)
+        self.assertIn("Stealth health check failed", result.stderr)
+        self.assertEqual(
+            self.systemd_calls(),
+            [["StopUnit", "stealth.service"], ["StartUnit", "stealth.service"]],
+        )
+
+    def test_stop_cancels_an_activating_start_and_clears_its_failure(self):
+        self.set_unit("stealth.service", "activating", StopUnit="failed")
+        result = self.control("stealth", "stop")
+        self.assertIn("Stealth is already stopped.", result.stdout)
+        self.assertIn("✓ Stealth disabled", result.stdout)
+        self.assertEqual(
+            self.systemd_calls(),
+            [["StopUnit", "stealth.service"], ["ResetFailedUnit", "stealth.service"]],
+        )
+        self.assertEqual((self.root / "stealth.service").read_text(), "inactive")
 
 
 BLUEMAN_CLIENT = """
