@@ -6,7 +6,7 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::{Arc, Mutex},
+    sync::{Arc, OnceLock},
 };
 
 thread_local! {
@@ -225,7 +225,7 @@ pub async fn choose_apps(title: &str, apps: &[gio::AppInfo]) -> Result<Option<us
     .await
 }
 
-type Thumbnail = dyn Fn(&Path) -> Option<PathBuf> + Send;
+type Thumbnail = dyn Fn(&Path) -> Option<PathBuf> + Send + Sync;
 
 #[derive(Default)]
 struct PickerOptions {
@@ -243,7 +243,7 @@ enum Artwork {
 pub async fn images_lazy(
     title: &str,
     choices: &[(String, PathBuf)],
-    thumbnail: impl Fn(&Path) -> Option<PathBuf> + Send + 'static,
+    thumbnail: impl Fn(&Path) -> Option<PathBuf> + Send + Sync + 'static,
 ) -> Result<Option<usize>> {
     pick(
         title,
@@ -391,7 +391,7 @@ async fn pick(
         row.append(&label);
         item.set_child(Some(&row));
     });
-    let thumbnail = thumbnail.map(|load| Arc::new(Mutex::new(load)));
+    let thumbnail: Option<Arc<Thumbnail>> = thumbnail.map(Arc::from);
     let pending = Rc::new(RefCell::new(
         HashMap::<gtk::ListItem, gio::Cancellable>::new(),
     ));
@@ -411,28 +411,30 @@ async fn pick(
             match (artwork, &thumbnail) {
                 (Artwork::Icon(icon), _) => image.set_from_gicon(icon),
                 (Artwork::Preview(path), Some(load)) => {
-                    let load = load.clone();
-                    let path = path.clone();
+                    // One never-freed decoder thread caps full-size decodes; freeing a pool waits for them.
+                    static DECODER: OnceLock<Option<glib::ThreadPool>> = OnceLock::new();
                     image.clear();
-                    let image = image.downgrade();
                     let cancel = gio::Cancellable::new();
-                    pending.borrow_mut().insert(item.clone(), cancel.clone());
-                    glib::spawn_future_local(async move {
-                        let cancelled = cancel.clone();
-                        let result = gio::spawn_blocking(move || {
-                            if cancelled.is_cancelled() {
-                                return None;
-                            }
-                            // Cap concurrent decoding of full-sized source images.
-                            let load = load.lock().ok()?;
-                            if cancelled.is_cancelled() {
-                                return None;
-                            }
-                            gtk::gdk::Texture::from_filename(load(&path)?).ok()
+                    let (load, path, cancelled) = (load.clone(), path.clone(), cancel.clone());
+                    let Some(Ok(texture)) = DECODER
+                        .get_or_init(|| glib::ThreadPool::exclusive(1).ok())
+                        .as_ref()
+                        .map(|pool| {
+                            pool.push_future(move || {
+                                if cancelled.is_cancelled() {
+                                    return None;
+                                }
+                                gtk::gdk::Texture::from_filename(load(&path)?).ok()
+                            })
                         })
-                        .await;
-                        if !cancel.is_cancelled()
-                            && let (Some(image), Ok(Some(texture))) = (image.upgrade(), result)
+                    else {
+                        return;
+                    };
+                    pending.borrow_mut().insert(item.clone(), cancel.clone());
+                    let image = image.downgrade();
+                    glib::spawn_future_local(async move {
+                        if let (Ok(Some(texture)), false, Some(image)) =
+                            (texture.await, cancel.is_cancelled(), image.upgrade())
                         {
                             image.set_paintable(Some(&texture));
                         }
@@ -937,13 +939,19 @@ mod tests {
             }
             glib::timeout_add_local_once(std::time::Duration::from_secs(5), move || window.close());
         });
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let peak = Arc::new(AtomicUsize::new(0));
+        let (busy, most) = (AtomicUsize::new(0), peak.clone());
         let result = glib::MainContext::default()
-            .block_on(images_lazy("Wallpaper", &choices, |image| {
+            .block_on(images_lazy("Wallpaper", &choices, move |image| {
+                most.fetch_max(busy.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
                 std::thread::sleep(std::time::Duration::from_millis(2));
+                busy.fetch_sub(1, Ordering::SeqCst);
                 Some(image.to_owned())
             }))
             .unwrap();
         assert_eq!(result, Some(0));
+        assert_eq!(peak.load(Ordering::SeqCst), 1);
     }
 
     #[test]
