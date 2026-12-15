@@ -6,16 +6,13 @@ use std::{
     ffi::OsString,
     fs,
     io::{Read, Seek},
-    os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
-        unix::{
-            fs::MetadataExt,
-            process::{CommandExt, ExitStatusExt},
-        },
+    os::unix::{
+        fs::MetadataExt,
+        process::{CommandExt, ExitStatusExt},
     },
     path::Path,
     process::{Command, ExitStatus, Stdio},
-    ptr, thread,
+    thread,
     time::{Duration, Instant},
 };
 
@@ -24,27 +21,7 @@ const MENU_LOCK: &str = "hype-menu-toggle.lock";
 const MENU_WAIT: Duration = Duration::from_secs(1);
 
 fn terminate_named(name: &str) -> bool {
-    let mut signaled = false;
-    for pid in runtime::named_processes(name) {
-        // Recheck after opening the pidfd so PID reuse cannot signal another process.
-        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-        if fd < 0 {
-            continue;
-        }
-        let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
-        if runtime::matches_process(pid, name) {
-            signaled |= unsafe {
-                libc::syscall(
-                    libc::SYS_pidfd_send_signal,
-                    fd.as_raw_fd(),
-                    libc::SIGTERM,
-                    ptr::null::<libc::siginfo_t>(),
-                    0,
-                ) == 0
-            };
-        }
-    }
-    signaled
+    runtime::signal_matching(libc::SIGTERM, |pid| runtime::matches_process(pid, name))
 }
 
 fn exit_code(status: ExitStatus) -> i32 {
@@ -58,13 +35,7 @@ fn menu_started(pid: u32) -> Option<u64> {
     if proc.metadata().ok()?.uid() != runtime::uid() {
         return None;
     }
-    let stat = fs::read_to_string(proc.join("stat")).ok()?;
-    stat.rsplit_once(") ")?
-        .1
-        .split_whitespace()
-        .nth(19)?
-        .parse()
-        .ok()
+    runtime::start_time(pid)
 }
 
 fn tracked_menu(path: &Path) -> Option<(u32, u64)> {

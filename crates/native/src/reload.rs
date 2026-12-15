@@ -112,27 +112,8 @@ fn matches(target: Target, pid: i32) -> bool {
         })
 }
 
-fn pids(target: Target) -> Vec<i32> {
-    fs::read_dir("/proc")
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
-        .filter(|pid| matches(target, *pid))
-        .collect()
-}
-
-fn open(target: Target) -> Result<Vec<runtime::Process>> {
-    let mut processes = Vec::new();
-    for pid in pids(target) {
-        // Recheck after opening the pidfd so PID reuse cannot signal another process.
-        if let Some(process) = runtime::Process::open(pid as u32)?
-            && matches(target, pid)
-        {
-            processes.push(process);
-        }
-    }
-    Ok(processes)
+fn running(target: Target) -> bool {
+    runtime::pids().any(|pid| matches(target, pid))
 }
 
 fn exited(processes: &[runtime::Process]) -> bool {
@@ -142,7 +123,7 @@ fn exited(processes: &[runtime::Process]) -> bool {
 }
 
 fn stop(target: Target, signal: i32) -> Result<()> {
-    let processes = open(target)?;
+    let processes = runtime::processes(|pid| matches(target, pid))?;
     for process in &processes {
         process.signal(signal)?;
     }
@@ -231,7 +212,7 @@ async fn restart(name: &str) -> Result<bool> {
     let exe = env::current_exe()?;
     match name {
         "bar" => {
-            let old = open(Target::Name("waybar"))?;
+            let old = runtime::processes(|pid| matches(Target::Name("waybar"), pid))?;
             let mut start = Command::new(&exe)
                 .args(["start-waybar", "--restart"])
                 .stdin(Stdio::null())
@@ -255,10 +236,10 @@ async fn restart(name: &str) -> Result<bool> {
         "wallpaper" => {
             stop(Target::Name("awww-daemon"), libc::SIGTERM)?;
             wallpaper::run("wallpaper", &["init".into()]).await?;
-            Ok(!pids(Target::Name("awww-daemon")).is_empty() || !wallpaper::configured())
+            Ok(running(Target::Name("awww-daemon")) || !wallpaper::configured())
         }
         "notifications" => {
-            if pids(Target::Name("mako")).is_empty() {
+            if !running(Target::Name("mako")) {
                 let mako = Command::new("mako").stdin(Stdio::null()).spawn()?;
                 scope::adopt_in(mako.id(), "mako", scope::Slice::Session).await;
             } else if !Command::new("makoctl")
@@ -291,9 +272,7 @@ async fn restart(name: &str) -> Result<bool> {
             }
             helpers::start_tray_applets().await?;
             ready(deadline, async || {
-                Ok(applets
-                    .iter()
-                    .all(|applet| !pids(Target::Name(applet)).is_empty()))
+                Ok(applets.iter().all(|applet| running(Target::Name(applet))))
             })
             .await
         }
@@ -303,7 +282,7 @@ async fn restart(name: &str) -> Result<bool> {
                     .status
                     .success());
             }
-            if !pids(Target::Name("hypridle")).is_empty() {
+            if running(Target::Name("hypridle")) {
                 return Ok(true);
             }
             let mut start = Command::new(&exe)
@@ -311,7 +290,7 @@ async fn restart(name: &str) -> Result<bool> {
                 .stdin(Stdio::null())
                 .spawn()?;
             ready(deadline, async || {
-                if unit_active("hypridle.service") || !pids(Target::Name("hypridle")).is_empty() {
+                if unit_active("hypridle.service") || running(Target::Name("hypridle")) {
                     return Ok(true);
                 }
                 healthy(&mut start)?;
@@ -321,7 +300,7 @@ async fn restart(name: &str) -> Result<bool> {
         }
         "watchers" => watchers::restart().map(|()| true),
         "polkit" => {
-            if pids(Target::Exe(Path::new(POLKIT))).is_empty() {
+            if !running(Target::Exe(Path::new(POLKIT))) {
                 let agent = Command::new(POLKIT).stdin(Stdio::null()).spawn()?;
                 scope::adopt_in(agent.id(), "polkit-agent", scope::Slice::Session).await;
             }
