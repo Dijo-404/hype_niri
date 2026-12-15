@@ -248,8 +248,8 @@ binds {
     Alt+Shift+Up    { move-window-up; }
     Alt+Shift+Down  { move-window-down; }
 
-    Mod+T hotkey-overlay-title="Terminal: alacritty" { spawn "alacritty"; }
-    Mod+E { spawn "nautilus" "-w"; }
+    Mod+T repeat=false hotkey-overlay-title="Terminal: alacritty" { spawn "alacritty"; }
+    Mod+E repeat=false { spawn "nautilus" "-w"; }
     Mod+Shift+D repeat=false hotkey-overlay-title="Display Refresh Rate" { spawn "~/.config/scripts/hype-control" "monitor-refresh"; }
     Mod+U repeat=false { spawn "~/.config/scripts/hype-control" "open-drives"; }
     Mod+C repeat=false { spawn "~/.config/scripts/hype-control" "launch-default" "neovim"; }
@@ -278,16 +278,16 @@ binds {
     Mod+BracketRight { consume-or-expel-window-right; }
     Mod+Comma { consume-window-into-column; }
 
-    F10 allow-when-locked=true { spawn "~/.config/scripts/hype-status" "volume" "mute"; }
-    XF86AudioMute allow-when-locked=true { spawn "~/.config/scripts/hype-status" "volume" "mute"; }
+    F10 repeat=false allow-when-locked=true { spawn "~/.config/scripts/hype-status" "volume" "mute"; }
+    XF86AudioMute repeat=false allow-when-locked=true { spawn "~/.config/scripts/hype-status" "volume" "mute"; }
     F11 allow-when-locked=true { spawn "~/.config/scripts/hype-status" "volume" "down"; }
     F12 allow-when-locked=true { spawn "~/.config/scripts/hype-status" "volume" "up"; }
-    XF86AudioMicMute allow-when-locked=true { spawn "~/.config/scripts/hype-status" "mic" "mute"; }
+    XF86AudioMicMute repeat=false allow-when-locked=true { spawn "~/.config/scripts/hype-status" "mic" "mute"; }
     XF86AudioLowerVolume allow-when-locked=true { spawn "~/.config/scripts/hype-status" "volume" "down"; }
     XF86AudioRaiseVolume allow-when-locked=true { spawn "~/.config/scripts/hype-status" "volume" "up"; }
 
-    XF86AudioPlay allow-when-locked=true { spawn "~/.config/scripts/hype-status" "media" "play-pause"; }
-    XF86AudioPause allow-when-locked=true { spawn "~/.config/scripts/hype-status" "media" "play-pause"; }
+    XF86AudioPlay repeat=false allow-when-locked=true { spawn "~/.config/scripts/hype-status" "media" "play-pause"; }
+    XF86AudioPause repeat=false allow-when-locked=true { spawn "~/.config/scripts/hype-status" "media" "play-pause"; }
     XF86AudioNext allow-when-locked=true { spawn "~/.config/scripts/hype-status" "media" "next"; }
     XF86AudioPrev allow-when-locked=true { spawn "~/.config/scripts/hype-status" "media" "previous"; }
 
@@ -344,7 +344,7 @@ binds {
     Mod+Shift+Alt+Right { move-column-to-monitor-right; }
 
     Mod+Escape allow-inhibiting=false { toggle-keyboard-shortcuts-inhibit; }
-    XF86PowerOff allow-when-locked=true { spawn "~/.config/scripts/hype-control" "suspend-now"; }
-    XF86Sleep allow-when-locked=true { spawn "~/.config/scripts/hype-control" "suspend-now"; }
-    XF86Suspend allow-when-locked=true { spawn "~/.config/scripts/hype-control" "suspend-now"; }
+    XF86PowerOff repeat=false allow-when-locked=true { spawn "~/.config/scripts/hype-control" "suspend-now"; }
+    XF86Sleep repeat=false allow-when-locked=true { spawn "~/.config/scripts/hype-control" "suspend-now"; }
+    XF86Suspend repeat=false allow-when-locked=true { spawn "~/.config/scripts/hype-control" "suspend-now"; }
 }
