@@ -1,21 +1,8 @@
 polkit.addRule(function(action, subject) {
     if (!subject.isInGroup("wheel") || !subject.local || !subject.active) return;
 
-    var allow_unattended = [
-        "org.freedesktop.NetworkManager.network-control",
-        "org.freedesktop.NetworkManager.enable-disable-network",
-        "org.freedesktop.NetworkManager.enable-disable-wifi",
-        "org.freedesktop.NetworkManager.enable-disable-wwan",
-        "org.freedesktop.NetworkManager.wifi.scan",
-        "org.freedesktop.NetworkManager.wifi.share.open",
-        "org.freedesktop.NetworkManager.wifi.share.protected"
-    ];
-
-    if (allow_unattended.indexOf(action.id) !== -1) {
-        return polkit.Result.YES;
-    }
-
-    if (action.id.indexOf("org.freedesktop.NetworkManager.") === 0) {
+    // Runs before NetworkManager's packaged rule, which lets local wheel users edit system connections without a password.
+    if (action.id === "org.freedesktop.NetworkManager.settings.modify.system") {
         return polkit.Result.AUTH_ADMIN_KEEP;
     }
 });
