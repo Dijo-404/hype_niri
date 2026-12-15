@@ -27,6 +27,7 @@ BINARY = Path(
         / "debug/hype-control",
     )
 ).resolve()
+PREFIX = Path.home() / ".cache/hype-niri/notch-build-deps/usr"
 SYSTEMD = "org.freedesktop.systemd1"
 LOGIN = "org.freedesktop.login1"
 SYSTEMD_PATH = "/org/freedesktop/systemd1"
@@ -35,6 +36,7 @@ SESSION_PATH = LOGIN_PATH + "/session/test"
 UNIT_NAMES = {
     "warp-svc.service": SYSTEMD_PATH + "/unit/warp_2dsvc_2eservice",
     "tor.service": SYSTEMD_PATH + "/unit/tor_2eservice",
+    "stealth.service": SYSTEMD_PATH + "/unit/stealth_2eservice",
 }
 
 
@@ -66,74 +68,265 @@ def windows(node):
         yield from windows(child)
 
 
+def tool(name):
+    found = shutil.which(name) or PREFIX / "bin" / name
+    return str(found) if Path(found).is_file() else None
+
+
+def stop(process):
+    if process.poll() is None:
+        process.terminate()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+
+
 def start_bus(root, add_cleanup):
+    """Serve a bus with no activatable services, so tests never start host programs."""
+    config = root / "bus.conf"
+    config.write_text(
+        f"<busconfig><type>session</type><listen>unix:path={root / 'bus'}</listen>"
+        "<auth>EXTERNAL</auth><auth>ANONYMOUS</auth><allow_anonymous/>"
+        '<policy context="default"><allow send_destination="*"/>'
+        '<allow receive_sender="*"/><allow own="*"/></policy></busconfig>'
+    )
     daemon = subprocess.Popen(
         [
             "dbus-daemon",
-            "--session",
             "--nofork",
             "--nopidfile",
             "--print-address=1",
-            f"--address=unix:path={root / 'bus'}",
+            f"--config-file={config}",
         ],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
     )
 
-    def stop():
+    def stop_daemon():
         daemon.terminate()
         daemon.communicate(timeout=3)
 
-    add_cleanup(stop)
+    add_cleanup(stop_daemon)
     address = daemon.stdout.readline().strip()
     if not address:
         raise RuntimeError(daemon.stderr.read())
     return address
 
 
-class PrivateBus:
+def sandbox(root, *mounts):
+    return [
+        shutil.which("bwrap"),
+        "--die-with-parent",
+        "--unshare-pid",
+        "--unshare-net",
+        "--ro-bind",
+        "/",
+        "/",
+        "--bind",
+        str(root),
+        str(root),
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--tmpfs",
+        "/run",
+        *mounts,
+        "--",
+    ]
+
+
+def headless_sway(root, env, config, outputs, add_cleanup):
+    runtime = Path(env["XDG_RUNTIME_DIR"])
+    (root / "sway.conf").write_text(config)
+    env = {
+        key: value
+        for key, value in env.items()
+        if key not in ("SWAYSOCK", "WAYLAND_DISPLAY")
+    } | {
+        "WLR_BACKENDS": "headless",
+        "WLR_HEADLESS_OUTPUTS": str(outputs),
+        "WLR_RENDERER": "pixman",
+        "GDK_BACKEND": "wayland",
+        "GSK_RENDERER": "cairo",
+        "GTK_A11Y": "none",
+    }
+    libraries = os.pathsep.join(
+        filter(
+            None,
+            (
+                str(PREFIX / "lib") if (PREFIX / "lib").is_dir() else None,
+                env.get("LD_LIBRARY_PATH"),
+            ),
+        )
+    )
+    log = (root / "sway.log").open("w")
+    add_cleanup(log.close)
+    compositor = subprocess.Popen(
+        [tool("sway"), "--unsupported-gpu", "-c", str(root / "sway.conf")],
+        env=env | {"LD_LIBRARY_PATH": libraries},
+        stdout=log,
+        stderr=log,
+    )
+    add_cleanup(stop, compositor)
+    for _ in range(100):
+        sockets = list(runtime.glob("sway-ipc.*.sock"))
+        displays = [path for path in runtime.glob("wayland-*") if path.is_socket()]
+        if sockets and displays:
+            return env | {
+                "SWAYSOCK": str(sockets[0]),
+                "WAYLAND_DISPLAY": displays[0].name,
+            }
+        if compositor.poll() is not None:
+            break
+        time.sleep(0.05)
+    raise RuntimeError(
+        "Private compositor did not start\n" + (root / "sway.log").read_text()
+    )
+
+
+def interface_info(name, body):
+    return Gio.DBusNodeInfo.new_for_xml(
+        f'<node><interface name="{name}">{body}</interface></node>'
+    ).interfaces[0]
+
+
+class BusFixture:
+    """Serve D-Bus objects from a private GLib thread and fail the test on handler errors."""
+
     def __init__(self, root, add_cleanup):
         self.root = root
-        self.inhibitors = queue.Queue()
+        self.errors = []
+        self.connections = []
         self.address = start_bus(root, add_cleanup)
         self.ready = threading.Event()
-        self.error = None
-        self.thread = threading.Thread(target=self.serve, daemon=True)
+        self.thread = threading.Thread(target=self.run, daemon=True)
         self.thread.start()
         add_cleanup(self.close)
         if not self.ready.wait(5):
             raise RuntimeError("Private D-Bus fixture did not start")
-        if self.error:
-            raise self.error
+        if self.errors:
+            raise self.errors.pop()
+
+    def run(self):
+        self.context = GLib.MainContext.new()
+        self.context.push_thread_default()
+        try:
+            self.serve()
+            self.loop = GLib.MainLoop.new(self.context, False)
+            self.ready.set()
+            self.loop.run()
+            for connection in self.connections:
+                connection.close_sync()
+        except Exception as error:  # noqa: BLE001 - relay fixture thread failures to unittest.
+            self.errors.append(error)
+            self.ready.set()
+        finally:
+            self.context.pop_thread_default()
+
+    def connect(self):
+        connection = Gio.DBusConnection.new_for_address_sync(
+            self.address,
+            Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT
+            | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
+            None,
+            None,
+        )
+        self.connections.append(connection)
+        return connection
+
+    def name(self, method, name, connection=None):
+        reply = (connection or self.connections[0]).call_sync(
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            method,
+            GLib.Variant("(su)", (name, 0))
+            if method == "RequestName"
+            else GLib.Variant("(s)", (name,)),
+            None,
+            Gio.DBusCallFlags.NONE,
+            3000,
+            None,
+        )
+        if method == "RequestName":
+            assert reply.unpack() == (1,), reply
+        return reply
+
+    def export(self, path, info, connection=None):
+        (connection or self.connections[0]).register_object(
+            path,
+            info,
+            self.guard(self.method),
+            self.guard(self.get_property),
+            self.guard(self.set_property),
+        )
+
+    def guard(self, handler):
+        def guarded(*args):
+            try:
+                return handler(*args)
+            except Exception as error:
+                self.errors.append(error)
+                if not isinstance(args[-1], Gio.DBusMethodInvocation):
+                    raise
+                args[-1].return_dbus_error("org.example.Fixture.Error", str(error))
+                return None
+
+        return guarded
+
+    def method(self, *args):
+        raise AssertionError(f"Unexpected D-Bus call {args[3]}.{args[4]}")
+
+    def get_property(self, *args):
+        raise AssertionError(f"Unexpected D-Bus property read {args[3]}.{args[4]}")
+
+    def set_property(self, *args):
+        raise AssertionError(f"Unexpected D-Bus property write {args[3]}.{args[4]}")
+
+    def invoke(self, callback):
+        done = threading.Event()
+        result = []
+        errors = []
+
+        def call(_data):
+            try:
+                result.append(callback())
+            except Exception as error:  # noqa: BLE001 - relay fixture callback failures to unittest.
+                errors.append(error)
+            finally:
+                done.set()
+            return GLib.SOURCE_REMOVE
+
+        self.context.invoke_full(GLib.PRIORITY_DEFAULT, call, None)
+        if not done.wait(5):
+            raise RuntimeError("Private D-Bus fixture stopped responding")
+        if errors:
+            raise errors[0]
+        return result[0]
+
+    def close(self):
+        if hasattr(self, "loop"):
+            self.loop.quit()
+        self.thread.join(timeout=3)
+        if self.errors:
+            raise self.errors[0]
+
+
+class PrivateBus(BusFixture):
+    def __init__(self, root, add_cleanup):
+        self.inhibitors = queue.Queue()
+        self.jobs = 0
+        super().__init__(root, add_cleanup)
 
     def serve(self):
-        context = GLib.MainContext.new()
-        context.push_thread_default()
-        try:
-            conn = Gio.DBusConnection.new_for_address_sync(
-                self.address,
-                Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT
-                | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
-                None,
-                None,
-            )
-            for name in (SYSTEMD, LOGIN):
-                response = conn.call_sync(
-                    "org.freedesktop.DBus",
-                    "/org/freedesktop/DBus",
-                    "org.freedesktop.DBus",
-                    "RequestName",
-                    GLib.Variant("(su)", (name, 0)),
-                    None,
-                    Gio.DBusCallFlags.NONE,
-                    2000,
-                    None,
-                )
-                assert response.unpack() == (1,), response
-            self.register(
-                conn,
-                SYSTEMD_PATH,
+        self.connect()
+        self.export(
+            SYSTEMD_PATH,
+            interface_info(
                 SYSTEMD + ".Manager",
                 """
                 <method name="GetUnit">
@@ -144,18 +337,35 @@ class PrivateBus:
                     <arg type="s" direction="in"/>
                     <arg type="o" direction="out"/>
                 </method>
+                <method name="StartUnit">
+                    <arg type="s" direction="in"/>
+                    <arg type="s" direction="in"/>
+                    <arg type="o" direction="out"/>
+                </method>
+                <method name="StopUnit">
+                    <arg type="s" direction="in"/>
+                    <arg type="s" direction="in"/>
+                    <arg type="o" direction="out"/>
+                </method>
+                <method name="ResetFailedUnit"><arg type="s" direction="in"/></method>
+                <method name="Subscribe"/>
+                <signal name="JobRemoved">
+                    <arg type="u"/><arg type="o"/><arg type="s"/><arg type="s"/>
+                </signal>
                 """,
-            )
-            for path in UNIT_NAMES.values():
-                self.register(
-                    conn,
-                    path,
+            ),
+        )
+        for path in UNIT_NAMES.values():
+            self.export(
+                path,
+                interface_info(
                     SYSTEMD + ".Unit",
                     '<property name="ActiveState" type="s" access="read"/>',
-                )
-            self.register(
-                conn,
-                LOGIN_PATH,
+                ),
+            )
+        self.export(
+            LOGIN_PATH,
+            interface_info(
                 LOGIN + ".Manager",
                 """
                 <method name="GetSession">
@@ -174,90 +384,98 @@ class PrivateBus:
                 <method name="Reboot"><arg type="b" direction="in"/></method>
                 <method name="PowerOff"><arg type="b" direction="in"/></method>
                 """,
-            )
-            self.register(
-                conn,
-                SESSION_PATH,
+            ),
+        )
+        self.export(
+            SESSION_PATH,
+            interface_info(
                 LOGIN + ".Session",
                 '<property name="LockedHint" type="b" access="read"/>'
                 '<property name="Type" type="s" access="read"/>',
-            )
-            self.loop = GLib.MainLoop.new(context, False)
-            self.conn = conn
-            self.ready.set()
-            self.loop.run()
-            conn.close_sync()
-        except Exception as error:  # noqa: BLE001 - relay fixture thread failures to unittest.
-            self.error = error
-            self.ready.set()
-        finally:
-            context.pop_thread_default()
-
-    def register(self, conn, path, name, contents):
-        info = Gio.DBusNodeInfo.new_for_xml(
-            f'<node><interface name="{name}">{contents}</interface></node>'
+            ),
         )
-        conn.register_object(path, info.interfaces[0], self.method, self.property)
+        for name in (SYSTEMD, LOGIN):
+            self.name("RequestName", name)
 
     def method(self, _conn, _sender, _path, interface, method, args, invocation):
-        try:
-            if interface == SYSTEMD + ".Manager" and method in ("GetUnit", "LoadUnit"):
-                (name,) = args.unpack()
-                path = UNIT_NAMES.get(name)
-                if path is None or not (self.root / name).exists():
-                    invocation.return_dbus_error(
-                        SYSTEMD + ".NoSuchUnit", f"{name} is not loaded"
-                    )
-                    return
-                invocation.return_value(GLib.Variant("(o)", (path,)))
-            elif method == "GetSession":
-                assert args.unpack() == ("test-session",), args
-                if (self.root / "no-session").exists():
-                    invocation.return_dbus_error(
-                        LOGIN + ".NoSuchSession", "No session for this caller"
-                    )
-                    return
-                invocation.return_value(GLib.Variant("(o)", (SESSION_PATH,)))
-            elif method == "Inhibit":
-                what, _, _, mode = args.unpack()
-                assert (what, mode) in (("idle", "block"), ("sleep", "delay")), args
-                reader, writer = socket.socketpair()
-                with writer:
-                    fds = Gio.UnixFDList.new()
-                    handle = fds.append(writer.fileno())
-                    invocation.return_value_with_unix_fd_list(
-                        GLib.Variant("(h)", (handle,)), fds
-                    )
-                self.inhibitors.put((what, reader))
+        if method == "Subscribe":
+            invocation.return_value(None)
+        elif interface == SYSTEMD + ".Manager":
+            name = args.unpack()[0]
+            unit = self.root / name
+            if name not in UNIT_NAMES or not unit.exists():
+                invocation.return_dbus_error(
+                    SYSTEMD + ".NoSuchUnit", f"{name} is not loaded"
+                )
+            elif method in ("GetUnit", "LoadUnit"):
+                invocation.return_value(GLib.Variant("(o)", (UNIT_NAMES[name],)))
             else:
-                assert method in ("Suspend", "Reboot", "PowerOff"), method
-                if method == "Suspend":
-                    assert (self.root / "locked").exists()
-                else:
-                    assert not (self.root / "runtime/caffeine_state").exists()
-                with (self.root / "login-log").open("a") as log:
-                    log.write(json.dumps([method, args.unpack()]) + "\n")
-                invocation.return_value(None)
-        except Exception as error:  # noqa: BLE001 - relay D-Bus callback failures to unittest.
-            self.error = error
-            invocation.return_dbus_error("org.example.Fixture.Error", str(error))
+                with (self.root / "systemd-log").open("a") as log:
+                    log.write(json.dumps([method, name]) + "\n")
+                if method == "ResetFailedUnit":
+                    if unit.read_text() == "failed":
+                        unit.write_text("inactive")
+                    invocation.return_value(None)
+                    return
+                result = self.root / f"{name}.{method}"
+                unit.write_text(
+                    result.read_text()
+                    if result.exists()
+                    else "active"
+                    if method == "StartUnit"
+                    else "inactive"
+                )
+                self.jobs += 1
+                job = f"{SYSTEMD_PATH}/job/{self.jobs}"
+                invocation.return_value(GLib.Variant("(o)", (job,)))
+                self.connections[0].emit_signal(
+                    None,
+                    SYSTEMD_PATH,
+                    SYSTEMD + ".Manager",
+                    "JobRemoved",
+                    GLib.Variant("(uoss)", (self.jobs, job, name, "done")),
+                )
+        elif method == "GetSession":
+            assert args.unpack() == ("test-session",), args
+            if (self.root / "no-session").exists():
+                invocation.return_dbus_error(
+                    LOGIN + ".NoSuchSession", "No session for this caller"
+                )
+                return
+            invocation.return_value(GLib.Variant("(o)", (SESSION_PATH,)))
+        elif method == "Inhibit":
+            what, _, _, mode = args.unpack()
+            assert (what, mode) in (("idle", "block"), ("sleep", "delay")), args
+            reader, writer = socket.socketpair()
+            with writer:
+                fds = Gio.UnixFDList.new()
+                handle = fds.append(writer.fileno())
+                invocation.return_value_with_unix_fd_list(
+                    GLib.Variant("(h)", (handle,)), fds
+                )
+            self.inhibitors.put((what, reader))
+        else:
+            assert method in ("Suspend", "Reboot", "PowerOff"), method
+            if method == "Suspend":
+                assert (self.root / "locked").exists()
+            else:
+                assert not (self.root / "runtime/caffeine_state").exists()
+            with (self.root / "login-log").open("a") as log:
+                log.write(json.dumps([method, args.unpack()]) + "\n")
+            invocation.return_value(None)
 
-    def property(self, _conn, _sender, path, interface, name):
-        try:
-            if (interface, name) == (LOGIN + ".Session", "LockedHint"):
-                return GLib.Variant("b", (self.root / "locked").exists())
-            if (interface, name) == (LOGIN + ".Session", "Type"):
-                tty = (self.root / "tty-session").exists()
-                return GLib.Variant("s", "tty" if tty else "wayland")
-            assert (interface, name) == (SYSTEMD + ".Unit", "ActiveState")
-            unit = next(unit for unit, key in UNIT_NAMES.items() if key == path)
-            return GLib.Variant("s", (self.root / unit).read_text())
-        except Exception as error:
-            self.error = error
-            raise
+    def get_property(self, _conn, _sender, path, interface, name):
+        if (interface, name) == (LOGIN + ".Session", "LockedHint"):
+            return GLib.Variant("b", (self.root / "locked").exists())
+        if (interface, name) == (LOGIN + ".Session", "Type"):
+            tty = (self.root / "tty-session").exists()
+            return GLib.Variant("s", "tty" if tty else "wayland")
+        assert (interface, name) == (SYSTEMD + ".Unit", "ActiveState")
+        unit = next(unit for unit, key in UNIT_NAMES.items() if key == path)
+        return GLib.Variant("s", (self.root / unit).read_text())
 
     def prepare_for_sleep(self, sleeping):
-        self.conn.emit_signal(
+        self.connections[0].emit_signal(
             None,
             LOGIN_PATH,
             LOGIN + ".Manager",
@@ -266,12 +484,12 @@ class PrivateBus:
         )
 
     def close(self):
-        if hasattr(self, "loop"):
-            self.loop.quit()
-        self.thread.join(timeout=3)
-        while not self.inhibitors.empty():
-            _, reader = self.inhibitors.get_nowait()
-            reader.close()
+        try:
+            super().close()
+        finally:
+            while not self.inhibitors.empty():
+                _, reader = self.inhibitors.get_nowait()
+                reader.close()
 
 
 @unittest.skipUnless(
@@ -333,95 +551,34 @@ class RuntimeFixture(unittest.TestCase):
         self.environment.pop("GTK_THEME", None)
         self.environment.pop("WAYBAR_CONFIG", None)
         self.environment.pop("WAYLAND_SOCKET", None)
-        self.launch = [
-            shutil.which("bwrap"),
-            "--die-with-parent",
-            "--unshare-pid",
-            "--unshare-net",
-            "--ro-bind",
-            "/",
-            "/",
-            "--bind",
-            str(self.root),
-            str(self.root),
-            "--proc",
-            "/proc",
-            "--dev",
-            "/dev",
-            "--tmpfs",
-            "/run",
+        self.launch = sandbox(
+            self.root,
             "--ro-bind-try",
             str(self.root / "stealth"),
             "/run/stealth",
             "--ro-bind",
             str(self.bin),
             "/usr/local/bin",
-            "--",
-            "/usr/bin/bash",
-            "-euc",
-        ]
+        ) + ["/usr/bin/bash", "-euc"]
 
     def native_gui(self):
         """Use a private headless compositor; never connect test input to the desktop."""
         if hasattr(self, "gui_environment"):
             return self.gui_environment
-        prefix = Path.home() / ".cache/hype-niri/notch-build-deps/usr"
-        sway = shutil.which("sway") or str(prefix / "bin/sway")
-        swaymsg = shutil.which("swaymsg") or str(prefix / "bin/swaymsg")
-        wtype = shutil.which("wtype")
-        if not Path(sway).is_file() or not Path(swaymsg).is_file() or not wtype:
+        self.gui_swaymsg = tool("swaymsg")
+        self.gui_wtype = shutil.which("wtype")
+        if not tool("sway") or not self.gui_swaymsg or not self.gui_wtype:
             self.skipTest(
                 "Native GTK tests require headless Sway, swaymsg and test-only wtype"
             )
-        config = self.root / "sway.conf"
-        config.write_text(
-            "output HEADLESS-1 resolution 1280x800\ninput * xkb_layout us\n"
+        self.gui_environment = headless_sway(
+            self.root,
+            self.environment,
+            "output HEADLESS-1 resolution 1280x800\ninput * xkb_layout us\n",
+            1,
+            self.addCleanup,
         )
-        gui_env = self.environment | {
-            "WLR_BACKENDS": "headless",
-            "WLR_HEADLESS_OUTPUTS": "1",
-            "WLR_RENDERER": "pixman",
-            "GDK_BACKEND": "wayland",
-            "GSK_RENDERER": "cairo",
-            "GTK_A11Y": "none",
-            "LD_LIBRARY_PATH": os.pathsep.join(
-                filter(None, (str(prefix / "lib"), os.environ.get("LD_LIBRARY_PATH")))
-            ),
-        }
-        gui_env.pop("SWAYSOCK", None)
-        gui_env.pop("WAYLAND_DISPLAY", None)
-        log = (self.root / "sway.log").open("w")
-        self.addCleanup(log.close)
-        compositor = subprocess.Popen(
-            [sway, "--unsupported-gpu", "-c", str(config)],
-            env=gui_env,
-            stdout=log,
-            stderr=log,
-        )
-
-        def stop():
-            if compositor.poll() is None:
-                compositor.terminate()
-            compositor.wait(timeout=5)
-
-        self.addCleanup(stop)
-        for _ in range(100):
-            sockets = list(self.runtime.glob("sway-ipc.*.sock"))
-            displays = [
-                path for path in self.runtime.glob("wayland-*") if path.is_socket()
-            ]
-            if sockets and displays:
-                break
-            if compositor.poll() is not None:
-                self.fail((self.root / "sway.log").read_text())
-            time.sleep(0.03)
-        self.assertTrue(sockets and displays, "Private compositor did not start")
-        gui_env["SWAYSOCK"] = str(sockets[0])
-        gui_env["WAYLAND_DISPLAY"] = displays[0].name
-        self.gui_environment = gui_env
-        self.gui_swaymsg = swaymsg
-        self.gui_wtype = wtype
-        return gui_env
+        return self.gui_environment
 
     def gui_control(
         self, *args, keys=(), text=None, title=None, status=0, toggle=False
@@ -466,17 +623,15 @@ class RuntimeFixture(unittest.TestCase):
             subprocess.run(command, env=gui_env, check=True, timeout=3)
             return running.result(timeout=10)
 
-    def tearDown(self):
-        if hasattr(self, "bus"):
-            self.assertIsNone(self.bus.error)
-
     def mock(self, name, body):
         path = self.bin / name
         path.write_text("#!/usr/bin/bash\nset -eu\n" + body + "\n")
         path.chmod(0o755)
 
-    def set_unit(self, name, state):
+    def set_unit(self, name, state, **results):
         (self.root / name).write_text(state)
+        for method, result in results.items():
+            (self.root / f"{name}.{method}").write_text(result)
 
     def isolated(
         self, script, *args, extra_env=None, input_text=None, status=0, timeout=12
