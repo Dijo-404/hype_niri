@@ -424,24 +424,22 @@ impl Installer {
         }
         let mut staged = tempfile::NamedTempFile::new()?;
         staged.write_all(contents)?;
+        let source = staged
+            .path()
+            .to_str()
+            .ok_or_else(|| error("Invalid staging path"))?;
+        let destination = destination
+            .to_str()
+            .ok_or_else(|| error("Invalid destination"))?;
+        let replacement = format!("{destination}.hype-new");
         // install unlinks and recreates the target; a synced rename never leaves it empty.
+        let mode = format!("{mode:o}");
         self.command(
             "sudo",
-            &[
-                "sh",
-                "-c",
-                r#"install -Dm "$1" -- "$2" "$3.hype-new" && sync -- "$3.hype-new" && mv -f -- "$3.hype-new" "$3""#,
-                "sh",
-                &format!("{mode:o}"),
-                staged
-                    .path()
-                    .to_str()
-                    .ok_or_else(|| error("Invalid staging path"))?,
-                destination
-                    .to_str()
-                    .ok_or_else(|| error("Invalid destination"))?,
-            ],
-        )
+            &["install", "-Dm", &mode, "--", source, &replacement],
+        )?;
+        self.command("sudo", &["sync", "--", &replacement])?;
+        self.command("sudo", &["mv", "-f", "--", &replacement, destination])
     }
 }
 
@@ -576,13 +574,14 @@ mod tests {
     }
     #[test]
     fn system_write_replaces_the_file_in_one_step() {
-        struct WithoutSudo;
+        struct WithoutSudo(std::rc::Rc<std::cell::RefCell<Vec<String>>>);
         impl Runner for WithoutSudo {
             fn output(&self, _: &str, _: &[&str]) -> Result<CommandOutput> {
                 unreachable!()
             }
             fn run(&self, program: &str, args: &[&str]) -> Result<()> {
                 assert_eq!(program, "sudo");
+                self.0.borrow_mut().push(args.join(" "));
                 ProcessRunner.run(args[0], &args[1..])
             }
             fn confirm(&self, _: &str) -> Result<bool> {
@@ -596,6 +595,7 @@ mod tests {
             }
         }
         use std::os::unix::fs::PermissionsExt;
+        let calls = std::rc::Rc::default();
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("etc/new.conf");
         let installer = Installer {
@@ -603,7 +603,7 @@ mod tests {
             home: PathBuf::new(),
             root: PathBuf::from("/"),
             backup: None,
-            runner: Box::new(WithoutSudo),
+            runner: Box::new(WithoutSudo(std::rc::Rc::clone(&calls))),
             optional_groups: None,
             build_dir: None,
             nvidia: None,
@@ -613,6 +613,16 @@ mod tests {
                 .write_system(target.to_str().unwrap(), contents.as_bytes(), 0o640)
                 .unwrap();
         }
+        let target_name = target.to_str().unwrap();
+        let calls = calls.borrow();
+        assert_eq!(calls.len(), 6);
+        assert!(calls[3].starts_with("install -Dm 640 -- "));
+        assert!(calls[3].ends_with(&format!(" {target_name}.hype-new")));
+        assert_eq!(calls[4], format!("sync -- {target_name}.hype-new"));
+        assert_eq!(
+            calls[5],
+            format!("mv -f -- {target_name}.hype-new {target_name}")
+        );
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "new\n");
         let mode = std::fs::metadata(&target).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o640);
