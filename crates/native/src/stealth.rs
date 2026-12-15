@@ -3,20 +3,18 @@ use crate::{
     network::{self, Manager, ObjectPath, Settings},
     runtime,
 };
-use gtk::{glib, prelude::*};
+use gtk::{gio, glib, prelude::*};
 use std::{
-    cell::Cell,
     collections::HashMap,
-    ffi::{CStr, CString, c_char, c_void},
+    ffi::{CStr, CString, OsStr, c_char, c_void},
     fs::{self, File, OpenOptions},
     io::{Read, Write},
-    net::{IpAddr, Ipv4Addr},
+    net::IpAddr,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Path, PathBuf},
-    rc::Rc,
     time::{Duration, Instant},
 };
 
@@ -586,6 +584,46 @@ fn verified_ip(text: &str) -> Result<String> {
     }
     Ok(ip.into())
 }
+async fn tor_check(url: &str, interrupted: &gio::Cancellable) -> Result<String> {
+    let curl = gio::Subprocess::newv(
+        &[
+            "curl",
+            "-q",
+            "--silent",
+            "--show-error",
+            "--fail",
+            "--ipv4",
+            "--noproxy",
+            "*",
+            "--proto",
+            "=https",
+            "--connect-timeout",
+            "8",
+            "--max-time",
+            "15",
+            "--max-filesize",
+            "65536",
+            url,
+        ]
+        .map(OsStr::new),
+        gio::SubprocessFlags::STDOUT_PIPE | gio::SubprocessFlags::STDERR_PIPE,
+    )?;
+    let (send, receive) = futures_channel::oneshot::channel();
+    curl.communicate_utf8_async(None, Some(interrupted), move |output| {
+        let _ = send.send(output);
+    });
+    let (stdout, stderr) = match receive.await? {
+        Ok(output) => output,
+        Err(error) => {
+            curl.force_exit();
+            return Err(error.into());
+        }
+    };
+    if !curl.is_successful() {
+        return Err(err(stderr.unwrap_or_default().trim().to_owned()));
+    }
+    verified_ip(&stdout.unwrap_or_default())
+}
 fn mac_policy(settings: &Settings) -> Result<String> {
     let Some(wifi) = settings.get(WIFI) else {
         return Err(err("Saved profile is not Wi-Fi"));
@@ -668,14 +706,14 @@ trait Platform {
     async fn unit_state(&mut self, unit: &str) -> Result<String>;
     async fn unit_change(&mut self, unit: &str, start: bool) -> Result<()>;
     async fn listeners(&mut self) -> Result<bool>;
-    async fn verify(&mut self, attempts: u32) -> Result<String>;
+    async fn verify(&mut self, patience: Duration) -> Result<String>;
 }
 
 struct Native {
     manager: Manager,
     nft: Nft,
     paths: Paths,
-    interrupted: Rc<Cell<bool>>,
+    interrupted: gio::Cancellable,
 }
 impl Native {
     async fn profile(&self, uuid: &str) -> Result<ObjectPath> {
@@ -749,7 +787,7 @@ impl Native {
 }
 impl Platform for Native {
     fn interrupted(&self) -> bool {
-        self.interrupted.get()
+        self.interrupted.is_cancelled()
     }
     async fn firewall(&mut self) -> Result<bool> {
         self.nft.present()
@@ -931,7 +969,7 @@ impl Platform for Native {
             if matches!(check, Ok(true)) {
                 return Ok(());
             }
-            if self.interrupted.get() {
+            if self.interrupted.is_cancelled() {
                 return Err(err("Stealth change interrupted"));
             }
             glib::timeout_future(Duration::from_secs(1)).await;
@@ -1030,38 +1068,24 @@ impl Platform for Native {
     async fn listeners(&mut self) -> Result<bool> {
         tor_listeners()
     }
-    async fn verify(&mut self, attempts: u32) -> Result<String> {
-        let client = reqwest::blocking::Client::builder()
-            .no_proxy()
-            .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
-            .connect_timeout(Duration::from_secs(8))
-            .timeout(Duration::from_secs(15))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
-        for attempt in 0..attempts {
-            if self.interrupted.get() {
+    async fn verify(&mut self, patience: Duration) -> Result<String> {
+        let deadline = Instant::now() + patience;
+        loop {
+            let result = tor_check(CHECK_URL, &self.interrupted).await;
+            if self.interrupted.is_cancelled() {
                 return Err(err("Stealth change interrupted"));
             }
-            let result = (|| {
-                let response = client.get(CHECK_URL).send()?.error_for_status()?;
-                let mut text = String::new();
-                response.take(65537).read_to_string(&mut text)?;
-                if text.len() > 65536 {
-                    return Err(err("Tor verification response is too large"));
-                }
-                verified_ip(&text)
-            })();
             match result {
                 Ok(ip) => return Ok(ip),
                 Err(error) => self
                     .paths
                     .log(&format!("Transparent Tor check failed: {error}")),
             }
-            if attempt + 1 < attempts {
-                glib::timeout_future(Duration::from_secs(2)).await;
+            if Instant::now() >= deadline {
+                return Err(err("A regular TCP request was not verified through Tor"));
             }
+            glib::timeout_future(Duration::from_secs(2)).await;
         }
-        Err(err("A regular TCP request was not verified through Tor"))
     }
 }
 
@@ -1147,7 +1171,8 @@ impl<P: Platform> Engine<P> {
             self.checkpoint()?;
             if self.platform.unit_state("tor.service").await?!="active"{return Err(err("Tor service is inactive"))}
             if !self.platform.listeners().await?{return Err(err("Tor transparent TCP and DNS listeners are missing"))}
-            let ip=self.platform.verify(3).await?;self.checkpoint()?;
+            // A cold Tor bootstrap needs time, but rollback must still fit in TimeoutStartSec=4min.
+            let ip=self.platform.verify(Duration::from_secs(90)).await?;self.checkpoint()?;
             self.paths.log(&format!("Stealth active: {} {} MAC {mac}; Tor exit {ip}.",state.link.name(),state.interface));
             self.paths.log("Host IPv4 TCP and DNS use Tor; IPv6, other UDP, ICMP, and forwarded traffic are blocked.");
             runtime::atomic_write(&self.paths.active(),b"")?;fs::set_permissions(self.paths.active(),fs::Permissions::from_mode(0o644))?;
@@ -1328,7 +1353,7 @@ impl<P: Platform> Engine<P> {
                 healthy = false;
             }
             if tor == "active" && self.platform.listeners().await? {
-                match self.platform.verify(1).await {
+                match self.platform.verify(Duration::ZERO).await {
                     Ok(ip) => println!("Transparent Tor check: verified ({ip})"),
                     Err(_) => {
                         println!("Transparent Tor check: FAILED; traffic remains blocked");
@@ -1421,12 +1446,12 @@ pub async fn run(args: &[String]) -> Result<()> {
     } else {
         None
     };
-    let interrupted = Rc::new(Cell::new(false));
+    let interrupted = gio::Cancellable::new();
     let mut signals = Vec::new();
     for signal in [libc::SIGTERM, libc::SIGINT] {
         let interrupted = interrupted.clone();
         signals.push(glib_unix::unix_signal_add_local(signal, move || {
-            interrupted.set(true);
+            interrupted.cancel();
             glib::ControlFlow::Continue
         }));
     }
@@ -1578,8 +1603,11 @@ mod tests {
     }
     #[test]
     fn saved_profile_restoration_needs_no_secret_agent_and_resets_policy_after_failure() {
-        use gtk::gio;
-        use std::{cell::RefCell, os::unix::net::UnixStream};
+        use std::{
+            cell::{Cell, RefCell},
+            os::unix::net::UnixStream,
+            rc::Rc,
+        };
         run(async {
             let (server_socket, client_socket) = UnixStream::pair().unwrap();
             let server_stream = gio::Socket::from_fd(server_socket.into())
@@ -1792,6 +1820,29 @@ mod tests {
         }
     }
     #[test]
+    fn tor_check_stops_when_interrupted() {
+        run(async {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!(
+                "https://127.0.0.1:{}/",
+                listener.local_addr().unwrap().port()
+            );
+            let interrupted = gio::Cancellable::new();
+            let cancel = interrupted.clone();
+            glib::spawn_future_local(async move {
+                glib::timeout_future(Duration::from_millis(300)).await;
+                cancel.cancel();
+            });
+            let started = Instant::now();
+            assert!(tor_check(&url, &interrupted).await.is_err());
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed >= Duration::from_millis(300) && elapsed < Duration::from_secs(5),
+                "{elapsed:?}"
+            );
+        });
+    }
+    #[test]
     fn route_parser_checks_lengths_and_extracts_native_oif() {
         let mut bytes = vec![0_u8; 36];
         bytes[..4].copy_from_slice(&36_u32.to_ne_bytes());
@@ -1952,7 +2003,7 @@ mod tests {
         async fn listeners(&mut self) -> Result<bool> {
             Ok(self.tor)
         }
-        async fn verify(&mut self, _: u32) -> Result<String> {
+        async fn verify(&mut self, _: Duration) -> Result<String> {
             self.event("verify")?;
             Ok("203.0.113.10".into())
         }
