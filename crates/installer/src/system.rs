@@ -88,6 +88,7 @@ const OOM_PROPERTIES: &[(&str, &str)] = &[
     ("MemoryAccounting", "yes"),
     ("ManagedOOMMemoryPressure", "kill"),
     ("ManagedOOMSwap", "kill"),
+    // 40% of 2^32, the fixed-point form systemctl show prints for the drop-in's percentage.
     ("ManagedOOMMemoryPressureLimit", "1717986918"),
     ("ManagedOOMMemoryPressureDurationUSec", "10s"),
 ];
@@ -367,12 +368,8 @@ impl Installer {
         if self.succeeded("systemctl", &["is-enabled", "--quiet", "docker.service"]) {
             if self.succeeded("systemctl", &["is-active", "--quiet", "docker.service"]) {
                 let containers = self.checked_output(
-                    "env",
+                    "sudo",
                     &[
-                        "-u",
-                        "DOCKER_HOST",
-                        "-u",
-                        "DOCKER_CONTEXT",
                         "docker",
                         "--host",
                         "unix:///run/docker.sock",
@@ -483,7 +480,12 @@ impl Installer {
         self.note(format_args!(
             "systemd-oomd enabled and running. Monitored groups:"
         ));
-        self.command("oomctl", &["--no-pager"])
+        if let Err(cause) = self.command("oomctl", &["--no-pager"]) {
+            self.warn(format_args!(
+                "Warning: could not list the monitored groups: {cause}"
+            ));
+        }
+        Ok(())
     }
 
     fn privileged(&self, program: &str, args: &[&str]) -> Result<()> {
@@ -1345,7 +1347,7 @@ impl Installer {
             ]
             .into_iter()
             .filter(|(group, _)| self.selected(group))
-            .map(|(_, unit)| (unit, self.optional_groups.is_some())),
+            .map(|(_, unit)| (unit, true)),
         ) {
             all_ok &= self.validate_unit(unit, false, required, true);
         }
@@ -1477,11 +1479,11 @@ impl Installer {
             "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/session.slice/niri.service/cgroup.procs"
         ));
         if let Ok(procs) = fs::read_to_string(procs)
-            && procs.lines().count() > 5
+            && let count = procs.lines().count()
+            && count > 5
         {
             self.warn(format_args!(
-                "Warning: niri.service holds {} processes, and systemd-oomd never closes them. Find the launcher that skips app scopes.",
-                procs.lines().count()
+                "Warning: niri.service holds {count} processes, and systemd-oomd never closes them. Find the launcher that skips app scopes."
             ));
         }
     }
@@ -2068,5 +2070,29 @@ mod lock_tests {
         drop(lock);
         assert!(lock_stealth(&path, true, "busy").is_ok());
         drop(inherited);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn oom_limit_matches_the_shipped_drop_in_percentage() {
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let drop_in = fs::read_to_string(repository.join(OOM_FILES[0].0)).unwrap();
+        let percent: u64 = drop_in
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("ManagedOOMMemoryPressureLimit=")?
+                    .strip_suffix('%')?
+                    .parse()
+                    .ok()
+            })
+            .unwrap();
+        let (_, limit) = OOM_PROPERTIES
+            .iter()
+            .find(|(name, _)| *name == "ManagedOOMMemoryPressureLimit")
+            .unwrap();
+        assert_eq!(*limit, (percent * (1 << 32) / 100).to_string());
     }
 }

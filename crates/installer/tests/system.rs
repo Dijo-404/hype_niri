@@ -529,7 +529,7 @@ fn docker_retains_daemon_when_containers_are_running_or_cannot_be_inspected() {
         f.prepare_system();
         f.override_call("systemctl is-enabled --quiet docker.service", &[(0, "")]);
         f.override_call(
-            "env -u DOCKER_HOST -u DOCKER_CONTEXT docker --host unix:///run/docker.sock ps --quiet",
+            "sudo docker --host unix:///run/docker.sock ps --quiet",
             &[output],
         );
         f.installer.setup_system().unwrap();
@@ -578,7 +578,13 @@ fn oomd_setup_moves_the_policy_to_app_slice_and_reloads_the_user_manager() {
         "[Service]\nManagedOOMSwap=kill\n",
     );
     f.override_call("systemctl --user show-environment", &[(0, "")]);
+    f.override_call("oomctl --no-pager", &[(1, "")]);
     f.installer.setup_oomd().unwrap();
+    assert!(
+        f.messages()
+            .iter()
+            .any(|line| line.contains("could not list the monitored groups"))
+    );
     for (source, destination) in OOM_FILES {
         assert_eq!(
             fs::read(f.installer.system(destination)).unwrap(),
