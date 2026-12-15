@@ -486,7 +486,7 @@ hype update
 
 Before it opens, `hype` pulls `~/hype-niri/source` and rebuilds itself, so every run uses the latest installer.
 
-Installations made before the repository layout change must refresh the `hype` command once before a desktop update. Run `curl -fsSL https://raw.githubusercontent.com/Dijo-404/hype_niri/main/install.sh | bash -s -- --setup-cli`, then `hype update`. Existing Hype launchers keep working. Package-only updates are not affected.
+Installations made before the repository layout change must refresh the `hype` command once before a desktop update. Run `curl -fsSL https://raw.githubusercontent.com/Dijo-404/hype_niri/main/install.sh | bash -s -- --setup-cli`, then `hype update`. Existing Hype launchers keep working. Package-only updates are not affected. Release v1.3.0 removes the shell-era compatibility shims: the `*.sh` script links and their command names, the `auto-power-profile.sh` transition script, the wlogout exit in the power menu, the old Caffeine holder scan, the swayidle and `wl-paste` watcher hand-off and the cliphist history import.
 
 Choose **Update packages only** for a full Arch and AUR upgrade. Press Enter to review and Enter to start. Enter your sudo password in the popup; `pacman` and `yay` then run in the installer window with their default answers.
 

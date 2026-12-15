@@ -77,7 +77,7 @@ Hype uses Pacman for Arch packages and Yay for AUR packages. Install and update 
 
 Package managers, Cargo, Git, sudo/Polkit elevation, authoritative configuration validators and infrastructure applications remain separate programs. The installer still uses tools such as systemctl, gsettings/dconf, nmcli, UFW and optional vendor CLIs during setup. WARP still uses its vendor `warp-cli`; a private daemon protocol was not introduced. The advanced network editor, file manager, locker and wallpaper daemon keep their existing application responsibilities.
 
-The `hype-flow` group builds a pinned upstream revision and uses Hype Flow's setup command to validate and publish its Niri shortcuts and background startup entry. Rust startup commands export the session environment before starting Hypridle. The generic `menu-toggle` command remains for custom and legacy callers. Default menus use native GTK dialogs.
+The `hype-flow` group builds a pinned upstream revision and uses Hype Flow's setup command to validate and publish its Niri shortcuts and background startup entry. `hype-control start-idle` exports the session environment once, for systemd and D-Bus activation, then starts the Hype watchers and Hypridle. The generic `menu-toggle` command remains for custom and legacy callers. Default menus use native GTK dialogs.
 
 Waybar, its volume and microphone clicks, the clipboard and power profile services and the volume, brightness and media keys run the headless `hype-status` binary, which loads no GTK widget code. Hotspot follows NetworkManager events. Temperature keeps the existing sensor selection and samples every five seconds, emitting only changes.
 

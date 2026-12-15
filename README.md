@@ -149,7 +149,7 @@ See the [full keybinding reference](docs/keys.md).
 
 **Use the notch.** Hover over the pill below Waybar for a compact view and move within it to open the controls. Press `Super+N` to pin the drawer and focus search. You can also open controls from the grid button in the file shelf. Press `Esc` to close it. The drawer includes media controls, volume and brightness sliders, a 25-minute focus timer with a five-minute break, and a stopwatch. With Hype Flow installed, it also shows dictation status and controls. The speech worker loads on first use and unloads after 10 idle minutes by default.
 
-**Hold files in the notch.** Hover over the notch and press `Ctrl+V` to paste a screenshot, or drag local files onto the pill. Either action opens the file shelf. Use the folder button beside search to reopen the shelf when it contains files. Drag one item, or drag the grip button to copy them all to another app. Use the **×** on a tile to remove its cached copy, or the trash button to clear the shelf. Copies in `~/.cache/hype-niri/notch-shelf/` expire after 10 minutes. When the notch restarts after a desktop reload or a crash, it restores copies that have not expired and clears the rest. Quitting the notch clears the shelf.
+**Hold files in the notch.** Hover over the notch and press `Ctrl+V` to paste a screenshot, or drag local files onto the pill. Either action opens the file shelf. Use the folder button beside search to reopen the shelf when it contains files. Drag one item, or drag the grip button to copy them all to another app. Use the **×** on a tile to remove its cached copy, or the trash button to clear the shelf. Files over 64 MiB are not copied. On the same filesystem as `~/.cache`, the shelf keeps a clone or a hard link, which stays when you delete the original. From another filesystem, such as a USB drive, the shelf keeps a link to the original, so the original must stay in place. Removing an item never changes the original. Copies in `~/.cache/hype-niri/notch-shelf/` expire after 10 minutes. When the notch restarts after a desktop reload or a crash, it restores copies that have not expired and clears the rest. Quitting the notch clears the shelf.
 
 **Reload the desktop.** Press `Super+Alt+R` to restart Waybar, the notch, the wallpaper daemon, tray applets and the Hype watchers, for example after one of them crashes. Mako reloads its configuration, hypridle restarts when it runs as a service, and a missing Mako, hypridle or Polkit agent starts again. A short splash on each display shows each part as it comes back, then fades out. Niri also reloads its configuration. Your windows stay open, a running focus timer or stopwatch keeps counting, and files on the notch shelf stay. If a part does not come back within 10 seconds, a notification names it.
 
@@ -173,18 +173,18 @@ output "DP-1" {
 
 ### Environment variables
 
-| Variable                            | Effect                                                                                                                                   |
-| :---------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------- |
-| `WALLPAPER_DIR`                     | Override the wallpaper directory used by the desktop controls.                                                                           |
-| `WAYBAR_CONFIG`                     | Override the config path used by `hype-control start-waybar`.                                                                            |
-| `XDG_STATE_HOME`                    | Override the state root used for clipboard history and the saved wallpaper.                                                              |
-| `HYPE_CONTROL_BINARY`               | Select the `hype-control` binary used by Python runtime tests.                                                                           |
-| `HYPE_INSTALL_BINARY`               | Select the `hype-install` binary used by the installer TUI tests.                                                                        |
-| `CARGO_TARGET_DIR`                  | The Python suites look for debug binaries in this Cargo build directory, `target/` by default.                                           |
-| `HYPE_GUI_CASE`                     | Run only the `tests/gui.py` checks whose name contains this text.                                                                        |
-| `HYPE_NOTCH_SCREENSHOT`             | Save a PNG of the notch from the GUI parity check to this path.                                                                          |
-| `HWMON_ROOT`, `THERMAL_ROOT`        | Read temperature sensors from these directories instead of `/sys/class/hwmon` and `/sys/class/thermal`, as the native tests do.          |
-| `HYPE_TUI_PREVIEW`, `HYPE_TUI_SIZE` | Write ANSI previews of each installer page to this directory with the ignored `render_pages` test, at `WIDTHxHEIGHT` (default `100x30`). |
+| Variable                            | Effect                                                                                                                                                               |
+| :---------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `WALLPAPER_DIR`                     | Override the wallpaper directory used by the desktop controls.                                                                                                       |
+| `WAYBAR_CONFIG`                     | Override the config path used by `hype-control start-waybar`.                                                                                                        |
+| `XDG_STATE_HOME`                    | Override the state root used for clipboard history and the saved wallpaper.                                                                                          |
+| `HYPE_CONTROL_BINARY`               | Select the `hype-control` binary used by Python runtime tests.                                                                                                       |
+| `HYPE_INSTALL_BINARY`               | Select the `hype-install` binary used by the installer TUI tests.                                                                                                    |
+| `CARGO_TARGET_DIR`                  | The Python suites and `tests/nvidia-sim.sh` look for debug binaries in this Cargo build directory, `target/` by default.                                             |
+| `HYPE_GUI_CASE`                     | Run only the `tests/gui.py` checks whose name contains this text.                                                                                                    |
+| `HYPE_NOTCH_SCREENSHOT`             | Save a PNG of the notch from the GUI parity check to this path.                                                                                                      |
+| `HWMON_ROOT`, `THERMAL_ROOT`        | Read temperature sensors from these directories instead of `/sys/class/hwmon` and `/sys/class/thermal`, as the native tests do.                                      |
+| `HYPE_TUI_PREVIEW`, `HYPE_TUI_SIZE` | Write ANSI previews of each installer page to this directory when `cargo test -p hype-install every_page_shows_its_text` runs, at `WIDTHxHEIGHT` (default `100x30`). |
 
 ### Files it creates
 
