@@ -1,10 +1,8 @@
-use crate::pulse::Pulse;
 use gtk::{gio, glib, prelude::*};
+use hype_desktop::controls::{backlight, pulse::Pulse};
 use libpulse_binding::volume::Volume;
 use std::{
     cell::RefCell,
-    io::{BufRead, BufReader, Read, Write},
-    os::unix::net::UnixStream,
     path::Path,
     rc::Rc,
     sync::mpsc,
@@ -15,61 +13,8 @@ pub type Result<T> = std::result::Result<T, String>;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Backlight {
-    pub light: crate::backlight::Backlight,
+    pub light: backlight::Backlight,
     pub percent: f64,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-    #[test]
-    fn backlight_ignores_missing_zero_and_malformed_devices() {
-        let root = std::env::temp_dir().join(format!("hype-backlight-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        for (name, maximum, current) in [
-            ("bad", "0", "10"),
-            ("panel", "400", "208"),
-            ("broken", "x", "3"),
-        ] {
-            fs::create_dir_all(root.join(name)).unwrap();
-            fs::write(root.join(name).join("max_brightness"), maximum).unwrap();
-            fs::write(root.join(name).join("brightness"), current).unwrap();
-        }
-        let light = read_backlight(&root).unwrap();
-        assert_eq!(light.light.name, "panel");
-        assert_eq!(light.percent, 52.0);
-        assert_eq!(brightness_value(0.0, 400), 4);
-        assert_eq!(brightness_value(52.0, 400), 208);
-        assert_eq!(brightness_value(200.0, 400), 400);
-        fs::remove_dir_all(root).unwrap();
-    }
-    #[test]
-    fn niri_reply_uses_output_name_and_rejects_error() {
-        assert_eq!(
-            output_name(r#"{"Ok":{"FocusedOutput":{"name":"eDP-1","logical":{"x":0,"y":0}}}}"#)
-                .unwrap(),
-            Some("eDP-1".into())
-        );
-        assert_eq!(
-            output_name(r#"{"Ok":{"FocusedOutput":null}}"#).unwrap(),
-            None
-        );
-        assert!(output_name(r#"{"Err":"unavailable"}"#).is_err());
-        assert!(output_name("garbage").is_err());
-    }
-
-    #[test]
-    fn audio_worker_disconnect_resolves_request_and_clears_sender() {
-        let (sender, requests) = mpsc::channel();
-        drop(requests);
-        let audio = Audio(Rc::new(RefCell::new(Some(sender))));
-        assert_eq!(
-            glib::MainContext::new().block_on(audio.volume(None)),
-            Err("Audio worker stopped".into())
-        );
-        assert!(audio.0.borrow().is_none());
-    }
 }
 
 pub fn brightness_value(percent: f64, maximum: u32) -> u32 {
@@ -77,52 +22,15 @@ pub fn brightness_value(percent: f64, maximum: u32) -> u32 {
         .clamp(1, maximum.max(1))
 }
 pub fn read_backlight(root: &Path) -> Result<Backlight> {
-    let light = crate::backlight::find(root).ok_or("No backlight device")?;
+    let light = backlight::find(root).ok_or("No backlight device")?;
     let percent = (f64::from(light.current) * 100.0 / f64::from(light.maximum)).clamp(1.0, 100.0);
     Ok(Backlight { light, percent })
 }
 pub async fn set_brightness(device: &Backlight, percent: f64) -> Result<()> {
     let value = brightness_value(percent, device.light.maximum);
-    crate::backlight::write(&device.light, value)
+    backlight::write(&device.light, value)
         .await
         .map_err(|e| e.to_string())
-}
-pub fn output_name(reply: &str) -> Result<Option<String>> {
-    let data: serde_json::Value = serde_json::from_str(reply).map_err(|e| e.to_string())?;
-    if let Some(error) = data.get("Err") {
-        return Err(error.to_string());
-    }
-    let output = data
-        .get("Ok")
-        .and_then(|v| v.get("FocusedOutput"))
-        .ok_or("Invalid Niri reply")?;
-    if output.is_null() {
-        return Ok(None);
-    }
-    output
-        .get("name")
-        .and_then(|v| v.as_str())
-        .map(|name| Some(name.into()))
-        .ok_or_else(|| "Missing output name".into())
-}
-pub fn focused_output() -> Result<Option<String>> {
-    let socket = std::env::var_os("NIRI_SOCKET").ok_or("NIRI_SOCKET is unset")?;
-    let mut socket = UnixStream::connect(socket).map_err(|e| e.to_string())?;
-    socket
-        .set_read_timeout(Some(Duration::from_millis(500)))
-        .map_err(|e| e.to_string())?;
-    socket
-        .set_write_timeout(Some(Duration::from_millis(500)))
-        .map_err(|e| e.to_string())?;
-    socket
-        .write_all(b"\"FocusedOutput\"\n")
-        .map_err(|e| e.to_string())?;
-    let mut reply = String::new();
-    BufReader::new(socket)
-        .take(65536)
-        .read_line(&mut reply)
-        .map_err(|e| e.to_string())?;
-    output_name(&reply)
 }
 const WEATHER_URL: &str = "https://wttr.in/?format=%C|%t|%f|%h|%l";
 
@@ -151,11 +59,11 @@ pub struct Audio(Rc<RefCell<Option<mpsc::Sender<VolumeRequest>>>>);
 
 struct VolumeRequest {
     set: Option<f64>,
-    reply: Option<gio::GioFutureResult<Result<f64>>>,
+    reply: Option<gio::GioFutureResult<Result<(f64, bool)>>>,
 }
 
 impl VolumeRequest {
-    fn resolve(&mut self, result: Result<f64>) {
+    fn resolve(&mut self, result: Result<(f64, bool)>) {
         if let Some(reply) = self.reply.take() {
             reply.resolve(result);
         }
@@ -169,7 +77,7 @@ impl Drop for VolumeRequest {
 }
 
 impl Audio {
-    pub async fn volume(&self, set: Option<f64>) -> Result<f64> {
+    pub async fn volume(&self, set: Option<f64>) -> Result<(f64, bool)> {
         gio::GioFuture::new(self, move |audio, _, reply| {
             let mut request = VolumeRequest {
                 set,
@@ -224,18 +132,18 @@ fn serve(requests: mpsc::Receiver<VolumeRequest>) {
     }
 }
 
-fn volume(pulse: &mut Pulse, set: Option<f64>) -> std::io::Result<f64> {
+fn volume(pulse: &mut Pulse, set: Option<f64>) -> std::io::Result<(f64, bool)> {
     let mut sink = pulse.read(false)?;
     let Some(value) = set else {
         let percent = f64::from(sink.channels.max().0) / f64::from(Volume::NORMAL.0) * 100.0;
-        return Ok(percent.clamp(0.0, 100.0));
+        return Ok((percent.clamp(0.0, 100.0), sink.muted));
     };
     let percent = value.clamp(0.0, 100.0);
     sink.channels.scale(Volume(
         (percent / 100.0 * f64::from(Volume::NORMAL.0)).round() as u32,
     ));
     pulse.set_sink_volume(sink.index, &sink.channels)?;
-    Ok(percent)
+    Ok((percent, sink.muted))
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -293,5 +201,36 @@ impl Media {
     }
     pub fn active(&self) -> bool {
         self.playing || self.can_play || self.can_pause
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn backlight_percent_and_written_value_stay_in_range() {
+        let root = tempfile::tempdir().unwrap();
+        let panel = root.path().join("panel");
+        fs::create_dir(&panel).unwrap();
+        fs::write(panel.join("max_brightness"), "400").unwrap();
+        fs::write(panel.join("brightness"), "208").unwrap();
+        assert_eq!(read_backlight(root.path()).unwrap().percent, 52.0);
+        assert_eq!(brightness_value(0.0, 400), 4);
+        assert_eq!(brightness_value(52.0, 400), 208);
+        assert_eq!(brightness_value(200.0, 400), 400);
+    }
+
+    #[test]
+    fn audio_worker_disconnect_resolves_request_and_clears_sender() {
+        let (sender, requests) = mpsc::channel();
+        drop(requests);
+        let audio = Audio(Rc::new(RefCell::new(Some(sender))));
+        assert_eq!(
+            glib::MainContext::new().block_on(audio.volume(None)),
+            Err("Audio worker stopped".into())
+        );
+        assert!(audio.0.borrow().is_none());
     }
 }

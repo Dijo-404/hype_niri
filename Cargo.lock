@@ -1071,7 +1071,6 @@ dependencies = [
  "hype-desktop",
  "libc",
  "libpulse-binding",
- "serde_json",
  "tempfile",
 ]
 

@@ -7,7 +7,7 @@ use crate::{
 use gtk::{glib, prelude::*};
 
 #[path = "mpris.rs"]
-mod mpris;
+pub mod mpris;
 
 const PLAYER: &str = "org.mpris.MediaPlayer2.Player";
 const PATH: &str = "/org/mpris/MediaPlayer2";

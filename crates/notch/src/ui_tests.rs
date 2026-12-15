@@ -50,6 +50,16 @@ fn only_a_settled_hidden_notch_uses_the_small_window() {
 #[test]
 #[ignore = "requires an isolated session bus and Wayland layer-shell compositor"]
 fn gtk4_parity_and_native_dbus() {
+    assert_eq!(
+        std::env::var("HYPE_NATIVE_PROTOCOL_TESTS").as_deref(),
+        Ok("1")
+    );
+    for private in [glib::user_config_dir(), glib::user_cache_dir()] {
+        assert!(
+            private.starts_with(std::env::temp_dir()),
+            "Refuse to test against the desktop configuration and shelf"
+        );
+    }
     gtk::init().expect("GTK4 display");
     assert!(gtk4_layer_shell::is_supported());
     crate::load_style().unwrap();
@@ -60,10 +70,12 @@ fn gtk4_parity_and_native_dbus() {
     app.register(None::<&gio::Cancellable>).unwrap();
     let shared = Controller::new(&app);
     assert!(
-        !shared.views.borrow().is_empty(),
-        "UI tests require an enabled output"
+        shared.views.borrow().len() >= 2,
+        "UI tests require two enabled outputs"
     );
     let view = shared.views.borrow()[0].clone();
+    // Hold the full-height window until it is checked, however slow startup is.
+    view.settle_source.take().unwrap().remove();
     settle();
     view.collapse();
     settle();
@@ -74,13 +86,21 @@ fn gtk4_parity_and_native_dbus() {
     assert!(!view.body.is_child_visible());
     assert_eq!(view.window.exclusive_zone(), -1);
     let overflow = Rc::new(Cell::new(0));
-    let stage = view.window.child().unwrap();
-    let seen = overflow.clone();
-    let overflow_tick = view.window.add_tick_callback(move |window, _| {
-        let wanted = stage.measure(gtk::Orientation::Vertical, 400).1;
-        seen.set(seen.get().max(wanted - window.height()));
-        glib::ControlFlow::Continue
-    });
+    let overflow_ticks: Vec<_> = shared
+        .views
+        .borrow()
+        .iter()
+        .map(|view| {
+            let stage = view.window.child().unwrap();
+            let seen = overflow.clone();
+            view.window.add_tick_callback(move |window, _| {
+                let wanted = stage.measure(gtk::Orientation::Vertical, 400).1;
+                seen.set(seen.get().max(wanted - window.height()));
+                glib::ControlFlow::Continue
+            })
+        })
+        .collect();
+    view.settle_later();
     until(|| view.window.height() < 820);
     let small = view.window.height();
     let pill = cairo::RectangleInt::new(0, 0, 0, 0);
@@ -231,8 +251,19 @@ fn gtk4_parity_and_native_dbus() {
     view.volume.scale.set_value(77.0);
     shared.volume_writes.borrow_mut().finish();
     shared.volume_writes.borrow_mut().finish();
-    view.volume_read_done(stale_read, Some(40.0));
+    view.volume_read_done(stale_read, Some((40.0, false)));
     assert_eq!(view.volume.scale.value(), 77.0);
+    let current = shared.volume_writes.borrow().revision();
+    view.volume_read_done(current, Some((30.0, true)));
+    assert_eq!(
+        view.volume.icon.icon_name().as_deref(),
+        Some("audio-volume-muted-symbolic")
+    );
+    view.volume_read_done(current, Some((30.0, false)));
+    assert_eq!(
+        view.volume.icon.icon_name().as_deref(),
+        Some("audio-volume-high-symbolic")
+    );
     // Exercise the write queue without touching real backlight hardware.
     view.brightness.device.take();
     view.brightness.scale.set_value(20.0);
@@ -241,7 +272,11 @@ fn gtk4_parity_and_native_dbus() {
     settle();
     assert!(!shared.brightness_writes.borrow().busy());
     assert_eq!(view.brightness.value.text(), "85%");
-    view.show_message("");
+    view.pin(false);
+    view.show_message("Audio service unavailable");
+    assert!(view.message.property::<bool>("visible"));
+    view.collapse();
+    assert!(!view.message.property::<bool>("visible"));
     let bus = gio::bus_get_sync(gio::BusType::Session, None::<&gio::Cancellable>).unwrap();
     let xml = r#"<node><interface name="org.mpris.MediaPlayer2.Player">
     <method name="PlayPause"/><method name="Next"/><method name="Previous"/>
@@ -383,7 +418,12 @@ fn gtk4_parity_and_native_dbus() {
         })
         .build()
         .unwrap();
-    let names = ["org.freedesktop.Notifications", "org.bluez"].map(|name| {
+    let names = [
+        "org.freedesktop.Notifications",
+        "org.bluez",
+        "org.freedesktop.login1",
+    ]
+    .map(|name| {
         gio::bus_own_name_on_connection(
             &bus,
             name,
@@ -420,6 +460,23 @@ fn gtk4_parity_and_native_dbus() {
         assert_eq!(notices[1].0, 7);
         assert_eq!(notices[1].2, "Disconnected");
     }
+    shared
+        .timer
+        .borrow_mut()
+        .toggle(crate::model::now() - 1_500_000_001);
+    bus.emit_signal(
+        None,
+        "/org/freedesktop/login1",
+        "org.freedesktop.login1.Manager",
+        "PrepareForSleep",
+        Some(&(false,).to_variant()),
+    )
+    .unwrap();
+    until(|| shared.timer.borrow().on_break);
+    until(|| notices.borrow().len() == 3);
+    assert_eq!(notices.borrow()[2].1, "Focus complete");
+    *shared.timer.borrow_mut() = FocusTimer::default();
+    shared.sync_clocks();
     for name in names {
         gio::bus_unown_name(name);
     }
@@ -550,7 +607,9 @@ fn gtk4_parity_and_native_dbus() {
     assert!(cached.iter().all(|path| !path.exists()));
     assert!(fixture.path().join("shot 2.txt").exists());
     let clipboard = view.window.clipboard();
-    let png = glib::Bytes::from_static(b"\x89PNG\r\n\x1a\nstreamed as offered");
+    let png = glib::Bytes::from_static(
+        b"\x89PNG\r\n\x1a\nstreamed as offered\0\0\0\0IEND\xae\x42\x60\x82",
+    );
     clipboard
         .set_content(Some(&gdk::ContentProvider::for_bytes("image/png", &png)))
         .unwrap();
@@ -577,7 +636,21 @@ fn gtk4_parity_and_native_dbus() {
     view.paste_to_shelf();
     until(|| shared.shelf_files().len() == 1);
     let pasted = std::fs::read(shared.shelf_files()[0].path()).unwrap();
-    assert!(pasted.starts_with(PNG_SIGNATURE));
+    assert!(crate::shelf::is_png(&pasted));
+    shared.clear_files();
+    let screenshot = CachedFile::screenshot(&fixture.path().join("cache"), &pasted).unwrap();
+    shared.store_files(vec![screenshot]);
+    view.show_shelf_message("probe");
+    until(|| {
+        shared.views.borrow().iter().all(|view| {
+            view.shelf_items
+                .first_child()
+                .and_downcast::<gtk::Overlay>()
+                .and_then(|tile| tile.child()?.first_child())
+                .is_some_and(|preview| preview.is::<gtk::Picture>())
+        })
+    });
+    assert_eq!(view.shelf_message.text(), "probe");
     shared.clear_files();
     view.open_shelf();
     clipboard
@@ -589,6 +662,34 @@ fn gtk4_parity_and_native_dbus() {
     view.paste_to_shelf();
     until(|| view.shelf_message.text() == "Copy a screenshot first");
     assert!(shared.shelf_files().is_empty());
+    let full = (0..MAX_ITEMS)
+        .map(|index| {
+            let path = fixture.path().join(format!("full {index}"));
+            std::fs::write(&path, "shelf item").unwrap();
+            CachedFile::copy(&fixture.path().join("cache"), path).unwrap()
+        })
+        .collect();
+    shared.store_files(full);
+    view.paste_to_shelf();
+    assert_eq!(view.shelf_message.text(), "The shelf holds up to 64 files");
+    assert!(view.shelf_message.property::<bool>("visible"));
+    assert_eq!(shared.shelf_files().len(), MAX_ITEMS);
+    shared.remove_file(shared.shelf_files()[0].path());
+    assert!(!view.shelf_message.property::<bool>("visible"));
+    let dropped = (0..3)
+        .map(|index| {
+            let path = fixture.path().join(format!("drop {index}"));
+            std::fs::write(&path, "dropped").unwrap();
+            path
+        })
+        .collect();
+    view.store_paths(dropped, 3);
+    until(|| view.shelf_message.text() == "The shelf holds up to 64 files");
+    let files = shared.shelf_files();
+    assert_eq!(files.len(), MAX_ITEMS);
+    assert!(files[MAX_ITEMS - 1].path().ends_with("drop 0"));
+    drop(files);
+    shared.clear_files();
     view.collapse();
     let other = shared.views.borrow()[1].clone();
     until(|| other.window.height() < 820);
@@ -602,7 +703,9 @@ fn gtk4_parity_and_native_dbus() {
     assert!(other.morph.height() > 200);
     other.collapse();
     drop(other);
-    overflow_tick.remove();
+    for tick in overflow_ticks {
+        tick.remove();
+    }
     assert!(
         overflow.get() <= 0,
         "notch clipped by {} px",

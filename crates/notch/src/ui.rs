@@ -1,15 +1,16 @@
 use crate::{
     controller::Controller,
     model::{FocusTimer, Stopwatch, stopwatch_text},
-    morph::Morph,
+    morph::{Morph, PILL, RADIUS, WIDTH},
     services::{Backlight, Media},
-    shelf::{CachedFile, PNG_SIGNATURE, cache_dir, thumbnail},
+    shelf::{CachedFile, MAX_ITEMS, cache_dir, is_png, thumbnail},
     surface::rounded_region,
 };
 use gtk::{cairo, gdk, gio, glib, prelude::*};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::{
     cell::{Cell, RefCell},
+    path::PathBuf,
     rc::{Rc, Weak},
     time::Duration,
 };
@@ -24,10 +25,13 @@ pub enum State {
 
 const FULL_HEIGHT: i32 = 820;
 const PILL_PAD: i32 = 12;
+const SETTLE_DELAY: Duration = Duration::from_secs(2);
+const ROOM_TIMEOUT_US: i64 = 100_000;
+const GEOMETRY_TIMEOUT_US: i64 = 200_000;
 
 pub(crate) fn window_height(state: State, settled: bool, top: i32, header: i32) -> i32 {
     if state == State::Hidden && settled {
-        (top + header.max(8 + PILL_PAD)).min(FULL_HEIGHT)
+        (top + header.max(PILL.1 as i32 + PILL_PAD)).min(FULL_HEIGHT)
     } else {
         FULL_HEIGHT
     }
@@ -35,6 +39,7 @@ pub(crate) fn window_height(state: State, settled: bool, top: i32, header: i32) 
 
 pub struct Level {
     pub row: gtk::Box,
+    icon: gtk::Image,
     pub scale: gtk::Scale,
     value: gtk::Label,
     syncing: Cell<bool>,
@@ -43,7 +48,8 @@ pub struct Level {
 impl Level {
     fn new(icon: &str, name: &str, min: f64) -> Self {
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-        row.append(&gtk::Image::from_icon_name(icon));
+        let icon = gtk::Image::from_icon_name(icon);
+        row.append(&icon);
         let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, min, 100.0, 1.0);
         scale.set_draw_value(false);
         scale.set_hexpand(true);
@@ -56,6 +62,7 @@ impl Level {
         row.append(&value);
         Self {
             row,
+            icon,
             scale,
             value,
             syncing: Cell::new(false),
@@ -107,6 +114,7 @@ pub struct View {
     header_wave: gtk::DrawingArea,
     card_wave: gtk::DrawingArea,
     wave_tick: RefCell<Option<gtk::TickCallbackId>>,
+    animations_handler: RefCell<Option<(gtk::Settings, glib::SignalHandlerId)>>,
     media_card: gtk::Box,
     pub title: gtk::Label,
     artist: gtk::Label,
@@ -166,7 +174,10 @@ fn button(icon: &str, name: &str) -> gtk::Button {
     widget
 }
 fn set_button(widget: &gtk::Button, icon: &str, name: &str) {
-    widget.set_icon_name(icon);
+    // Setting the same icon again clears and reloads it, which queues a resize.
+    if widget.icon_name().as_deref() != Some(icon) {
+        widget.set_icon_name(icon);
+    }
     widget.set_tooltip_text(Some(name));
     widget.update_property(&[gtk::accessible::Property::Label(name)]);
 }
@@ -265,11 +276,11 @@ impl View {
             .title("Niri Notch")
             .decorated(false)
             .resizable(false)
-            .default_width(400)
+            .default_width(WIDTH)
             .default_height(FULL_HEIGHT)
             .build();
         window.set_widget_name("niri-notch");
-        window.set_size_request(400, FULL_HEIGHT);
+        window.set_size_request(WIDTH, FULL_HEIGHT);
         window.init_layer_shell();
         window.set_namespace(Some("hype-notch"));
         window.set_monitor(Some(monitor));
@@ -289,8 +300,8 @@ impl View {
         let flow_button = gtk::Button::new();
         flow_button.set_focus_on_click(false);
         flow_button.set_widget_name("notch-dictation");
-        flow_button.set_size_request(400, -1);
-        // Widget margins sit outside the allocation, so the blur region matches.
+        flow_button.set_size_request(WIDTH, -1);
+        // Widget margins sit outside the allocation, so the input region matches.
         flow_button.set_margin_top(2);
         flow_button.set_margin_bottom(8);
         let capsule = gtk::Box::new(gtk::Orientation::Horizontal, 10);
@@ -561,6 +572,7 @@ impl View {
             header_wave,
             card_wave,
             wave_tick: RefCell::new(None),
+            animations_handler: RefCell::new(None),
             media_card,
             title,
             artist,
@@ -823,7 +835,7 @@ impl View {
                 let Some(shared) = shared.upgrade() else {
                     return;
                 };
-                let now = glib::monotonic_time();
+                let now = crate::model::now();
                 match operation {
                     0 => {
                         let completed = shared.timer.borrow_mut().toggle(now);
@@ -847,7 +859,7 @@ impl View {
                 let fraction = if focus {
                     f64::from(timer.remaining) / f64::from(timer.duration())
                 } else {
-                    (shared.stopwatch.borrow().elapsed(glib::monotonic_time()) % 60_000_000) as f64
+                    (shared.stopwatch.borrow().elapsed(crate::model::now()) % 60_000_000) as f64
                         / 60_000_000.0
                 };
                 let color = ring.color();
@@ -907,15 +919,15 @@ impl View {
             }
         });
         let weak = Rc::downgrade(self);
-        self.window
-            .settings()
-            .connect_gtk_enable_animations_notify(move |_| {
-                if let Some(this) = weak.upgrade() {
-                    this.refresh_media_wave();
-                    this.retarget();
-                    this.sync_geometry();
-                }
-            });
+        let settings = self.window.settings();
+        let handler = settings.connect_gtk_enable_animations_notify(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.refresh_media_wave();
+                this.retarget();
+                this.sync_geometry();
+            }
+        });
+        *self.animations_handler.borrow_mut() = Some((settings, handler));
     }
     fn wire_shelf(self: &Rc<Self>) {
         let target = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
@@ -958,28 +970,7 @@ impl View {
                 this.show_shelf_message("Drop a local file");
                 return false;
             }
-            let weak = Rc::downgrade(&this);
-            let shared = this.shared.clone();
-            let root = cache_dir();
-            let count = files.len();
-            glib::spawn_future_local(async move {
-                let result = gio::spawn_blocking(move || {
-                    paths
-                        .into_iter()
-                        .filter_map(|path| CachedFile::copy(&root, path).ok())
-                        .collect::<Vec<_>>()
-                })
-                .await
-                .unwrap_or_default();
-                let failed = result.len() != count;
-                if let Some(shared) = shared.upgrade() {
-                    shared.store_files(result);
-                }
-                if failed && let Some(this) = weak.upgrade() {
-                    this.show_shelf_message("Some files could not be stored");
-                }
-                trim_heap();
-            });
+            this.store_paths(paths, files.len());
             true
         });
         // Attach to the window so the collapsed pill can receive a file drag.
@@ -991,16 +982,56 @@ impl View {
                 .map_or_else(Vec::new, |shared| shared.shelf_files())
         });
     }
+    fn store_paths(self: &Rc<Self>, mut paths: Vec<PathBuf>, count: usize) {
+        let room = self
+            .shared
+            .upgrade()
+            .map_or(0, |shared| shared.shelf_room());
+        let full = paths.len() > room;
+        paths.truncate(room);
+        let weak = Rc::downgrade(self);
+        let shared = self.shared.clone();
+        let root = cache_dir();
+        glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(move || {
+                paths
+                    .into_iter()
+                    .filter_map(|path| CachedFile::copy(&root, path).ok())
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .unwrap_or_default();
+            let failed = result.len() != count;
+            let stored = shared
+                .upgrade()
+                .is_none_or(|shared| shared.store_files(result));
+            if let Some(this) = weak.upgrade() {
+                if full || !stored {
+                    this.show_shelf_message(&shelf_full());
+                } else if failed {
+                    this.show_shelf_message("Some files could not be stored");
+                }
+            }
+            trim_heap();
+        });
+    }
     fn paste_to_shelf(self: &Rc<Self>) {
+        if self
+            .shared
+            .upgrade()
+            .is_some_and(|shared| shared.shelf_room() == 0)
+        {
+            self.open_shelf();
+            self.show_shelf_message(&shelf_full());
+            return;
+        }
         let clipboard = self.window.clipboard();
         let weak = Rc::downgrade(self);
         let shared = self.shared.clone();
         let root = cache_dir();
         glib::spawn_future_local(async move {
             let png = if clipboard.formats().contain_mime_type("image/png") {
-                read_png(&clipboard)
-                    .await
-                    .filter(|png| png.starts_with(PNG_SIGNATURE))
+                read_png(&clipboard).await.filter(|png| is_png(png))
             } else {
                 None
             };
@@ -1027,8 +1058,11 @@ impl View {
             })
             .await;
             if let Ok(Ok(file)) = result {
-                if let Some(shared) = shared.upgrade() {
-                    shared.store_files(vec![file]);
+                if let Some(shared) = shared.upgrade()
+                    && !shared.store_files(vec![file])
+                    && let Some(this) = weak.upgrade()
+                {
+                    this.show_shelf_message(&shelf_full());
                 }
             } else if let Some(this) = weak.upgrade() {
                 this.show_shelf_message("Could not store screenshot");
@@ -1127,22 +1161,27 @@ impl View {
                 item.append(&image);
             }
             if content_type.starts_with("image/") && file.thumbnail.get().is_none() {
-                let path = gio::File::for_path(file.path());
-                let file = Rc::downgrade(file);
-                let image = image.downgrade();
-                glib::spawn_future_local(async move {
-                    let preview = thumbnail(path).await.map(|texture| texture.upcast());
-                    let Some(file) = file.upgrade() else {
-                        return;
-                    };
-                    if let Some(preview) = file.thumbnail.get_or_init(|| preview)
-                        && let Some(image) = image.upgrade()
-                        && let Some(item) = image.parent().and_downcast::<gtk::Box>()
-                    {
-                        item.prepend(&shelf_preview(preview));
-                        item.remove(&image);
-                    }
-                });
+                let mut waiting = file.waiting.borrow_mut();
+                waiting.push(image.downgrade().into());
+                if waiting.len() == 1 {
+                    let path = gio::File::for_path(file.path());
+                    let file = Rc::downgrade(file);
+                    glib::spawn_future_local(async move {
+                        let preview = thumbnail(path).await.map(|texture| texture.upcast());
+                        let Some(file) = file.upgrade() else {
+                            return;
+                        };
+                        let waiting = file.waiting.take();
+                        if let Some(preview) = file.thumbnail.get_or_init(|| preview) {
+                            for image in waiting.iter().filter_map(|image| image.upgrade()) {
+                                if let Some(item) = image.parent().and_downcast::<gtk::Box>() {
+                                    item.prepend(&shelf_preview(preview));
+                                    item.remove(&image);
+                                }
+                            }
+                        }
+                    });
+                }
             }
             let text = label(&stem.to_string_lossy(), "");
             text.set_xalign(0.5);
@@ -1217,6 +1256,7 @@ impl View {
         self.header
             .update_state(&[gtk::accessible::State::Expanded(Some(state == State::Open))]);
         if state == State::Hidden {
+            self.message.set_visible(false);
             if !was_hidden {
                 self.settle_later();
             }
@@ -1318,9 +1358,8 @@ impl View {
             source.remove();
         }
         let weak = Rc::downgrade(self);
-        *self.settle_source.borrow_mut() = Some(glib::timeout_add_local_once(
-            Duration::from_secs(2),
-            move || {
+        *self.settle_source.borrow_mut() =
+            Some(glib::timeout_add_local_once(SETTLE_DELAY, move || {
                 let Some(this) = weak.upgrade() else {
                     return;
                 };
@@ -1333,31 +1372,38 @@ impl View {
                     this.fit_window(true);
                     trim_heap();
                 }
-            },
-        ));
+            }));
+    }
+    fn morph_top(&self) -> f64 {
+        self.morph
+            .compute_bounds(&self.window)
+            .map_or(0.0, |bounds| f64::from(bounds.y()))
     }
     fn fit_window(&self, settled: bool) {
-        let morph_top = self
-            .morph
-            .compute_bounds(&self.window)
-            .map_or(0, |bounds| bounds.y().round() as i32);
-        let top = self.flow_button.measure(gtk::Orientation::Vertical, 400).1 + morph_top
-            - self.flow.height();
-        let header = self.header.measure(gtk::Orientation::Vertical, 400).1;
-        let height = window_height(self.state.get(), settled, top, header);
+        let height = if settled {
+            let top = self
+                .flow_button
+                .measure(gtk::Orientation::Vertical, WIDTH)
+                .1
+                + self.morph_top().round() as i32
+                - self.flow.height();
+            let header = self.header.measure(gtk::Orientation::Vertical, WIDTH).1;
+            window_height(self.state.get(), settled, top, header)
+        } else {
+            FULL_HEIGHT
+        };
         if self.window.default_height() != height {
-            self.window.set_size_request(400, height);
-            self.window.set_default_size(400, height);
+            self.window.set_size_request(WIDTH, height);
+            self.window.set_default_size(WIDTH, height);
         }
     }
     fn retarget(self: &Rc<Self>) {
         let (width, height, header) = self.target();
         let room = self.window.height();
-        let top = self
-            .morph
-            .compute_bounds(&self.window)
-            .map_or(0.0, |bounds| f64::from(bounds.y()));
-        if self.window.is_mapped() && room < FULL_HEIGHT && top + height > f64::from(room) {
+        if self.window.is_mapped()
+            && room < FULL_HEIGHT
+            && self.morph_top() + height > f64::from(room)
+        {
             self.wait_for_room();
         } else {
             self.morph.retarget(width, height, header);
@@ -1373,7 +1419,7 @@ impl View {
             let Some(this) = weak.upgrade() else {
                 return glib::ControlFlow::Break;
             };
-            if window.height() < FULL_HEIGHT && clock.frame_time() - start < 100_000 {
+            if window.height() < FULL_HEIGHT && clock.frame_time() - start < ROOM_TIMEOUT_US {
                 return glib::ControlFlow::Continue;
             }
             this.room_tick.take();
@@ -1386,7 +1432,7 @@ impl View {
     fn target(&self) -> (f64, f64, i32) {
         let header = self
             .header
-            .measure(gtk::Orientation::Vertical, 400)
+            .measure(gtk::Orientation::Vertical, WIDTH)
             .1
             .max(9);
         let flow_visible = self
@@ -1398,13 +1444,13 @@ impl View {
                 if flow_visible {
                     (0.0, 0.0)
                 } else {
-                    (76.0, 8.0)
+                    PILL
                 }
             }
-            State::Peek => (400.0, f64::from(header)),
+            State::Peek => (f64::from(WIDTH), f64::from(header)),
             State::Shelf | State::Open => (
-                400.0,
-                f64::from(self.surface.measure(gtk::Orientation::Vertical, 400).1),
+                f64::from(WIDTH),
+                f64::from(self.surface.measure(gtk::Orientation::Vertical, WIDTH).1),
             ),
         };
         (width, height, header)
@@ -1426,7 +1472,7 @@ impl View {
             let settled = frames.get() >= 2
                 && !this.morph.animating()
                 && this.flow.reveals_child() == this.flow.is_child_revealed();
-            if settled || clock.frame_time() - start >= 200_000 {
+            if settled || clock.frame_time() - start >= GEOMETRY_TIMEOUT_US {
                 this.geometry_tick.take();
                 glib::ControlFlow::Break
             } else {
@@ -1465,7 +1511,7 @@ impl View {
                         h + PILL_PAD,
                     ));
                 } else {
-                    let _ = input.union(&rounded_region(x, y, w, h, 22));
+                    let _ = input.union(&rounded_region(x, y, w, h, RADIUS));
                 }
             }
         }
@@ -1498,7 +1544,7 @@ impl View {
         };
         let timer = shared.timer.borrow();
         let watch = shared.stopwatch.borrow();
-        let elapsed = watch.elapsed(glib::monotonic_time());
+        let elapsed = watch.elapsed(crate::model::now());
         let countdown = format!("{:02}:{:02}", timer.remaining / 60, timer.remaining % 60);
         self.countdown.set_text(&countdown);
         self.phase.set_text(timer.phase());
@@ -1574,7 +1620,10 @@ impl View {
             self.weather_temp.set_text("--");
             self.forecast_temp.set_text("--");
             self.forecast_condition.set_text("Weather unavailable");
-            self.forecast_detail.set_text("Retrying in 30 minutes");
+            self.forecast_detail.set_text(&format!(
+                "Retrying in {} minutes",
+                crate::controller::WEATHER_RETRY / 60
+            ));
             self.forecast_place.set_text("");
         }
         self.retarget();
@@ -1628,7 +1677,7 @@ impl View {
         self.sync_geometry();
     }
     fn refresh_media_wave(self: &Rc<Self>) {
-        let animate = self.state.get() != State::Hidden
+        let animate = matches!(self.state.get(), State::Peek | State::Open)
             && self.header_wave.is_visible()
             && self.window.settings().is_gtk_enable_animations();
         if !animate {
@@ -1760,7 +1809,7 @@ impl View {
             Err(_) => self.brightness.row.set_visible(false),
         }
     }
-    fn volume_read_done(self: &Rc<Self>, revision: u64, result: Option<f64>) {
+    fn volume_read_done(self: &Rc<Self>, revision: u64, result: Option<(f64, bool)>) {
         let Some(shared) = self.shared.upgrade() else {
             return;
         };
@@ -1770,7 +1819,14 @@ impl View {
             return;
         }
         match result {
-            Some(value) => self.volume.sync(value),
+            Some((value, muted)) => {
+                self.volume.sync(value);
+                self.volume.icon.set_icon_name(Some(if muted {
+                    "audio-volume-muted-symbolic"
+                } else {
+                    "audio-volume-high-symbolic"
+                }));
+            }
             None => self.volume.row.set_visible(false),
         }
         self.retarget();
@@ -1888,6 +1944,9 @@ async fn read_png(clipboard: &gdk::Clipboard) -> Option<glib::Bytes> {
     .ok()?;
     Some(png.steal_as_bytes())
 }
+fn shelf_full() -> String {
+    format!("The shelf holds up to {MAX_ITEMS} files")
+}
 fn trim_heap() {
     #[cfg(target_env = "gnu")]
     unsafe {
@@ -1899,7 +1958,6 @@ pub(crate) fn top_margin(state: State) -> i32 {
 }
 pub fn flow_desktop() -> Option<gio_unix::DesktopAppInfo> {
     gio_unix::DesktopAppInfo::new("dev.hype.Flow.desktop")
-        .or_else(|| gio_unix::DesktopAppInfo::new("hype-flow.desktop"))
 }
 impl Drop for View {
     fn drop(&mut self) {
@@ -1920,6 +1978,9 @@ impl Drop for View {
         }
         if let Some(tick) = self.wave_tick.take() {
             tick.remove();
+        }
+        if let Some((settings, handler)) = self.animations_handler.take() {
+            settings.disconnect(handler);
         }
     }
 }

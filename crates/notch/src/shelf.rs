@@ -1,16 +1,27 @@
 use gtk::{gdk, gdk_pixbuf, gio, glib, prelude::*};
 use std::{
-    cell::OnceCell,
+    cell::{OnceCell, RefCell},
+    ffi::OsStr,
     fs, io,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    },
     path::{Path, PathBuf},
     rc::Rc,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, SystemTime},
 };
 
 pub const LIFETIME: Duration = Duration::from_secs(10 * 60);
+pub const MAX_ITEMS: usize = 64;
 const ITEM_PREFIX: &str = "item-";
-pub const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+const MARKER: &str = ".hype-shelf-item";
+const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+const PNG_END: &[u8] = b"\0\0\0\0IEND\xae\x42\x60\x82";
+
+pub fn is_png(data: &[u8]) -> bool {
+    data.starts_with(PNG_SIGNATURE) && data.ends_with(PNG_END)
+}
 
 pub struct CachedFile {
     path: PathBuf,
@@ -18,6 +29,7 @@ pub struct CachedFile {
     _directory: ItemDir,
     _lock: fs::File,
     pub thumbnail: OnceCell<Option<gdk::Texture>>,
+    pub waiting: RefCell<Vec<glib::SendWeakRef<gtk::Image>>>,
 }
 
 struct ItemDir(PathBuf);
@@ -50,7 +62,7 @@ fn open_directory(path: &Path) -> io::Result<fs::File> {
         .open(path)
 }
 
-pub fn prune(root: &Path, now: SystemTime) -> io::Result<Vec<(CachedFile, Duration)>> {
+pub fn prune(root: &Path, now: SystemTime) -> io::Result<Vec<(CachedFile, SystemTime)>> {
     let root_lock = match open_directory(root) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -59,17 +71,33 @@ pub fn prune(root: &Path, now: SystemTime) -> io::Result<Vec<(CachedFile, Durati
     root_lock.lock()?;
     let mut kept = Vec::new();
     for item in fs::read_dir(root)? {
-        match prune_item(item?, now) {
+        match item.and_then(|item| prune_item(item, now)) {
             Ok(Some(file)) => kept.push(file),
             Ok(None) => (),
             Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-            Err(error) => return Err(error),
+            Err(error) => eprintln!("Could not restore a notch shelf item: {error}"),
         }
     }
     Ok(kept)
 }
 
-fn prune_item(item: fs::DirEntry, now: SystemTime) -> io::Result<Option<(CachedFile, Duration)>> {
+fn stored(directory: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
+    let Ok(marker) = fs::read(directory.join(MARKER)) else {
+        let file = fs::read_dir(directory).ok()?.flatten().find(|entry| {
+            entry.file_type().is_ok_and(|kind| kind.is_file())
+                && entry.file_name() != MARKER
+                && !temporary(&entry.file_name().to_string_lossy())
+        })?;
+        return Some((file.path(), None));
+    };
+    let mut fields = marker.split(|byte| *byte == 0).map(OsStr::from_bytes);
+    let name = fields.next()?;
+    let path = directory.join(name);
+    (Path::new(name).file_name() == Some(name) && path.is_file())
+        .then(|| (path, fields.next().map(PathBuf::from)))
+}
+
+fn prune_item(item: fs::DirEntry, now: SystemTime) -> io::Result<Option<(CachedFile, SystemTime)>> {
     if !item.file_type()?.is_dir() {
         return Ok(None);
     }
@@ -88,27 +116,22 @@ fn prune_item(item: fs::DirEntry, now: SystemTime) -> io::Result<Option<(CachedF
         let lock = open_directory(&item.path())?;
         match lock.try_lock() {
             Ok(()) => {
-                let age = now
-                    .duration_since(item.metadata()?.modified()?)
-                    .unwrap_or_default();
-                let file = fs::read_dir(item.path())?.flatten().find(|entry| {
-                    entry.file_type().is_ok_and(|kind| kind.is_file())
-                        && !temporary(&entry.file_name().to_string_lossy())
-                });
-                match file {
-                    Some(file) if age < LIFETIME => {
+                let expires = item.metadata()?.modified()? + LIFETIME;
+                match stored(&item.path()).filter(|_| expires > now) {
+                    Some((path, source)) => {
                         return Ok(Some((
                             CachedFile {
-                                path: file.path(),
-                                source: None,
+                                path,
+                                source,
                                 _directory: ItemDir(item.path()),
                                 _lock: lock,
                                 thumbnail: OnceCell::new(),
+                                waiting: RefCell::default(),
                             },
-                            LIFETIME - age,
+                            expires,
                         )));
                     }
-                    _ => fs::remove_dir_all(item.path())?,
+                    None => fs::remove_dir_all(item.path())?,
                 }
             }
             Err(std::fs::TryLockError::WouldBlock) => (),
@@ -138,27 +161,52 @@ impl CachedFile {
         Ok((item, lock))
     }
 
+    fn store(
+        root: &Path,
+        name: &OsStr,
+        source: Option<PathBuf>,
+        write: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        let (directory, lock) = Self::directory(root)?;
+        let path = directory.0.join(name);
+        complete(&path, write)?;
+        let mut marker = name.as_bytes().to_vec();
+        if let Some(source) = &source {
+            marker.push(0);
+            marker.extend_from_slice(source.as_os_str().as_bytes());
+        }
+        complete(&directory.0.join(MARKER), |partial| {
+            fs::write(partial, marker)
+        })?;
+        Ok(Self {
+            path,
+            source,
+            _directory: directory,
+            _lock: lock,
+            thumbnail: OnceCell::new(),
+            waiting: RefCell::default(),
+        })
+    }
+
     pub fn copy(root: &Path, source: PathBuf) -> io::Result<Self> {
-        let Some(name) = source.file_name().filter(|_| source.is_file()) else {
+        let Some(name) = source
+            .file_name()
+            .filter(|name| *name != MARKER && source.is_file())
+        else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Expected a local file",
             ));
         };
-        let (directory, lock) = Self::directory(root)?;
-        let path = directory.0.join(name);
-        complete(&path, |partial| fs::copy(&source, partial).map(drop))?;
-        Ok(Self {
-            path,
-            source: Some(source),
-            _directory: directory,
-            _lock: lock,
-            thumbnail: OnceCell::new(),
+        let name = name.to_owned();
+        let from = source.clone();
+        Self::store(root, &name, Some(source), |partial| {
+            fs::copy(from, partial).map(drop)
         })
     }
 
     pub fn screenshot(root: &Path, png: &[u8]) -> io::Result<Self> {
-        if !png.starts_with(PNG_SIGNATURE) {
+        if !is_png(png) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Expected a PNG image",
@@ -167,16 +215,12 @@ impl CachedFile {
         let time = glib::DateTime::now_local()
             .and_then(|time| time.format("%H-%M-%S-%f"))
             .map_err(io::Error::other)?;
-        let (directory, lock) = Self::directory(root)?;
-        let path = directory.0.join(format!("Screenshot {time}.png"));
-        complete(&path, |partial| fs::write(partial, png))?;
-        Ok(Self {
-            path,
-            source: None,
-            _directory: directory,
-            _lock: lock,
-            thumbnail: OnceCell::new(),
-        })
+        Self::store(
+            root,
+            OsStr::new(&format!("Screenshot {time}.png")),
+            None,
+            |partial| fs::write(partial, png),
+        )
     }
 
     pub fn path(&self) -> &Path {
@@ -208,10 +252,11 @@ pub async fn thumbnail(file: gio::File) -> Option<gdk::MemoryTexture> {
 }
 
 #[derive(Default)]
-pub struct Shelf(Vec<(Rc<CachedFile>, Instant)>);
+pub struct Shelf(Vec<(Rc<CachedFile>, SystemTime)>);
 
 impl Shelf {
-    pub fn add(&mut self, files: Vec<CachedFile>, now: Instant) {
+    pub fn add(&mut self, files: Vec<CachedFile>, now: SystemTime) -> bool {
+        let mut stored = true;
         for file in files {
             let existing = file.source.as_ref().and_then(|source| {
                 self.0
@@ -221,13 +266,16 @@ impl Shelf {
             let entry = (Rc::new(file), now + LIFETIME);
             if let Some(existing) = existing {
                 *existing = entry;
-            } else {
+            } else if self.0.len() < MAX_ITEMS {
                 self.0.push(entry);
+            } else {
+                stored = false;
             }
         }
+        stored
     }
 
-    pub fn restore(&mut self, file: CachedFile, expires: Instant) {
+    pub fn restore(&mut self, file: CachedFile, expires: SystemTime) {
         self.0.push((Rc::new(file), expires));
     }
 
@@ -237,22 +285,35 @@ impl Shelf {
         self.0.len() != before
     }
 
-    pub fn expire(&mut self, now: Instant) {
+    pub fn expire(&mut self, now: SystemTime) {
         self.0.retain(|(_, expires)| *expires > now);
     }
 
-    pub fn next_expiry(&self) -> Option<Instant> {
+    pub fn next_expiry(&self) -> Option<SystemTime> {
         self.0.iter().map(|(_, expires)| *expires).min()
     }
 
     pub fn files(&self) -> Vec<Rc<CachedFile>> {
         self.0.iter().map(|(file, _)| file.clone()).collect()
     }
+
+    pub fn keep(self) {
+        std::mem::forget(self);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\nimage bytes\0\0\0\0IEND\xae\x42\x60\x82";
+
+    fn exit(file: CachedFile) {
+        let CachedFile {
+            _directory, _lock, ..
+        } = file;
+        std::mem::forget(_directory);
+    }
 
     #[test]
     fn pruning_keeps_live_copies_and_clears_unlocked_caches() {
@@ -275,15 +336,14 @@ mod tests {
     }
 
     #[test]
-    fn screenshots_keep_png_bytes_and_reject_other_data() {
+    fn screenshots_keep_complete_png_bytes_and_reject_other_data() {
         let fixture = tempfile::tempdir().unwrap();
         let root = fixture.path().join("cache");
-        let png = b"\x89PNG\r\n\x1a\nimage bytes";
-        let file = CachedFile::screenshot(&root, png).unwrap();
-        assert_eq!(fs::read(file.path()).unwrap(), png);
+        let file = CachedFile::screenshot(&root, PNG).unwrap();
+        assert_eq!(fs::read(file.path()).unwrap(), PNG);
         assert!(file.path().extension().is_some_and(|ext| ext == "png"));
         drop(file);
-        for data in [&b""[..], b"GIF89a", b"\x89PNG\r\n"] {
+        for data in [&b""[..], b"GIF89a", b"\x89PNG\r\n", &PNG[..PNG.len() - 1]] {
             let error = CachedFile::screenshot(&root, data).err().unwrap();
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         }
@@ -296,22 +356,19 @@ mod tests {
         let root = fixture.path().join("cache");
         let source = fixture.path().join("shot.png");
         fs::write(&source, "kept").unwrap();
-        let exit = |file: CachedFile| {
-            let CachedFile {
-                _directory, _lock, ..
-            } = file;
-            std::mem::forget(_directory);
-        };
-        let copied = CachedFile::copy(&root, source).unwrap();
+        let copied_at = SystemTime::now();
+        let copied = CachedFile::copy(&root, source.clone()).unwrap();
         let path = copied.path().to_path_buf();
         exit(copied);
         let minute = Duration::from_secs(60);
         let mut restored = prune(&root, SystemTime::now() + minute).unwrap();
-        let (file, left) = restored.pop().unwrap();
+        let (file, expires) = restored.pop().unwrap();
         assert!(restored.is_empty());
         assert_eq!(file.path(), path);
+        assert_eq!(file.source.as_deref(), Some(source.as_path()));
         assert_eq!(fs::read(&path).unwrap(), b"kept");
-        assert!(left <= LIFETIME - minute && left > LIFETIME - minute * 2);
+        assert!(expires + Duration::from_secs(1) >= copied_at + LIFETIME);
+        assert!(expires <= SystemTime::now() + LIFETIME);
         assert!(prune(&root, SystemTime::now()).unwrap().is_empty());
         assert!(path.is_file());
         exit(file);
@@ -322,6 +379,43 @@ mod tests {
         );
         assert!(!path.exists());
         assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn restart_restores_the_recorded_file_and_its_source() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("cache");
+        let source = fixture.path().join(".tmpab12CD");
+        fs::write(&source, "data").unwrap();
+        let copied = CachedFile::copy(&root, source.clone()).unwrap();
+        let path = copied.path().to_path_buf();
+        let directory = path.parent().unwrap().to_path_buf();
+        for lock in [".~lock..tmpab12CD#", ".tmpab12CD.swp", "a-first"] {
+            fs::write(directory.join(lock), "editor").unwrap();
+        }
+        exit(copied);
+        let marker = root.join("item-marker");
+        fs::create_dir(&marker).unwrap();
+        fs::write(marker.join(MARKER), "missing").unwrap();
+        fs::set_permissions(marker.join(MARKER), fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = root.join("item-unreadable");
+        fs::DirBuilder::new()
+            .mode(0o000)
+            .create(&unreadable)
+            .unwrap();
+        let restored = prune(&root, SystemTime::now()).unwrap();
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o700)).unwrap();
+        let [(file, expires)] = <[_; 1]>::try_from(restored).ok().unwrap();
+        assert_eq!(file.path(), path);
+        assert!(!marker.exists());
+        let mut shelf = Shelf::default();
+        shelf.restore(file, expires);
+        shelf.add(
+            vec![CachedFile::copy(&root, source).unwrap()],
+            SystemTime::now(),
+        );
+        assert_eq!(shelf.files().len(), 1);
+        assert!(!directory.exists());
     }
 
     #[test]
@@ -356,7 +450,7 @@ mod tests {
             fs::write(source, [index as u8]).unwrap();
         }
         let mut shelf = Shelf::default();
-        let start = Instant::now();
+        let start = SystemTime::now();
         let minute = Duration::from_secs(60);
         let copy = |source: &PathBuf| CachedFile::copy(&root, source.clone()).unwrap();
         shelf.add(sources.iter().map(copy).collect(), start);
@@ -376,6 +470,37 @@ mod tests {
         assert!(shelf.files().is_empty());
         assert!(!last_path.exists());
         assert!(sources.iter().all(|source| source.is_file()));
-        assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        shelf.add(sources.iter().map(copy).collect(), start);
+        let kept: Vec<_> = shelf
+            .files()
+            .iter()
+            .map(|file| file.path().to_path_buf())
+            .collect();
+        shelf.keep();
+        assert!(kept.iter().all(|path| path.is_file()));
+    }
+
+    #[test]
+    fn full_shelf_refuses_new_files_but_refreshes_known_ones() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("cache");
+        let copy = |index: usize| {
+            let source = fixture.path().join(index.to_string());
+            fs::write(&source, "item").unwrap();
+            CachedFile::copy(&root, source).unwrap()
+        };
+        let mut shelf = Shelf::default();
+        let start = SystemTime::now();
+        assert!(shelf.add((0..MAX_ITEMS).map(copy).collect(), start));
+        assert!(!shelf.add(vec![copy(MAX_ITEMS)], start));
+        assert_eq!(shelf.files().len(), MAX_ITEMS);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), MAX_ITEMS);
+        let later = start + Duration::from_secs(60);
+        assert!(shelf.add(vec![copy(0)], later));
+        assert_eq!(shelf.files().len(), MAX_ITEMS);
+        assert_eq!(shelf.next_expiry(), Some(start + LIFETIME));
+        shelf.expire(start + LIFETIME);
+        assert_eq!(shelf.files().len(), 1);
     }
 }
