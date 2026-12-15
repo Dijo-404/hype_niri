@@ -209,7 +209,6 @@ spawn-at-startup "~/.config/scripts/hype-control" "wallpaper" "init"
 spawn-at-startup "~/.config/scripts/hype-control" "display-scale"
 
 spawn-at-startup "~/.config/scripts/hype-control" "start-idle"
-spawn-at-startup "~/.config/scripts/hype-control" "start-watchers"
 
 binds {
 
