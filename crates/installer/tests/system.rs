@@ -920,6 +920,9 @@ fn stealth_rolls_back_after_live_visudo_or_final_tor_check_fails() {
 fn stealth_migrates_existing_files_and_reinstalls_without_duplicate_tor_includes() {
     let mut f = Fixture::new();
     let payload = f.prepare_stealth();
+    let tor_dropins = f.installer.system("/etc/systemd/system/tor.service.d");
+    fs::create_dir_all(&tor_dropins).unwrap();
+    fs::set_permissions(&tor_dropins, fs::Permissions::from_mode(0o750)).unwrap();
     for _ in 0..2 {
         f.installer.install_stealth(&payload).unwrap();
         for (path, mode) in [
@@ -962,11 +965,33 @@ fn stealth_migrates_existing_files_and_reinstalls_without_duplicate_tor_includes
                 .exists()
         );
     }
-    assert_eq!(
+    let backups = |f: &Fixture| {
         fs::read_dir(f.installer.system("/var/backups/stealth"))
             .unwrap()
-            .count(),
-        2
+            .count()
+    };
+    let tor_checks = |f: &Fixture| {
+        f.log()
+            .iter()
+            .filter(|call| *call == "systemctl is-active --quiet tor.service")
+            .count()
+    };
+    assert_eq!((backups(&f), tor_checks(&f)), (1, 1));
+    assert_eq!(
+        fs::metadata(&tor_dropins).unwrap().permissions().mode() & 0o777,
+        0o750
+    );
+    assert!(
+        f.messages()
+            .iter()
+            .any(|line| line.contains("already up to date"))
+    );
+    put(&payload.join("stealth.nft"), "# changed rules\n");
+    f.installer.install_stealth(&payload).unwrap();
+    assert_eq!((backups(&f), tor_checks(&f)), (2, 2));
+    assert_eq!(
+        fs::read_to_string(f.installer.system("/etc/stealth.nft")).unwrap(),
+        "# changed rules\n"
     );
     assert!(
         !f.log()
@@ -1223,28 +1248,26 @@ fn stealth_publishes_only_rust_payload_after_elevated_install_succeeds() {
     assert!(legacy.is_dir());
 
     f.installer.setup_stealth().unwrap();
-    let mut names = fs::read_dir(destination)
+    let names = fs::read_dir(destination)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect::<Vec<_>>();
-    names.sort();
-    assert_eq!(
-        names,
-        [
-            "stealth",
-            "stealth.nft",
-            "stealth.service",
-            "stealth.sudoers",
-            "stealth.zsh",
-            "tor-waybar.conf",
-            "torrc.conf"
-        ]
-    );
+    assert_eq!(names, ["stealth.zsh"]);
     assert!(!legacy.exists());
+    assert!(!f.log().iter().any(|call| call.contains("pacman")));
+}
+
+#[test]
+fn stealth_without_its_packages_is_skipped_before_building() {
+    let mut f = Fixture::new();
+    f.calls.borrow_mut().unavailable.push("tor".into());
+    f.installer.setup_stealth().unwrap();
+    assert!(f.log().is_empty());
+    assert!(f.calls.borrow().prompts.is_empty());
     assert!(
-        f.log()
+        f.messages()
             .iter()
-            .any(|call| call == "sudo pacman -S --needed --noconfirm tor nftables polkit")
+            .any(|line| line.contains("install the stealth package group"))
     );
 }
 

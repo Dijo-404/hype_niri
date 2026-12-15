@@ -2,10 +2,7 @@ use crate::{CommandOutput, Installer, Result, config::path_arg, effective_uid, e
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read},
-    os::{
-        fd::AsRawFd,
-        unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
-    },
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -1558,6 +1555,15 @@ impl Installer {
         if !self.selected("stealth") {
             return Ok(());
         }
+        if let Some(missing) = ["tor", "nft", "pkexec"]
+            .into_iter()
+            .find(|command| !self.runner.available(command))
+        {
+            self.note(format_args!(
+                "{missing} is unavailable; install the stealth package group to use Stealth"
+            ));
+            return Ok(());
+        }
         if !self.confirm("Install Stealth routing? It stays off until stealth-start and supports NetworkManager Wi-Fi or Ethernet.")? {
             self.note(format_args!("Stealth installation skipped"));
             return Ok(());
@@ -1574,19 +1580,6 @@ impl Installer {
                 self.source.display()
             )));
         }
-        self.command(
-            "sudo",
-            &[
-                "pacman",
-                "-S",
-                "--needed",
-                "--noconfirm",
-                "tor",
-                "nftables",
-                "polkit",
-            ],
-        )?;
-
         let build = self.build_stealth()?;
         let binary = build.path().join("stealth");
         let share = self.user(".local/share");
@@ -1596,7 +1589,9 @@ impl Installer {
             .tempdir_in(&share)?;
         let staged = temporary.path().join("payload");
         fs::create_dir(&staged)?;
-        fs::copy(aliases, staged.join("stealth.zsh"))?;
+        let commands = temporary.path().join("commands");
+        fs::create_dir(&commands)?;
+        fs::copy(aliases, commands.join("stealth.zsh"))?;
         for (name, _, _) in STEALTH_CONFIG {
             fs::copy(assets.join(name), staged.join(name))?;
         }
@@ -1619,7 +1614,7 @@ impl Installer {
                 "Stealth installation failed; previous user commands were retained: {cause}"
             ))
         })?;
-        crate::config::replace_directory(&staged, &share.join("stealth"))?;
+        crate::config::replace_directory(&commands, &share.join("stealth"))?;
         let previous = share.join("privacy-shield");
         if path_exists(&previous)? {
             if fs::symlink_metadata(&previous)?.is_dir() {
@@ -1710,7 +1705,6 @@ impl Installer {
                 torrc_path.display()
             )));
         }
-        self.check_stealth_inactive()?;
 
         // Snapshot the unprivileged payload before validating or publishing its contents.
         for (name, _, _) in STEALTH_CONFIG {
@@ -1720,6 +1714,21 @@ impl Installer {
         }
         let torrc = fs::read_to_string(&torrc_path)?;
         let base = without_stealth_includes(&torrc);
+        let rewritten = format!("{}\n\n%include {TOR_DROPIN}\n", base.trim_end_matches('\n'));
+        let same = |path: &str, new: &[u8]| fs::read(self.system(path)).is_ok_and(|old| old == new);
+        if torrc == rewritten
+            && same(STEALTH_BINARY, &snapshot)
+            && STEALTH_CONFIG.iter().all(|(name, path, _)| {
+                fs::read(stage.path().join(name)).is_ok_and(|new| same(path, &new))
+            })
+            && LEGACY_FILES
+                .iter()
+                .all(|(path, _)| fs::symlink_metadata(self.system(path)).is_err())
+        {
+            self.note(format_args!("Stealth backend is already up to date"));
+            return Ok(());
+        }
+        self.check_stealth_inactive()?;
         let preview = stage.path().join("torrc.preview");
         let mut preview_contents = base.as_bytes().to_vec();
         preview_contents.extend(fs::read(stage.path().join("torrc.conf"))?);
@@ -1753,7 +1762,6 @@ impl Installer {
                 "systemctl",
                 &["is-enabled", "--quiet", "privacy-shield.service"],
             );
-        let rewritten = format!("{}\n\n%include {TOR_DROPIN}\n", base.trim_end_matches('\n'));
         let install = self
             .publish_stealth(stage.path(), &snapshot, &rewritten, old_unit_enabled)
             .and_then(|()| {
@@ -1917,7 +1925,11 @@ impl Installer {
         self.command("tor", &verify_tor)?;
         self.command(
             "systemd-analyze",
-            &["verify", path_arg(&self.system(STEALTH_UNIT))?],
+            &[
+                "verify",
+                path_arg(&self.system(STEALTH_UNIT))?,
+                "tor.service",
+            ],
         )?;
         if old_unit_enabled {
             self.command("systemctl", &["disable", "privacy-shield.service"])?;
@@ -1972,9 +1984,7 @@ struct StealthLock(File);
 impl Drop for StealthLock {
     fn drop(&mut self) {
         // An unrelated child fork may briefly retain the fd before exec closes it.
-        unsafe {
-            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
-        }
+        let _ = self.0.unlock();
     }
 }
 
@@ -1993,15 +2003,15 @@ fn lock_stealth(path: &Path, create: bool, conflict: &str) -> Result<StealthLock
             path.display()
         )));
     }
-    // SAFETY: file owns its open fd until the installer returns.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let cause = io::Error::last_os_error();
-        return Err(error(format!("{conflict} ({cause})")));
-    }
+    file.try_lock()
+        .map_err(|cause| error(format!("{conflict} ({cause})")))?;
     Ok(StealthLock(file))
 }
 
 fn create_directory(path: &Path, mode: u32) -> io::Result<()> {
+    if path.is_dir() {
+        return Ok(());
+    }
     fs::create_dir_all(path)?;
     fs::set_permissions(path, fs::Permissions::from_mode(mode))
 }
