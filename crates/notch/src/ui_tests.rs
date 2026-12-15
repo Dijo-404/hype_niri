@@ -659,6 +659,19 @@ fn gtk4_parity_and_native_dbus() {
     view.paste_to_shelf();
     until(|| view.shelf_message.text() == "Copy a screenshot first");
     assert!(shared.shelf_files().is_empty());
+    let full = (0..MAX_ITEMS)
+        .map(|index| {
+            let path = fixture.path().join(format!("full {index}"));
+            std::fs::write(&path, "shelf item").unwrap();
+            CachedFile::copy(&fixture.path().join("cache"), path).unwrap()
+        })
+        .collect();
+    shared.store_files(full);
+    view.paste_to_shelf();
+    assert_eq!(view.shelf_message.text(), "The shelf holds up to 64 files");
+    assert!(view.shelf_message.property::<bool>("visible"));
+    assert_eq!(shared.shelf_files().len(), MAX_ITEMS);
+    shared.clear_files();
     view.collapse();
     let other = shared.views.borrow()[1].clone();
     until(|| other.window.height() < 820);

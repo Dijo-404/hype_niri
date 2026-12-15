@@ -1013,10 +1013,6 @@ impl View {
         });
     }
     fn paste_to_shelf(self: &Rc<Self>) {
-        let clipboard = self.window.clipboard();
-        let weak = Rc::downgrade(self);
-        let shared = self.shared.clone();
-        let root = cache_dir();
         if self
             .shared
             .upgrade()
@@ -1026,6 +1022,10 @@ impl View {
             self.show_shelf_message(&shelf_full());
             return;
         }
+        let clipboard = self.window.clipboard();
+        let weak = Rc::downgrade(self);
+        let shared = self.shared.clone();
+        let root = cache_dir();
         glib::spawn_future_local(async move {
             let png = if clipboard.formats().contain_mime_type("image/png") {
                 read_png(&clipboard).await.filter(|png| is_png(png))
