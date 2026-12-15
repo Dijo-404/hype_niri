@@ -136,6 +136,7 @@ cp -a "$BOOTSTRAP_SOURCE/." "$destination/"
                 os.write(master, answer)
             deadline = time.monotonic() + 15
             while time.monotonic() < deadline:
+                exited = process.poll() is not None
                 if select.select([master], [], [], 0.05)[0]:
                     try:
                         output.extend(os.read(master, 65536))
@@ -143,7 +144,7 @@ cp -a "$BOOTSTRAP_SOURCE/." "$destination/"
                     except OSError as error:
                         if error.errno != errno.EIO:
                             raise
-                if process.poll() is not None:
+                if exited:
                     break
             if process.poll() is None:
                 process.kill()
