@@ -438,6 +438,24 @@ fn rejects_unusable_pacman_config_before_services() {
 }
 
 #[test]
+fn pacman_tuning_keeps_a_chosen_parallel_download_count() {
+    let mut f = Fixture::new();
+    f.prepare_system();
+    let pacman = f.installer.system("/etc/pacman.conf");
+    put(
+        &pacman,
+        "[options]\n#ParallelDownloads = 5\nParallelDownloads = 10\n",
+    );
+    f.installer.setup_system().unwrap();
+    let config = fs::read_to_string(&pacman).unwrap();
+    let directives: Vec<_> = config
+        .lines()
+        .filter(|line| line.starts_with("ParallelDownloads"))
+        .collect();
+    assert_eq!(directives, ["ParallelDownloads = 10"]);
+}
+
+#[test]
 fn ly_enable_failure_keeps_previous_manager() {
     let mut f = Fixture::new();
     f.prepare_system();

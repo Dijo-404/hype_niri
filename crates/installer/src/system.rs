@@ -291,23 +291,17 @@ impl Installer {
                 lines.insert(options + 1, directive);
             }
         }
-        let prefix = if lines
+        if !lines
             .iter()
-            .any(|line| line.starts_with("#ParallelDownloads"))
+            .any(|line| line.starts_with("ParallelDownloads"))
         {
-            "#ParallelDownloads"
-        } else {
-            "ParallelDownloads"
-        };
-        let mut found = false;
-        for line in &mut lines {
-            if line.starts_with(prefix) {
-                *line = "ParallelDownloads = 6";
-                found = true;
+            match lines
+                .iter()
+                .position(|line| line.starts_with("#ParallelDownloads"))
+            {
+                Some(commented) => lines[commented] = "ParallelDownloads = 6",
+                None => lines.insert(options + 1, "ParallelDownloads = 6"),
             }
-        }
-        if !found {
-            lines.insert(options + 1, "ParallelDownloads = 6");
         }
         if !lines.contains(&"ILoveCandy") {
             lines.insert(options + 1, "ILoveCandy");
