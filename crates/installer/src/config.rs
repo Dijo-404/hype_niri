@@ -113,6 +113,37 @@ const WAYBAR_COMPATIBILITY: &[&str] = &[
     "volume-control",
 ];
 const WAYBAR_CONNECTIVITY: &str = "\"modules\": [\"custom/hotspot\", \"tray\"]";
+const TOOLCHAINS: &[&str] = &[
+    "miniconda3",
+    ".local/bin/env",
+    ".opencode/bin",
+    ".npm-global/bin",
+    ".local/opt/node/bin",
+    ".bun",
+];
+const TOOLCHAIN_SETUP: &str = r#"if [ -d "$HOME/miniconda3" ]; then
+    __conda_setup="$("$HOME/miniconda3/bin/conda" 'shell.zsh' 'hook' 2> /dev/null)"
+    if [ $? -eq 0 ]; then
+        eval "$__conda_setup"
+    elif [ -f "$HOME/miniconda3/etc/profile.d/conda.sh" ]; then
+        . "$HOME/miniconda3/etc/profile.d/conda.sh"
+    else
+        export PATH="$HOME/miniconda3/bin:$PATH"
+    fi
+    unset __conda_setup
+fi
+
+[[ -f "$HOME/.local/bin/env" ]] && . "$HOME/.local/bin/env"
+[[ -d "$HOME/.opencode/bin" ]] && export PATH="$HOME/.opencode/bin:$PATH"
+[[ -d "$HOME/.npm-global/bin" ]] && export PATH="$HOME/.npm-global/bin:$PATH"
+[[ -d "$HOME/.local/opt/node/bin" ]] && export PATH="$PATH:$HOME/.local/opt/node/bin"
+
+if [[ -d "$HOME/.bun" ]]; then
+    export BUN_INSTALL="$HOME/.bun"
+    export PATH="$BUN_INSTALL/bin:$PATH"
+    [ -s "$HOME/.bun/_bun" ] && source "$HOME/.bun/_bun"
+fi
+"#;
 
 impl Installer {
     fn managed_directory(&self) -> Result<PathBuf> {
@@ -761,6 +792,7 @@ impl Installer {
             ));
         }
 
+        self.keep_toolchains()?;
         for dotfile in [".zshrc", ".p10k.zsh"] {
             copy_regular(
                 &self.source.join("config/zsh").join(dotfile),
@@ -794,6 +826,37 @@ impl Installer {
             ));
         } else {
             write_file(&declined, b"", 0o600)?;
+        }
+        Ok(())
+    }
+
+    fn keep_toolchains(&self) -> Result<()> {
+        let local = self.user(".zshrc.local");
+        let installed: Vec<_> = TOOLCHAINS
+            .iter()
+            .filter(|path| self.user(path).exists())
+            .collect();
+        if metadata(&local)?.is_some() {
+            let kept = fs::read_to_string(&local).unwrap_or_default();
+            if installed.iter().any(|path| !kept.contains(**path)) {
+                self.warn(format_args!(
+                    "~/.zshrc.local does not set up every toolchain in your home. Add these lines to it:\n{TOOLCHAIN_SETUP}"
+                ));
+            }
+            return Ok(());
+        }
+        let old = fs::read_to_string(self.user(".zshrc")).unwrap_or_default();
+        let home = format!("{}/", self.home.display());
+        let mentioned = TOOLCHAINS.iter().any(|path| {
+            ["$HOME/", "~/", &home]
+                .iter()
+                .any(|prefix| old.contains(&format!("{prefix}{path}")))
+        });
+        if mentioned || !installed.is_empty() {
+            write_file(&local, TOOLCHAIN_SETUP.as_bytes(), 0o644)?;
+            self.note(format_args!(
+                "Moved the conda, Bun and Node.js setup from ~/.zshrc to ~/.zshrc.local"
+            ));
         }
         Ok(())
     }

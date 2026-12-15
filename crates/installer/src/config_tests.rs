@@ -1572,6 +1572,71 @@ fn login_shell_comes_from_passwd_and_a_decline_is_remembered() {
 }
 
 #[test]
+fn toolchain_setup_moves_to_zshrc_local_once() {
+    let shell = || Fake {
+        login_shell: "/usr/bin/zsh",
+        ..Default::default()
+    };
+    let (_temp, mut installer, _fake) = fixture(shell());
+    write(installer.user(".zshrc"), "plain zshrc");
+    installer.setup_shell().unwrap();
+    assert!(!installer.user(".zshrc.local").exists());
+
+    for marker in [
+        "export PATH=\"$HOME/.bun/bin:$PATH\"",
+        "source ~/.bun/_bun",
+        "home/",
+    ] {
+        let (_temp, mut installer, _fake) = fixture(shell());
+        let old = marker.replace(
+            "home/",
+            &format!("{}/miniconda3/bin/conda", installer.home.display()),
+        );
+        write(installer.user(".zshrc"), &old);
+        installer.setup_shell().unwrap();
+        let local = installer.user(".zshrc.local");
+        assert_eq!(
+            fs::read_to_string(&local).unwrap(),
+            TOOLCHAIN_SETUP,
+            "{old}"
+        );
+        assert_eq!(
+            fs::metadata(&local).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+    }
+
+    let (_temp, mut installer, _fake) = fixture(shell());
+    fs::create_dir_all(installer.user(".bun")).unwrap();
+    installer.setup_shell().unwrap();
+    assert_eq!(
+        fs::read_to_string(installer.user(".zshrc.local")).unwrap(),
+        TOOLCHAIN_SETUP
+    );
+
+    let (_temp, mut installer, fake) = fixture(shell());
+    fs::create_dir_all(installer.user(".bun")).unwrap();
+    write(installer.user(".zshrc.local"), "alias ll='ls -l'\n");
+    installer.setup_shell().unwrap();
+    assert_eq!(
+        fs::read_to_string(installer.user(".zshrc.local")).unwrap(),
+        "alias ll='ls -l'\n"
+    );
+    assert!(fake.messages.borrow().iter().any(|message| {
+        message.starts_with("~/.zshrc.local does not set up") && message.ends_with(TOOLCHAIN_SETUP)
+    }));
+    fake.messages.borrow_mut().clear();
+    write(installer.user(".zshrc.local"), TOOLCHAIN_SETUP);
+    installer.setup_shell().unwrap();
+    assert!(
+        fake.messages
+            .borrow()
+            .iter()
+            .all(|message| !message.contains(".zshrc.local"))
+    );
+}
+
+#[test]
 fn busy_cargo_cache_waits_through_the_runner() {
     let (_temp, installer, fake) = fixture(Fake::default());
     let (target, lease) = installer
