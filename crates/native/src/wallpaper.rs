@@ -191,7 +191,7 @@ fn socket_path() -> PathBuf {
     name.push("-awww-daemon.sock");
     runtime.join(name)
 }
-fn daemon_ready() -> Result<bool> {
+pub(crate) fn daemon_ready() -> Result<bool> {
     match request_at(&socket_path(), RequestSend::Ping, Duration::from_secs(5))? {
         Answer::Ping(ready) => Ok(ready),
         _ => Err(err("awww returned an invalid readiness response")),

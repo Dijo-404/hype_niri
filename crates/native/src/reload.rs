@@ -234,7 +234,9 @@ async fn restart(name: &str) -> Result<bool> {
             .await
         }
         "wallpaper" => {
-            stop(Target::Name("awww-daemon"), libc::SIGTERM)?;
+            if !wallpaper::daemon_ready().unwrap_or(false) {
+                stop(Target::Name("awww-daemon"), libc::SIGTERM)?;
+            }
             wallpaper::run("wallpaper", &["init".into()]).await?;
             Ok(running(Target::Name("awww-daemon")) || !wallpaper::configured())
         }

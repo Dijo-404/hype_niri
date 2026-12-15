@@ -483,24 +483,43 @@ class RuntimeTests(RuntimeFixture):
         self.assertFalse(self.log.exists())
         self.assertEqual(self.niri_actions(), [])
 
-    def test_reload_reports_wallpaper_failed_while_its_lock_is_held(self):
+    def reload_wallpaper_while_its_lock_is_held(self, daemon, script):
         self.mock(
-            "awww-daemon",
-            'printf "%s" "$$" > "$FIXTURE_ROOT/awww.pid"\nwhile :; do sleep 0.05; done',
+            "awww-daemon", 'printf "%s" "$$" > "$FIXTURE_ROOT/awww.pid"\n' + daemon
         )
         current = self.home / ".local/state/niri/current_wallpaper"
         current.parent.mkdir(parents=True)
         current.touch()
         with (self.runtime / "hype-wallpaper.lock").open("w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            failed = self.isolated(
-                "awww-daemon &\n"
-                'wait_for "$FIXTURE_ROOT/awww.pid"\n'
-                "if control reload-desktop wallpaper; then exit 3; fi\n"
-                '! kill -0 "$(cat "$FIXTURE_ROOT/awww.pid")"',
+            return self.isolated(
+                'awww-daemon &\nwait_for "$FIXTURE_ROOT/awww.pid"\n' + script,
                 extra_env=SESSION,
             )
+
+    def test_reload_reports_wallpaper_failed_while_its_lock_is_held(self):
+        failed = self.reload_wallpaper_while_its_lock_is_held(
+            "while :; do sleep 0.05; done",
+            "if control reload-desktop wallpaper; then exit 3; fi\n"
+            '! kill -0 "$(cat "$FIXTURE_ROOT/awww.pid")"',
+        )
         self.assertIn("Wallpaper did not become ready", failed.stderr)
+
+    def test_reload_keeps_a_daemon_that_answers_ping_while_its_lock_is_held(self):
+        self.reload_wallpaper_while_its_lock_is_held(
+            "/usr/bin/python3 -c 'import os, socket, struct\n"
+            "server = socket.socket(socket.AF_UNIX)\n"
+            'server.bind(os.environ["XDG_RUNTIME_DIR"] + "/" + os.environ["WAYLAND_DISPLAY"] + "-awww-daemon.sock")\n'
+            "server.listen()\n"
+            "while True:\n"
+            "    conn = server.accept()[0]\n"
+            '    code = struct.unpack("=QQ", conn.recv(16, socket.MSG_WAITALL))[0]\n'
+            '    conn.sendall(struct.pack("=QQ", 6 if code == 0 else 5, 0))\n'
+            "    conn.close()'",
+            'wait_for "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY-awww-daemon.sock"\n'
+            "control reload-desktop wallpaper\n"
+            'kill -0 "$(cat "$FIXTURE_ROOT/awww.pid")"',
+        )
 
     def test_menu_toggle_closes_existing_menu_and_reopens_after_cancel(self):
         self.mock("wofi", "while :; do sleep 0.05; done")
