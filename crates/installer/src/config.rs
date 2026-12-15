@@ -495,23 +495,23 @@ impl Installer {
                         Some(0o644),
                         true,
                     )?;
-                    // Keep the previous Niri binding usable until its configuration is replaced.
-                    for (name, program) in LEGACY_CONTROLS
-                        .iter()
-                        .copied()
-                        .map(|name| (name, "hype-control"))
-                        .chain([("notch", "hype-notch")])
-                    {
-                        let path = staged.join(format!("{name}.sh"));
-                        remove_file(&path)?;
-                        symlink(program, path)?;
+                    // Keep the old before-sleep hook until the new watcher has acquired its inhibitor.
+                    for name in WAYBAR_COMPATIBILITY.iter().chain(&["prepare-sleep"]) {
+                        symlink("hype-control", staged.join(format!("{name}.sh")))?;
                     }
                     write_file(
                         &staged.join("auto-power-profile.sh"),
                         AUTO_POWER_TRANSITION,
                         0o755,
                     )?;
+                    let retired: Vec<_> = LEGACY_CONTROLS
+                        .iter()
+                        .chain(&["notch"])
+                        .map(|name| format!("{name}.sh"))
+                        .collect();
+                    keep_user_entries(&config.join(dir), &staged, &retired)?;
                 }
+                "hypr" => keep_user_entries(&config.join(dir), &staged, &[])?,
                 "waybar" => {
                     let path = staged.join("config.jsonc");
                     let contents = fs::read_to_string(&path)?;
@@ -582,14 +582,6 @@ impl Installer {
         self.configure_blueman_wrapper()?;
         for dir in DESKTOP_DIRS {
             self.note(format_args!("Copied {dir} to ~/.config/{dir}"));
-        }
-
-        for name in LEGACY_CONTROLS.iter().copied().chain(["notch"]) {
-            // Keep the old before-sleep hook until the new watcher has acquired its inhibitor.
-            if WAYBAR_COMPATIBILITY.contains(&name) || name == "prepare-sleep" {
-                continue;
-            }
-            remove_legacy_link(&config.join(format!("scripts/{name}.sh")))?;
         }
         let control = config.join("scripts/hype-control");
         let _ = self.output(path_arg(&control)?, &["display-scale", "--no-reload"]);
@@ -1459,6 +1451,21 @@ fn publish_config_dirs(stage: tempfile::TempDir, config: &Path, dirs: &[&str]) -
             return Err(cause.into());
         }
         published.push((staged, installed));
+    }
+    Ok(())
+}
+
+fn keep_user_entries(live: &Path, staged: &Path, retired: &[String]) -> io::Result<()> {
+    let entries = match fs::read_dir(live) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        entries => entries?,
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        if !retired.iter().any(|retired| name == retired.as_str()) {
+            copy_entry(&entry.path(), &staged.join(name), true)?;
+        }
     }
     Ok(())
 }

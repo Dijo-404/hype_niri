@@ -542,6 +542,18 @@ fn binaries_are_executable_and_legacy_links_retire_after_publish() {
         installer.user(".config/scripts/fullscreen-toggle.sh"),
         "legacy script",
     );
+    symlink("hype-notch", installer.user(".config/scripts/notch.sh")).unwrap();
+    write(installer.user(".config/scripts/hype-control"), "old binary");
+    write(installer.user(".config/scripts/backup.sh"), "user script");
+    write(
+        installer.user(".config/hypr/hyprland.conf"),
+        "Hyprland session",
+    );
+    write(installer.user(".config/hypr/hypridle.conf"), "old idle");
+    write(
+        installer.source.join("config/hypr/hypridle.conf"),
+        "new idle",
+    );
     installer.copy_configs().unwrap();
     let uid = unsafe { libc::getuid() }.to_string();
     assert!(fake.called("pkill", &["-USR2", "-x", "-U", &uid, "waybar"]));
@@ -566,6 +578,23 @@ fn binaries_are_executable_and_legacy_links_retire_after_publish() {
             "{entry}"
         );
     }
+    assert_eq!(
+        fs::read_to_string(scripts.join("hype-control")).unwrap(),
+        "staged executable"
+    );
+    assert_eq!(
+        fs::read_to_string(scripts.join("backup.sh")).unwrap(),
+        "user script"
+    );
+    let hypr = installer.user(".config/hypr");
+    assert_eq!(
+        fs::read_to_string(hypr.join("hyprland.conf")).unwrap(),
+        "Hyprland session"
+    );
+    assert_eq!(
+        fs::read_to_string(hypr.join("hypridle.conf")).unwrap(),
+        "new idle"
+    );
     for helper in WAYBAR_COMPATIBILITY
         .iter()
         .copied()
