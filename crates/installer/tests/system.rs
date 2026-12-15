@@ -977,6 +977,27 @@ fn stealth_rolls_back_after_live_visudo_or_final_tor_check_fails() {
 }
 
 #[test]
+fn stealth_rollback_keeps_a_dangling_link_where_a_folder_belongs() {
+    let mut f = Fixture::new();
+    let payload = f.prepare_stealth();
+    let sudoers = f.installer.system("/etc/sudoers.d");
+    std::os::unix::fs::symlink("missing", &sudoers).unwrap();
+    let result = f
+        .installer
+        .install_stealth(&payload)
+        .unwrap_err()
+        .to_string();
+    assert!(result.contains("previous files restored"), "{result}");
+    f.assert_legacy_restored();
+    assert_eq!(fs::read_link(&sudoers).unwrap(), Path::new("missing"));
+    assert!(
+        !f.installer
+            .system("/etc/systemd/system/tor.service.d")
+            .exists()
+    );
+}
+
+#[test]
 fn stealth_migrates_existing_files_and_reinstalls_without_duplicate_tor_includes() {
     let mut f = Fixture::new();
     let payload = f.prepare_stealth();
@@ -1025,6 +1046,13 @@ fn stealth_migrates_existing_files_and_reinstalls_without_duplicate_tor_includes
                 .exists()
         );
     }
+    let verify = format!(
+        "systemd-analyze verify {} tor.service",
+        f.installer
+            .system("/etc/systemd/system/stealth.service")
+            .display()
+    );
+    assert!(f.log().contains(&verify));
     let backups = |f: &Fixture| {
         fs::read_dir(f.installer.system("/var/backups/stealth"))
             .unwrap()

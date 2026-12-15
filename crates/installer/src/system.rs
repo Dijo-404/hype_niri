@@ -1829,11 +1829,13 @@ impl Installer {
             .keep();
         let torrc_backup = self.backup_stealth_files(&backup)?;
 
-        let created: Vec<_> = STEALTH_DIRECTORIES
-            .iter()
-            .map(|(path, _)| self.system(path))
-            .filter(|path| !path.is_dir())
-            .collect();
+        let mut created = Vec::new();
+        for (path, _) in STEALTH_DIRECTORIES {
+            let path = self.system(path);
+            if !path_exists(&path)? {
+                created.push(path);
+            }
+        }
         let old_unit_enabled = self.system(OLD_UNIT).exists()
             && self.succeeded(
                 "systemctl",
