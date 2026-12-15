@@ -1646,7 +1646,9 @@ fn trim_failure_names_each_backup_it_could_not_restore() {
         .find(|line| line.contains("TRIM setup is incomplete"))
         .unwrap();
     assert!(report.contains("sudo mkinitcpio -P. Could not restore every file"));
-    assert!(report.contains("copy these backups back by hand: /etc/kernel/cmdline.hype-niri-"));
+    assert!(report.contains(
+        "copy these backups back by hand, then run sudo mkinitcpio -P: /etc/kernel/cmdline.hype-niri-"
+    ));
     assert!(!report.contains("crypttab"), "{report}");
     assert_eq!(backups(&f, "/etc/kernel/cmdline").len(), 1);
 }
@@ -1977,9 +1979,13 @@ fn trim_rebuild_failure_warns_without_stopping_the_system_phase() {
             .iter()
             .any(|line| { line.contains("TRIM setup is incomplete") && line.contains("restored") })
     );
-    assert!(
-        f.log()
-            .contains(&"sudo systemctl enable --now NetworkManager.service".into())
+    let log = f.log();
+    assert!(log.contains(&"sudo systemctl enable --now NetworkManager.service".into()));
+    assert_eq!(
+        log.iter()
+            .filter(|call| *call == "sudo mkinitcpio -P")
+            .count(),
+        2
     );
     assert_eq!(
         fs::read_to_string(f.installer.system("/etc/kernel/cmdline")).unwrap(),

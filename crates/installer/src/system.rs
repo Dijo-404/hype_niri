@@ -836,8 +836,8 @@ impl Installer {
                 ));
             }
             if initramfs {
-                self.privileged("mkinitcpio", &["-P"])?;
                 rebuilt = true;
+                self.privileged("mkinitcpio", &["-P"])?;
             }
             if grub {
                 self.privileged("grub-mkconfig", &["-o", GRUB_CONFIG])?;

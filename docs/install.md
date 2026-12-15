@@ -314,7 +314,7 @@ The installer edits the files that carry `cryptdevice=` or `rd.luks.*` options f
 3. The `options` lines of systemd-boot entries in `/boot/loader/entries/`.
 4. The options column of `/etc/crypttab.initramfs`, where it adds `discard`. Then it runs `sudo mkinitcpio -P`.
 
-The installer reads files that only root can read, such as those under a `0700` `/boot`, with `sudo`. When a file cannot be read, it changes nothing. When `mkinitcpio`, `grub-mkconfig` or `/boot/grub/grub.cfg` is missing, it reports what is missing and changes nothing. Each changed file keeps a copy next to it, named `<file>.hype-niri-<seconds>.bak`. When a write or rebuild fails, the installer restores the previous files and runs `sudo mkinitcpio -P` again if the initramfs was already rebuilt, so the next run tries again. It lists every file it could not restore with its backup copy. TRIM starts after the next reboot.
+The installer reads files that only root can read, such as those under a `0700` `/boot`, with `sudo`. When a file cannot be read, it changes nothing. When `mkinitcpio`, `grub-mkconfig` or `/boot/grub/grub.cfg` is missing, it reports what is missing and changes nothing. Each changed file keeps a copy next to it, named `<file>.hype-niri-<seconds>.bak`. When a write or rebuild fails, the installer restores the previous files and runs `sudo mkinitcpio -P` again if it had started rebuilding the initramfs, so the next run tries again. It lists every file it could not restore with its backup copy. TRIM starts after the next reboot.
 
 When no file names the disk, the installer prints this command for LUKS2 disks. Replace `<name>` with the mapping name of the disk, for example `root`. The command asks for the disk passphrase:
 
