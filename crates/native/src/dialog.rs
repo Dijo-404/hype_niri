@@ -56,7 +56,7 @@ const STYLE: &str = r#"
     #hype-native-dialog button { margin: 8px; }
 "#;
 
-fn window(title: &str, width: i32, height: i32) -> Result<Option<gtk::ApplicationWindow>> {
+fn application() -> Result<Option<gtk::Application>> {
     gtk::init().map_err(|e| err(format!("Cannot open desktop dialog: {e}")))?;
     let application = APPLICATION.with(|slot| -> Result<gtk::Application> {
         if let Some(application) = slot.borrow().as_ref() {
@@ -82,6 +82,18 @@ fn window(title: &str, width: i32, height: i32) -> Result<Option<gtk::Applicatio
         }
         return Ok(None);
     }
+    Ok(Some(application))
+}
+
+/// Takes the dialog slot before a caller prepares its data; false means an open dialog was toggled.
+pub fn claim() -> Result<bool> {
+    Ok(application()?.is_some())
+}
+
+fn window(title: &str, width: i32, height: i32) -> Result<Option<gtk::ApplicationWindow>> {
+    let Some(application) = application()? else {
+        return Ok(None);
+    };
     let window = gtk::ApplicationWindow::builder()
         .application(&application)
         .title(title)
@@ -127,6 +139,10 @@ async fn show(window: &gtk::ApplicationWindow, focus: &impl IsA<gtk::Widget>) {
     focus.grab_focus();
     let _ = closed.await;
     window.destroy();
+    // Free the bus name for later hotkeys; with no window left, run just shuts down and unregisters.
+    if let Some(application) = APPLICATION.with(|slot| slot.borrow_mut().take()) {
+        application.run_with_args::<&str>(&[]);
+    }
 }
 
 pub async fn choose(title: &str, choices: &[String]) -> Result<Option<usize>> {
@@ -691,7 +707,27 @@ mod tests {
         glib::MainContext::default().block_on(search_password_qr_and_remote_toggle());
     }
 
+    fn control_name_owned() -> bool {
+        let bus = gio::bus_get_sync(gio::BusType::Session, None::<&gio::Cancellable>).unwrap();
+        bus.call_sync(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "NameHasOwner",
+            Some(&("dev.hype_niri.Control",).to_variant()),
+            Some(glib::VariantTy::new("(b)").unwrap()),
+            gio::DBusCallFlags::NONE,
+            -1,
+            None::<&gio::Cancellable>,
+        )
+        .unwrap()
+        .get::<(bool,)>()
+        .unwrap()
+        .0
+    }
+
     async fn search_password_qr_and_remote_toggle() {
+        assert!(claim().unwrap() && control_name_owned());
         interact(|window| {
             let children = widgets(window.upcast_ref());
             let search = children
@@ -731,6 +767,7 @@ mod tests {
                 .unwrap(),
             Some(1)
         );
+        assert!(!control_name_owned());
         interact(|window| {
             press_picker_key(&window, gtk::gdk::Key::r, gtk::gdk::ModifierType::empty());
         });
