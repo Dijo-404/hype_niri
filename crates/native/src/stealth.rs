@@ -2220,6 +2220,9 @@ mod tests {
         )
     }
     fn run(future: impl std::future::Future<Output = ()>) {
+        let _gio = crate::GIO_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         glib::MainContext::new().block_on(future)
     }
     #[test]

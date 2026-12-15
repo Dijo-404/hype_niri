@@ -46,6 +46,9 @@ mod tests {
     use super::*;
     #[test]
     fn actions_reach_the_root_helper_and_report_its_failure() {
+        let _gio = crate::GIO_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let root = tempfile::tempdir().unwrap();
         let helper = root.path().join("stealth");
         let log = root.path().join("log");

@@ -723,6 +723,9 @@ mod tests {
     }
     #[test]
     fn only_missing_objects_count_as_vanished() {
+        let _gio = crate::GIO_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (name, gone) in [
             ("org.freedesktop.DBus.Error.UnknownObject", true),
             ("org.freedesktop.DBus.Error.UnknownMethod", true),
