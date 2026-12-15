@@ -946,12 +946,28 @@ from gi.repository import Gio, Gtk
 app = Gtk.Application(application_id="org.blueman.Manager")
 
 
+responses = []
+
+
+def respond(dialog, response, name):
+    dialog.destroy()
+    print(name, response, flush=True)
+    responses.append(name)
+    if len(responses) == 2:
+        app.quit()
+
+
+def notice(title, text, name):
+    dialog = Gtk.MessageDialog(title=title, text=text)
+    dialog.set_name("NotificationDialog")
+    dialog.connect("response", respond, name)
+    dialog.show()
+
+
 def notify(*_):
     print("quit", flush=True)
-    dialog = Gtk.MessageDialog(text="Device connected")
-    dialog.set_name("NotificationDialog")
-    dialog.connect("response", lambda _dialog, response: (print(response), app.quit()))
-    dialog.show()
+    notice("Bluetooth", "Confirm passkey 123456", "passkey")
+    notice("Blueman", "Device connected", "notice")
 
 
 def activate(app):
@@ -967,7 +983,7 @@ raise SystemExit(app.run([]))
 
 
 class BluemanModuleTests(RuntimeFixture):
-    def test_escape_quits_manager_and_notifications_close_themselves(self):
+    def test_escape_quits_manager_and_only_plain_notifications_close_themselves(self):
         module = self.binary.with_name("libhype_blueman_keys.so")
         self.assertTrue(module.is_file(), f"Build the workspace first: {module}")
         env = self.native_gui() | {
@@ -1003,10 +1019,42 @@ class BluemanModuleTests(RuntimeFixture):
                     check=True,
                     timeout=3,
                 )
+                for _ in range(500):
+                    if client.poll() is not None:
+                        self.fail(client.stderr.read())
+                    names = {
+                        node.get("name")
+                        for node in windows(
+                            json.loads(
+                                subprocess.check_output(
+                                    [self.gui_swaymsg, "-t", "get_tree"], env=env
+                                )
+                            )
+                        )
+                    }
+                    if "Blueman" not in names and "Bluetooth" in names:
+                        break
+                    time.sleep(0.02)
+                else:
+                    self.fail(f"Only the plain notification should close: {names}")
+                subprocess.run(
+                    [self.gui_swaymsg, '[title="^Bluetooth$"]', "focus"],
+                    env=env,
+                    check=True,
+                    capture_output=True,
+                )
+                subprocess.run(
+                    [self.gui_wtype, "-s", "100", "-k", "Escape"],
+                    env=env,
+                    check=True,
+                    timeout=3,
+                )
                 stdout, stderr = client.communicate(timeout=10)
             finally:
                 client.kill()
-        self.assertEqual(stdout.split(), ["quit", "-4"], stderr)
+        self.assertEqual(
+            stdout.split(), ["quit", "notice", "-4", "passkey", "-4"], stderr
+        )
 
 
 if __name__ == "__main__":
