@@ -460,7 +460,6 @@ fn gtk4_parity_and_native_dbus() {
         assert_eq!(notices[1].0, 7);
         assert_eq!(notices[1].2, "Disconnected");
     }
-    // A focus deadline that passed during suspend completes on resume.
     shared
         .timer
         .borrow_mut()
@@ -638,7 +637,10 @@ fn gtk4_parity_and_native_dbus() {
     until(|| shared.shelf_files().len() == 1);
     let pasted = std::fs::read(shared.shelf_files()[0].path()).unwrap();
     assert!(crate::shelf::is_png(&pasted));
-    // One decode fills the preview on every view.
+    shared.clear_files();
+    let screenshot = CachedFile::screenshot(&fixture.path().join("cache"), &pasted).unwrap();
+    shared.store_files(vec![screenshot]);
+    view.show_shelf_message("probe");
     until(|| {
         shared.views.borrow().iter().all(|view| {
             view.shelf_items
@@ -648,6 +650,7 @@ fn gtk4_parity_and_native_dbus() {
                 .is_some_and(|preview| preview.is::<gtk::Picture>())
         })
     });
+    assert_eq!(view.shelf_message.text(), "probe");
     shared.clear_files();
     view.open_shelf();
     clipboard
@@ -671,6 +674,21 @@ fn gtk4_parity_and_native_dbus() {
     assert_eq!(view.shelf_message.text(), "The shelf holds up to 64 files");
     assert!(view.shelf_message.property::<bool>("visible"));
     assert_eq!(shared.shelf_files().len(), MAX_ITEMS);
+    shared.remove_file(shared.shelf_files()[0].path());
+    assert!(!view.shelf_message.property::<bool>("visible"));
+    let dropped = (0..3)
+        .map(|index| {
+            let path = fixture.path().join(format!("drop {index}"));
+            std::fs::write(&path, "dropped").unwrap();
+            path
+        })
+        .collect();
+    view.store_paths(dropped, 3);
+    until(|| view.shelf_message.text() == "The shelf holds up to 64 files");
+    let files = shared.shelf_files();
+    assert_eq!(files.len(), MAX_ITEMS);
+    assert!(files[MAX_ITEMS - 1].path().ends_with("drop 0"));
+    drop(files);
     shared.clear_files();
     view.collapse();
     let other = shared.views.borrow()[1].clone();

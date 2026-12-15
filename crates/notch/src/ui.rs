@@ -10,6 +10,7 @@ use gtk::{cairo, gdk, gio, glib, prelude::*};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::{
     cell::{Cell, RefCell},
+    path::PathBuf,
     rc::{Rc, Weak},
     time::Duration,
 };
@@ -960,7 +961,7 @@ impl View {
                 return false;
             };
             let files = files.files();
-            let mut paths: Vec<_> = files
+            let paths: Vec<_> = files
                 .iter()
                 .filter(|file| file.is_native())
                 .filter_map(gio::File::path)
@@ -969,38 +970,7 @@ impl View {
                 this.show_shelf_message("Drop a local file");
                 return false;
             }
-            let room = this
-                .shared
-                .upgrade()
-                .map_or(0, |shared| shared.shelf_room());
-            let full = paths.len() > room;
-            paths.truncate(room);
-            let weak = Rc::downgrade(&this);
-            let shared = this.shared.clone();
-            let root = cache_dir();
-            let count = files.len();
-            glib::spawn_future_local(async move {
-                let result = gio::spawn_blocking(move || {
-                    paths
-                        .into_iter()
-                        .filter_map(|path| CachedFile::copy(&root, path).ok())
-                        .collect::<Vec<_>>()
-                })
-                .await
-                .unwrap_or_default();
-                let failed = result.len() != count;
-                if let Some(shared) = shared.upgrade() {
-                    shared.store_files(result);
-                }
-                if let Some(this) = weak.upgrade() {
-                    if full {
-                        this.show_shelf_message(&shelf_full());
-                    } else if failed {
-                        this.show_shelf_message("Some files could not be stored");
-                    }
-                }
-                trim_heap();
-            });
+            this.store_paths(paths, files.len());
             true
         });
         // Attach to the window so the collapsed pill can receive a file drag.
@@ -1010,6 +980,39 @@ impl View {
             shared
                 .upgrade()
                 .map_or_else(Vec::new, |shared| shared.shelf_files())
+        });
+    }
+    fn store_paths(self: &Rc<Self>, mut paths: Vec<PathBuf>, count: usize) {
+        let room = self
+            .shared
+            .upgrade()
+            .map_or(0, |shared| shared.shelf_room());
+        let full = paths.len() > room;
+        paths.truncate(room);
+        let weak = Rc::downgrade(self);
+        let shared = self.shared.clone();
+        let root = cache_dir();
+        glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(move || {
+                paths
+                    .into_iter()
+                    .filter_map(|path| CachedFile::copy(&root, path).ok())
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .unwrap_or_default();
+            let failed = result.len() != count;
+            let stored = shared
+                .upgrade()
+                .is_none_or(|shared| shared.store_files(result));
+            if let Some(this) = weak.upgrade() {
+                if full || !stored {
+                    this.show_shelf_message(&shelf_full());
+                } else if failed {
+                    this.show_shelf_message("Some files could not be stored");
+                }
+            }
+            trim_heap();
         });
     }
     fn paste_to_shelf(self: &Rc<Self>) {
@@ -1055,8 +1058,11 @@ impl View {
             })
             .await;
             if let Ok(Ok(file)) = result {
-                if let Some(shared) = shared.upgrade() {
-                    shared.store_files(vec![file]);
+                if let Some(shared) = shared.upgrade()
+                    && !shared.store_files(vec![file])
+                    && let Some(this) = weak.upgrade()
+                {
+                    this.show_shelf_message(&shelf_full());
                 }
             } else if let Some(this) = weak.upgrade() {
                 this.show_shelf_message("Could not store screenshot");
@@ -1154,19 +1160,28 @@ impl View {
             } else {
                 item.append(&image);
             }
-            if content_type.starts_with("image/") && !file.thumbnail_started.replace(true) {
-                let path = gio::File::for_path(file.path());
-                let file = Rc::downgrade(file);
-                let shared = self.shared.clone();
-                glib::spawn_future_local(async move {
-                    let preview = thumbnail(path).await.map(|texture| texture.upcast());
-                    if let Some(file) = file.upgrade()
-                        && file.thumbnail.get_or_init(|| preview).is_some()
-                        && let Some(shared) = shared.upgrade()
-                    {
-                        shared.sync_shelf();
-                    }
-                });
+            if content_type.starts_with("image/") && file.thumbnail.get().is_none() {
+                let mut waiting = file.waiting.borrow_mut();
+                waiting.push(image.downgrade().into());
+                if waiting.len() == 1 {
+                    let path = gio::File::for_path(file.path());
+                    let file = Rc::downgrade(file);
+                    glib::spawn_future_local(async move {
+                        let preview = thumbnail(path).await.map(|texture| texture.upcast());
+                        let Some(file) = file.upgrade() else {
+                            return;
+                        };
+                        let waiting = file.waiting.take();
+                        if let Some(preview) = file.thumbnail.get_or_init(|| preview) {
+                            for image in waiting.iter().filter_map(|image| image.upgrade()) {
+                                if let Some(item) = image.parent().and_downcast::<gtk::Box>() {
+                                    item.prepend(&shelf_preview(preview));
+                                    item.remove(&image);
+                                }
+                            }
+                        }
+                    });
+                }
             }
             let text = label(&stem.to_string_lossy(), "");
             text.set_xalign(0.5);

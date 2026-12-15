@@ -168,11 +168,13 @@ impl Controller {
     pub fn shelf_room(&self) -> usize {
         MAX_ITEMS.saturating_sub(self.shelf_files().len())
     }
-    pub fn store_files(self: &Rc<Self>, files: Vec<CachedFile>) {
-        if !files.is_empty() {
-            self.shelf.borrow_mut().add(files, SystemTime::now());
-            self.sync_shelf();
+    pub fn store_files(self: &Rc<Self>, files: Vec<CachedFile>) -> bool {
+        if files.is_empty() {
+            return true;
         }
+        let stored = self.shelf.borrow_mut().add(files, SystemTime::now());
+        self.sync_shelf();
+        stored
     }
     pub fn remove_file(self: &Rc<Self>, path: &Path) {
         if self.shelf.borrow_mut().remove(path) {
@@ -186,7 +188,7 @@ impl Controller {
     pub fn keep_shelf(&self) {
         self.shelf.take().keep();
     }
-    pub fn sync_shelf(self: &Rc<Self>) {
+    fn sync_shelf(self: &Rc<Self>) {
         if let Some(source) = self.shelf_source.take() {
             source.remove();
         }

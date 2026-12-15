@@ -1,6 +1,6 @@
 use gtk::{gdk, gdk_pixbuf, gio, glib, prelude::*};
 use std::{
-    cell::{Cell, OnceCell},
+    cell::{OnceCell, RefCell},
     ffi::OsStr,
     fs, io,
     os::unix::{
@@ -29,7 +29,7 @@ pub struct CachedFile {
     _directory: ItemDir,
     _lock: fs::File,
     pub thumbnail: OnceCell<Option<gdk::Texture>>,
-    pub thumbnail_started: Cell<bool>,
+    pub waiting: RefCell<Vec<glib::SendWeakRef<gtk::Image>>>,
 }
 
 struct ItemDir(PathBuf);
@@ -85,6 +85,7 @@ fn stored(directory: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
     let Ok(marker) = fs::read(directory.join(MARKER)) else {
         let file = fs::read_dir(directory).ok()?.flatten().find(|entry| {
             entry.file_type().is_ok_and(|kind| kind.is_file())
+                && entry.file_name() != MARKER
                 && !temporary(&entry.file_name().to_string_lossy())
         })?;
         return Some((file.path(), None));
@@ -125,7 +126,7 @@ fn prune_item(item: fs::DirEntry, now: SystemTime) -> io::Result<Option<(CachedF
                                 _directory: ItemDir(item.path()),
                                 _lock: lock,
                                 thumbnail: OnceCell::new(),
-                                thumbnail_started: Cell::new(false),
+                                waiting: RefCell::default(),
                             },
                             expires,
                         )));
@@ -183,7 +184,7 @@ impl CachedFile {
             _directory: directory,
             _lock: lock,
             thumbnail: OnceCell::new(),
-            thumbnail_started: Cell::new(false),
+            waiting: RefCell::default(),
         })
     }
 
@@ -254,7 +255,8 @@ pub async fn thumbnail(file: gio::File) -> Option<gdk::MemoryTexture> {
 pub struct Shelf(Vec<(Rc<CachedFile>, SystemTime)>);
 
 impl Shelf {
-    pub fn add(&mut self, files: Vec<CachedFile>, now: SystemTime) {
+    pub fn add(&mut self, files: Vec<CachedFile>, now: SystemTime) -> bool {
+        let mut stored = true;
         for file in files {
             let existing = file.source.as_ref().and_then(|source| {
                 self.0
@@ -264,10 +266,13 @@ impl Shelf {
             let entry = (Rc::new(file), now + LIFETIME);
             if let Some(existing) = existing {
                 *existing = entry;
-            } else {
+            } else if self.0.len() < MAX_ITEMS {
                 self.0.push(entry);
+            } else {
+                stored = false;
             }
         }
+        stored
     }
 
     pub fn restore(&mut self, file: CachedFile, expires: SystemTime) {
@@ -389,6 +394,10 @@ mod tests {
             fs::write(directory.join(lock), "editor").unwrap();
         }
         exit(copied);
+        let marker = root.join("item-marker");
+        fs::create_dir(&marker).unwrap();
+        fs::write(marker.join(MARKER), "missing").unwrap();
+        fs::set_permissions(marker.join(MARKER), fs::Permissions::from_mode(0o000)).unwrap();
         let unreadable = root.join("item-unreadable");
         fs::DirBuilder::new()
             .mode(0o000)
@@ -398,6 +407,7 @@ mod tests {
         fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o700)).unwrap();
         let [(file, expires)] = <[_; 1]>::try_from(restored).ok().unwrap();
         assert_eq!(file.path(), path);
+        assert!(!marker.exists());
         let mut shelf = Shelf::default();
         shelf.restore(file, expires);
         shelf.add(
@@ -469,5 +479,28 @@ mod tests {
             .collect();
         shelf.keep();
         assert!(kept.iter().all(|path| path.is_file()));
+    }
+
+    #[test]
+    fn full_shelf_refuses_new_files_but_refreshes_known_ones() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("cache");
+        let copy = |index: usize| {
+            let source = fixture.path().join(index.to_string());
+            fs::write(&source, "item").unwrap();
+            CachedFile::copy(&root, source).unwrap()
+        };
+        let mut shelf = Shelf::default();
+        let start = SystemTime::now();
+        assert!(shelf.add((0..MAX_ITEMS).map(copy).collect(), start));
+        assert!(!shelf.add(vec![copy(MAX_ITEMS)], start));
+        assert_eq!(shelf.files().len(), MAX_ITEMS);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), MAX_ITEMS);
+        let later = start + Duration::from_secs(60);
+        assert!(shelf.add(vec![copy(0)], later));
+        assert_eq!(shelf.files().len(), MAX_ITEMS);
+        assert_eq!(shelf.next_expiry(), Some(start + LIFETIME));
+        shelf.expire(start + LIFETIME);
+        assert_eq!(shelf.files().len(), 1);
     }
 }
