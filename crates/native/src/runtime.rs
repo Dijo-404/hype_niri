@@ -2,6 +2,7 @@ use crate::{Result, err};
 use gtk::glib;
 use std::os::unix::process::CommandExt;
 use std::{
+    ffi::OsString,
     fs::{self, File, OpenOptions, TryLockError},
     io::Write,
     ops::Range,
@@ -23,14 +24,16 @@ pub fn home() -> Result<PathBuf> {
         .ok_or_else(|| err("HOME is unset"))
 }
 pub fn config_dir() -> PathBuf {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home().unwrap_or_default().join(".config"))
+    xdg_dir(std::env::var_os("XDG_CONFIG_HOME"), ".config")
 }
 pub fn state_dir() -> PathBuf {
-    std::env::var_os("XDG_STATE_HOME")
+    xdg_dir(std::env::var_os("XDG_STATE_HOME"), ".local/state")
+}
+fn xdg_dir(value: Option<OsString>, fallback: &str) -> PathBuf {
+    value
         .map(PathBuf::from)
-        .unwrap_or_else(|| home().unwrap_or_default().join(".local/state"))
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home().unwrap_or_default().join(fallback))
 }
 pub fn uid() -> u32 {
     unsafe { libc::geteuid() }
@@ -346,6 +349,20 @@ mod tests {
         assert_eq!(parse_start_time("123 bad"), None);
         assert_eq!(parse_start_time("123 (bad) S"), None);
         assert!(start_time(std::process::id()).is_some());
+    }
+    #[test]
+    fn xdg_dirs_ignore_empty_and_relative_values() {
+        let home = home().unwrap();
+        for value in [None, Some(""), Some("relative/config")] {
+            assert_eq!(
+                xdg_dir(value.map(OsString::from), ".config"),
+                home.join(".config")
+            );
+        }
+        assert_eq!(
+            xdg_dir(Some("/custom/config".into()), ".config"),
+            Path::new("/custom/config")
+        );
     }
     #[test]
     fn locks_are_exclusive_until_released() {

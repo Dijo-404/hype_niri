@@ -260,7 +260,7 @@ async fn restart(name: &str) -> Result<bool> {
             .await
         }
         "tray" => {
-            let applets: Vec<_> = helpers::tray_applets()?
+            let applets: Vec<_> = helpers::tray_applets()
                 .into_iter()
                 .map(|(applet, _)| applet)
                 .filter(|applet| installed(Path::new(applet)))
@@ -320,7 +320,7 @@ async fn reload() -> Result<()> {
     let exe = env::current_exe()?;
     let components = plan(
         &runtime::home()?.join(".config/scripts"),
-        &helpers::tray_applets()?,
+        &helpers::tray_applets(),
         installed,
     );
     let began = Instant::now();
