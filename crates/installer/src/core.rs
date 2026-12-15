@@ -16,6 +16,7 @@ use std::{
 };
 
 pub const CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
+const MIRROR_MARKER: &str = "# Ranked by Hype Niri\n";
 
 pub type Phase = fn(&mut Installer) -> Result<()>;
 pub const PACKAGE_PHASES: &[(&str, Phase)] = &[
@@ -197,36 +198,24 @@ impl Installer {
             fs::File::open(self.source.join(&asset))
                 .map_err(|cause| error(format!("Required source asset {asset}: {cause}")))?;
         }
-        if self.runner.available("curl") {
-            if !self
-                .output(
-                    "curl",
-                    &[
-                        "--connect-timeout",
-                        "5",
-                        "--max-time",
-                        "15",
-                        "-fsS",
-                        "https://archlinux.org",
-                    ],
-                )?
-                .success()
-            {
-                return Err(error("Network preflight failed"));
-            }
-        } else if self.runner.available("wget") {
-            if !self
-                .output(
-                    "wget",
-                    &["--timeout=5", "--spider", "-q", "https://archlinux.org"],
-                )?
-                .success()
-            {
-                return Err(error("Network preflight failed"));
-            }
-        } else {
+        if !self
+            .output(
+                "curl",
+                &[
+                    "--connect-timeout",
+                    "5",
+                    "--max-time",
+                    "15",
+                    "-fsS",
+                    "-o",
+                    "/dev/null",
+                    "https://archlinux.org",
+                ],
+            )
+            .is_ok_and(|reply| reply.success())
+        {
             self.warn(format_args!(
-                "Network preflight unavailable; package operations will report network failures"
+                "Could not reach archlinux.org. A mirror refresh may fail; package downloads use your mirrors."
             ));
         }
         Ok(())
@@ -235,7 +224,8 @@ impl Installer {
         const MIRROR_BACKUP: &str = "/etc/pacman.d/mirrorlist.hype-niri.bak";
         const MIRROR_REFRESH_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
         let destination = self.system("/etc/pacman.d/mirrorlist");
-        let fresh = self.system(MIRROR_BACKUP).exists()
+        let fresh = fs::read_to_string(&destination)
+            .is_ok_and(|mirrors| mirrors.starts_with(MIRROR_MARKER))
             && fs::metadata(&destination)
                 .and_then(|mirrors| mirrors.modified())
                 .is_ok_and(|ranked| ranked.elapsed().is_ok_and(|age| age < MIRROR_REFRESH_AGE));
@@ -247,7 +237,7 @@ impl Installer {
         if keep {
             return Ok(());
         }
-        if destination.exists() {
+        if destination.exists() && !self.system(MIRROR_BACKUP).exists() {
             self.write_system(MIRROR_BACKUP, &fs::read(&destination)?, 0o644)?;
         }
         let stage = tempfile::NamedTempFile::new()?;
@@ -279,27 +269,20 @@ impl Installer {
         }
         if content.is_empty() {
             let url = "https://archlinux.org/mirrorlist/?country=all&protocol=https&ip_version=4&use_mirror_status=on";
-            let reply = if self.runner.available("curl") {
-                self.output(
-                    "curl",
-                    &["--connect-timeout", "10", "--max-time", "60", "-fsSL", url],
-                )?
-            } else {
-                self.output("wget", &["--timeout=10", "-qO-", url])?
-            };
-            if !reply.success() {
-                return Err(error(
-                    "Mirror download failed; existing mirrorlist retained",
-                ));
-            }
-            if !reply
-                .stdout
-                .lines()
-                .any(|line| line.starts_with("#Server = https://"))
+            let reply = self.output(
+                "curl",
+                &["--connect-timeout", "10", "--max-time", "60", "-fsSL", url],
+            )?;
+            if !reply.success()
+                || !reply
+                    .stdout
+                    .lines()
+                    .any(|line| line.starts_with("#Server = https://"))
             {
-                return Err(error(
-                    "Downloaded mirrorlist contains no HTTPS servers; existing mirrors retained",
+                self.warn(format_args!(
+                    "Could not download a new mirrorlist; existing mirrors retained"
                 ));
+                return Ok(());
             }
             content = reply
                 .stdout
@@ -313,7 +296,11 @@ impl Installer {
                 .join("\n");
             content.push('\n');
         }
-        self.write_system("/etc/pacman.d/mirrorlist", content.as_bytes(), 0o644)
+        self.write_system(
+            "/etc/pacman.d/mirrorlist",
+            format!("{MIRROR_MARKER}{content}").as_bytes(),
+            0o644,
+        )
     }
     fn update_system_packages(&mut self) -> Result<()> {
         if !self.runner.available("pacman") {
@@ -540,29 +527,45 @@ mod tests {
         assert!(calls.borrow().is_empty());
     }
     #[test]
-    fn invalid_mirror_download_preserves_original() {
+    fn failed_mirror_download_keeps_the_original_and_continues() {
         let (_root, mut i, _) = fixture(true);
         i.write_system("/etc/pacman.d/mirrorlist", b"original\n", 0o644)
             .unwrap();
-        assert!(i.refresh_mirrors().is_err());
+        i.refresh_mirrors().unwrap();
+        i.write_system("/etc/pacman.d/mirrorlist", b"second\n", 0o644)
+            .unwrap();
+        i.refresh_mirrors().unwrap();
         assert_eq!(
             fs::read(i.system("/etc/pacman.d/mirrorlist")).unwrap(),
+            b"second\n"
+        );
+        assert_eq!(
+            fs::read(i.system("/etc/pacman.d/mirrorlist.hype-niri.bak")).unwrap(),
             b"original\n"
         );
     }
     #[test]
     fn recently_ranked_mirrors_are_kept_unless_declined() {
+        let ranked = format!("{MIRROR_MARKER}Server = https://mirror/\n");
         let (_root, mut i, calls) = fixture(false);
-        i.write_system("/etc/pacman.d/mirrorlist", b"ranked\n", 0o644)
+        i.write_system("/etc/pacman.d/mirrorlist", ranked.as_bytes(), 0o644)
             .unwrap();
-        i.write_system("/etc/pacman.d/mirrorlist.hype-niri.bak", b"old\n", 0o644)
-            .unwrap();
-        assert!(i.refresh_mirrors().is_err());
+        i.refresh_mirrors().unwrap();
         assert!(!calls.borrow().is_empty());
         let (_root, mut i, calls) = fixture(true);
-        i.write_system("/etc/pacman.d/mirrorlist", b"ranked\n", 0o644)
-            .unwrap();
-        i.write_system("/etc/pacman.d/mirrorlist.hype-niri.bak", b"old\n", 0o644)
+        i.write_system(
+            "/etc/pacman.d/mirrorlist",
+            b"Server = https://other/\n",
+            0o644,
+        )
+        .unwrap();
+        i.refresh_mirrors().unwrap();
+        assert!(
+            !calls.borrow().is_empty(),
+            "a list Hype did not rank is stale"
+        );
+        calls.borrow_mut().clear();
+        i.write_system("/etc/pacman.d/mirrorlist", ranked.as_bytes(), 0o644)
             .unwrap();
         i.refresh_mirrors().unwrap();
         assert!(calls.borrow().is_empty());
@@ -573,7 +576,7 @@ mod tests {
             .unwrap()
             .set_modified(week_old)
             .unwrap();
-        assert!(i.refresh_mirrors().is_err());
+        i.refresh_mirrors().unwrap();
         assert!(!calls.borrow().is_empty());
     }
     #[test]
@@ -635,6 +638,9 @@ mod tests {
         let failure = installer.preflight().unwrap_err().to_string();
         assert!(failure.contains("nm-signal-100.svg"), "{failure}");
         assert!(calls.borrow().is_empty());
+        fs::write(panel.join("nm-signal-100.svg"), b"fixture").unwrap();
+        installer.preflight().unwrap();
+        assert!(calls.borrow()[0].starts_with("curl "));
     }
     #[test]
     fn failed_phase_stops_before_package_or_reboot_commands() {
