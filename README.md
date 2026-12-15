@@ -180,7 +180,7 @@ output "DP-1" {
 | `XDG_STATE_HOME`                    | Override the state root used for clipboard history and the saved wallpaper.                                                              |
 | `HYPE_CONTROL_BINARY`               | Select the `hype-control` binary used by Python runtime tests.                                                                           |
 | `HYPE_INSTALL_BINARY`               | Select the `hype-install` binary used by the installer TUI tests.                                                                        |
-| `CARGO_TARGET_DIR`                  | The Python suites look for debug binaries in this Cargo build directory, `target/` by default.                                           |
+| `CARGO_TARGET_DIR`                  | The runtime, native, media, session and GUI suites look for debug binaries in this Cargo build directory, `target/` by default.          |
 | `HYPE_GUI_CASE`                     | Run only the `tests/gui.py` checks whose name contains this text.                                                                        |
 | `HYPE_NOTCH_SCREENSHOT`             | Save a PNG of the notch from the GUI parity check to this path.                                                                          |
 | `HYPE_TUI_PREVIEW`, `HYPE_TUI_SIZE` | Write ANSI previews of each installer page to this directory with the ignored `render_pages` test, at `WIDTHxHEIGHT` (default `100x30`). |
@@ -253,7 +253,7 @@ cargo test --workspace --locked
 cargo build --workspace --locked
 ```
 
-Run the regression suites against the debug binaries. The runtime tests use private Bubblewrap and D-Bus fixtures and need `python-gobject`, `bubblewrap`, and `dbus`. The GUI suite creates a private headless Sway session and requires Sway and `wtype`; its reload splash check also needs `grim`.
+Run the regression suites against the debug binaries. The runtime tests use private Bubblewrap and D-Bus fixtures and need `python-gobject`, `bubblewrap`, and `dbus`. The GUI suite and the Blueman module check in `tests/native.py` create a private headless Sway session and require Sway and `wtype`; the Blueman check also needs `gtk3`, and the reload splash check needs `grim`.
 
 ```bash
 /usr/bin/python3 tests/bootstrap.py

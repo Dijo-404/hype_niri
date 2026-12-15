@@ -937,6 +937,8 @@ class BluemanModuleTests(RuntimeFixture):
         ) as client:
             try:
                 for _ in range(150):
+                    if client.poll() is not None:
+                        self.fail(client.stderr.read())
                     tree = subprocess.check_output(
                         [self.gui_swaymsg, "-t", "get_tree"], env=env
                     )
