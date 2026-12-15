@@ -12,6 +12,7 @@ import select
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -19,7 +20,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from fixture import BINARY, Gio, GLib, start_bus
+from fixture import BINARY, Gio, GLib, RuntimeFixture, start_bus, windows
 
 STATUS = BINARY.with_name("hype-status")
 NM = "org.freedesktop.NetworkManager"
@@ -888,6 +889,75 @@ class NativeRuntimeTests(unittest.TestCase):
         self.assertEqual(
             Path(json.loads(cache.read_text())["path"]).name, "temp1_input"
         )
+
+
+BLUEMAN_CLIENT = """
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gio, Gtk
+
+app = Gtk.Application(application_id="org.blueman.Manager")
+
+
+def notify(*_):
+    print("quit", flush=True)
+    dialog = Gtk.MessageDialog(text="Device connected")
+    dialog.set_name("NotificationDialog")
+    dialog.connect("response", lambda _dialog, response: (print(response), app.quit()))
+    dialog.show()
+
+
+def activate(app):
+    action = Gio.SimpleAction.new("Quit", None)
+    action.connect("activate", notify)
+    app.add_action(action)
+    Gtk.ApplicationWindow(application=app, title="Bluetooth Devices").show()
+
+
+app.connect("activate", activate)
+raise SystemExit(app.run([]))
+"""
+
+
+class BluemanModuleTests(RuntimeFixture):
+    def test_escape_quits_manager_and_notifications_close_themselves(self):
+        module = self.binary.with_name("libhype_blueman_keys.so")
+        self.assertTrue(module.is_file(), f"Build the workspace first: {module}")
+        env = self.native_gui() | {
+            "GTK3_MODULES": str(module),
+            "GSETTINGS_BACKEND": "memory",
+            "NO_AT_BRIDGE": "1",
+        }
+        with subprocess.Popen(
+            [sys.executable, "-c", BLUEMAN_CLIENT],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        ) as client:
+            try:
+                for _ in range(150):
+                    tree = subprocess.check_output(
+                        [self.gui_swaymsg, "-t", "get_tree"], env=env
+                    )
+                    if any(
+                        node.get("focused") and node.get("name") == "Bluetooth Devices"
+                        for node in windows(json.loads(tree))
+                    ):
+                        break
+                    time.sleep(0.02)
+                else:
+                    self.fail("Blueman Manager fixture did not get focus")
+                subprocess.run(
+                    [self.gui_wtype, "-s", "100", "-k", "Escape"],
+                    env=env,
+                    check=True,
+                    timeout=3,
+                )
+                stdout, stderr = client.communicate(timeout=10)
+            finally:
+                client.kill()
+        self.assertEqual(stdout.split(), ["quit", "-4"], stderr)
 
 
 if __name__ == "__main__":
