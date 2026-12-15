@@ -32,6 +32,7 @@ const NM_DEVICE_STATE_ACTIVATED: u32 = 100;
 const NFT_CTX_OUTPUT_JSON: u32 = 1 << 4;
 const NM_RELOAD_CONF: u32 = 1;
 const NM_DEFAULTS: &str = "/run/NetworkManager/conf.d/stealth.conf";
+const STEALTH_SIGNAL: i32 = 18;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Link {
@@ -213,7 +214,7 @@ impl Paths {
         let metadata = fs::symlink_metadata(&self.directory)?;
         if !metadata.is_dir()
             || metadata.file_type().is_symlink()
-            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.uid() != runtime::uid()
         {
             return Err(err("Unsafe Stealth state directory"));
         }
@@ -256,7 +257,7 @@ fn read_private(path: &Path) -> Result<String> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)?;
     let m = file.metadata()?;
-    if !m.is_file() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
+    if !m.is_file() || m.uid() != runtime::uid() || m.mode() & 0o077 != 0 {
         return Err(err("Unsafe Stealth recovery file"));
     }
     let mut text = String::new();
@@ -959,7 +960,8 @@ impl Platform for Native {
                         f.len() > 3
                             && f[0] == interface
                             && f[1] == "00000000"
-                            && u32::from_str_radix(f[3], 16).is_ok_and(|flags| flags & 1 != 0)
+                            && u32::from_str_radix(f[3], 16)
+                                .is_ok_and(|flags| flags & u32::from(libc::RTF_UP) != 0)
                     });
                 Ok::<_, Box<dyn std::error::Error>>(!addresses.is_empty() && route)
             }
@@ -1419,16 +1421,18 @@ pub async fn run(args: &[String]) -> Result<()> {
         return Ok(());
     }
     if action == "refresh-waybar" {
-        runtime::signal_user_waybars(18);
+        runtime::signal_user_waybars(STEALTH_SIGNAL);
         return Ok(());
     }
     if !matches!(
         action,
         "start" | "stop" | "status" | "manage-start" | "manage-stop"
     ) {
-        return Err(err("Usage: stealth {start|stop|status}"));
+        return Err(err(
+            "Usage: stealth {start|stop|status|version|refresh-waybar}",
+        ));
     }
-    if unsafe { libc::geteuid() } != 0 {
+    if runtime::uid() != 0 {
         return Err(err("Run this command with elevated privileges"));
     }
     match action {
@@ -1482,7 +1486,7 @@ async fn execute(action: &str, check_tor: bool) -> Result<()> {
         signal.remove();
     }
     if action != "status" {
-        runtime::signal_user_waybars(18);
+        runtime::signal_user_waybars(STEALTH_SIGNAL);
     }
     result
 }
