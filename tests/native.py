@@ -491,8 +491,6 @@ class NativeRuntimeTests(unittest.TestCase):
             "DBUS_SESSION_BUS_ADDRESS": self.bus.address,
             "HWMON_ROOT": str(self.root / "hwmon"),
             "THERMAL_ROOT": str(self.root / "thermal"),
-            "HYPE_NIRI_TEMP_WARNING": "70",
-            "HYPE_NIRI_TEMP_CRITICAL": "80",
             "DISPLAY": "",
             "WAYLAND_DISPLAY": "",
         }

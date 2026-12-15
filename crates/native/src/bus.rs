@@ -129,7 +129,6 @@ pub async fn unit_change(
     timeout: Duration,
 ) -> Result<String> {
     let path = unit_path(connection, unit).await?;
-    // A failed unit keeps reporting "failed" until systemd runs the new start job.
     if start && active_state(connection, path.as_str()).await? == "failed" {
         call(
             connection,

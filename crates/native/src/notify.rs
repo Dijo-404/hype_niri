@@ -1,7 +1,6 @@
 use crate::{Result, bus};
 use gtk::{glib, prelude::*};
 use std::collections::HashMap;
-/// `id` 0 always shows a new notification; any other id replaces the last one sent with it.
 pub async fn send(
     id: u32,
     title: &str,

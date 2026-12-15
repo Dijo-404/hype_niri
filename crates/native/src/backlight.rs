@@ -28,7 +28,6 @@ pub fn find(root: &Path) -> Option<Backlight> {
                 .trim()
                 .parse::<u32>()
                 .ok()?;
-            // The sysfs ABI prefers firmware over platform over raw interfaces.
             let rank = match fs::read_to_string(path.join("type"))
                 .unwrap_or_default()
                 .trim()
