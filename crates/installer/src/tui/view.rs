@@ -749,7 +749,7 @@ fn group_note(name: &str) -> &'static str {
         "docker" => "Run apps in containers.",
         "bluetooth" => "Bluetooth support and a device manager.",
         "warp" => "Cloudflare's private DNS and optional VPN.",
-        "stealth" => "Send all traffic through Tor when you turn it on.",
+        "stealth" => "Route TCP and DNS through Tor and block everything else when you turn it on.",
         "proton-vpn" => "Proton VPN app.",
         "shell-extras" => "Faster terminal tools and a nicer Zsh prompt.",
         "compatibility" => "Support for X11 apps, archives, phones and extra drives.",
