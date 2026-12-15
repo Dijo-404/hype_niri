@@ -361,7 +361,7 @@ impl Installer {
         Ok(())
     }
     pub fn run_all(&mut self) -> Result<()> {
-        self.run_plain("Installation", false)
+        self.run_plain("Installation")
     }
 
     pub fn run_phase(&mut self, name: &str) -> Result<()> {
@@ -394,10 +394,10 @@ impl Installer {
     }
 
     pub fn run_plain_update(&mut self) -> Result<()> {
-        self.run_plain("Update", true)
+        self.run_plain("Update")
     }
 
-    fn run_plain(&mut self, operation: &str, refresh_cli: bool) -> Result<()> {
+    fn run_plain(&mut self, operation: &str) -> Result<()> {
         heading("Hype Niri · Arch Linux desktop setup", None);
         println!("  Upgrade Arch and AUR packages, then apply the desktop and selected extras.");
         println!("  Install yay from the AUR if it is missing.");
@@ -410,11 +410,12 @@ impl Installer {
             if let Some(notice) = &self.nvidia {
                 eprintln!("{}", notice.message);
             }
+            if let Some(backup) = &self.backup {
+                eprintln!("Configuration backup: {}", backup.display());
+            }
             return Err(cause);
         }
-        if refresh_cli {
-            self.refresh_cli()?;
-        }
+        self.refresh_cli()?;
         heading(&format!("{operation} complete"), None);
         if let Some(backup) = &self.backup {
             println!("  Configuration backup: {}", backup.display());

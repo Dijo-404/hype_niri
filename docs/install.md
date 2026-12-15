@@ -29,7 +29,7 @@ Run the installer as your regular user with sudo access. Installer confirmations
 
 In the extras checklist, Space toggles a group, `a` selects all, and `n` selects none. Press Enter to review and start the countdown. Use Page Up and Page Down to browse activity. The installer asks for your sudo password in a popup, then `pacman`, `yay` and `makepkg` run in the window with their default answers. With `--plain`, they prompt in the terminal.
 
-Run `~/bin/hype update` from any directory to choose a package update or a package and desktop update. Add `--plain` for line prompts. Hype Niri's Zsh configuration adds `~/bin` to `PATH`, which lets you run `hype update`. Run `./install.sh` from a checkout to open the action menu.
+Run `~/bin/hype update` from any directory to choose a package update or a package and desktop update. Add `--plain` for line prompts. Hype Niri's Zsh configuration adds `~/bin` to `PATH`, which lets you run `hype update`. Run `./install.sh` from a checkout to open the action menu. A completed install from the menu also registers `~/bin/hype`.
 
 > [!TIP]
 > Powerlevel10k is pre-configured when `shell-extras` is selected. Run `p10k configure` if you want to customize it.
@@ -476,7 +476,7 @@ Installations made before the repository layout change must refresh the `hype` c
 
 Choose **Update packages only** for a full Arch and AUR upgrade. Press Enter to review and Enter to start. Enter your sudo password in the popup; `pacman` and `yay` then run in the installer window with their default answers.
 
-Choose **Update packages and Hype Niri** to refresh the GitHub `main` checkout, review your saved extras, and apply the desktop files. The installer requires a backup before replacing existing user configurations and validates staged Niri files before publishing them. A completed desktop update also refreshes the installed `hype` command. Package installation uses `--needed` to avoid reinstalling current versions. Existing wallpapers are preserved.
+Choose **Update packages and Hype Niri** to refresh the GitHub `main` checkout, review your saved extras, and apply the desktop files. The installer requires a backup before replacing existing user configurations and validates staged Niri files before publishing them. A completed install or desktop update also refreshes the installed `hype` command. Package installation uses `--needed` to avoid reinstalling current versions. Existing wallpapers are preserved.
 
 Choose **Update Hype Flow only** to build the latest Hype Flow from its GitHub `main` branch and run its setup again. Hype Flow must already be installed. This option does not ask for a password and does not change packages or desktop configs. If Hype Flow was running, log out and back in to start the new version. The TUI menu offers this option; `--plain` does not.
 

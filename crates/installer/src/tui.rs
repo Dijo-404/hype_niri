@@ -121,6 +121,7 @@ pub fn run(
     } else {
         Action::Install
     };
+    let _lock = InstallLock::acquire(&runtime_directory()?)?;
     let ui = Rc::new(RefCell::new(Ui::new()?));
     installer.runner = Box::new(TuiRunner(ui.clone()));
 
@@ -179,38 +180,29 @@ pub fn run(
         }
     }
 
-    let lock = runtime_directory().and_then(|directory| InstallLock::acquire(&directory));
-    let result = match &lock {
-        Ok(_) => {
-            let ready = ui
-                .borrow_mut()
-                .working(action.label(), "Checking sudo access");
-            ready
-                .and_then(|()| {
-                    if action == Action::Flow {
-                        Ok(())
-                    } else {
-                        TuiRunner(ui.clone()).authorize()
-                    }
-                })
-                .and_then(|()| {
-                    installer.run_phases(action.phases(), |index, name| {
-                        let mut ui = ui.borrow_mut();
-                        ui.phase = Some(index);
-                        ui.working(action.label(), name)
-                    })
-                })
-                .and_then(|()| {
-                    if action == Action::Update {
-                        ui.borrow_mut()
-                            .working(action.label(), "Refreshing the Hype CLI")?;
-                        installer.refresh_cli()?;
-                    }
-                    Ok(())
-                })
+    let result = if action == Action::Flow {
+        Ok(())
+    } else {
+        let ready = ui
+            .borrow_mut()
+            .working(action.label(), "Checking sudo access");
+        ready.and_then(|()| TuiRunner(ui.clone()).authorize())
+    }
+    .and_then(|()| {
+        installer.run_phases(action.phases(), |index, name| {
+            let mut ui = ui.borrow_mut();
+            ui.phase = Some(index);
+            ui.working(action.label(), name)
+        })
+    })
+    .and_then(|()| {
+        if matches!(action, Action::Install | Action::Update) {
+            ui.borrow_mut()
+                .working(action.label(), "Refreshing the Hype CLI")?;
+            installer.refresh_cli()?;
         }
-        Err(cause) => Err(error(cause.to_string())),
-    };
+        Ok(())
+    });
     ui.borrow_mut().keep_alive = None;
     if let Err(cause) = result {
         let mut ui = ui.borrow_mut();
