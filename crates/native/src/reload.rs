@@ -261,7 +261,10 @@ async fn restart(name: &str) -> Result<bool> {
                 .collect();
             for applet in &applets {
                 stop(Target::Name(applet), libc::SIGTERM)?;
-                drop(runtime::lock_async(&format!("hype-tray-{applet}.lock"), STOP_WAIT).await?);
+                drop(runtime::lock(
+                    &format!("hype-tray-{applet}.lock"),
+                    STOP_WAIT,
+                )?);
             }
             helpers::start_tray_applets().await?;
             // start_tray_applets keeps one applet per user, so another session's copy counts.

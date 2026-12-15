@@ -185,17 +185,6 @@ pub fn lock(name: &str, timeout: Duration) -> Result<Option<Lock>> {
     }
     Ok(Some(Lock(file)))
 }
-pub async fn lock_async(name: &str, timeout: Duration) -> Result<Option<Lock>> {
-    let file = lock_file(name)?;
-    let deadline = Instant::now() + timeout;
-    while !acquired(&file)? {
-        if Instant::now() >= deadline {
-            return Ok(None);
-        }
-        glib::timeout_future(LOCK_POLL).await;
-    }
-    Ok(Some(Lock(file)))
-}
 impl Lock {
     pub(crate) fn inherit(&self, command: &mut Command) {
         let fd = self.0.as_raw_fd();
