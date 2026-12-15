@@ -1,4 +1,4 @@
-use crate::{Result, bus, caffeine, dialog, err, ipc, launcher, runtime, scope, session};
+use crate::{Context, Result, bus, caffeine, dialog, err, ipc, launcher, runtime, scope, session};
 use gtk::prelude::*;
 use serde_json::json;
 use std::{
@@ -76,7 +76,10 @@ fn menu_toggle(args: &[OsString]) -> Result<i32> {
     if close_tracked_menu(&state)? || terminate_named("wofi") {
         return Ok(0);
     }
-    let mut child = Command::new(program).args(arguments).spawn()?;
+    let mut child = Command::new(program)
+        .args(arguments)
+        .spawn()
+        .context(Path::new(program).display())?;
     let record = menu_started(child.id())
         .map(|started| (child.id(), started))
         .ok_or_else(|| err("Could not identify the launched menu"));

@@ -16,6 +16,14 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub fn err(message: impl Into<String>) -> Box<dyn std::error::Error> {
     std::io::Error::other(message.into()).into()
 }
+pub trait Context<T> {
+    fn context(self, what: impl std::fmt::Display) -> std::io::Result<T>;
+}
+impl<T> Context<T> for std::io::Result<T> {
+    fn context(self, what: impl std::fmt::Display) -> std::io::Result<T> {
+        self.map_err(|error| std::io::Error::new(error.kind(), format!("{what}: {error}")))
+    }
+}
 
 pub mod controls;
 

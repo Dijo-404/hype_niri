@@ -1,4 +1,4 @@
-use crate::{Result, err};
+use crate::{Context, Result, err};
 use gtk::glib;
 use std::os::unix::process::CommandExt;
 use std::{
@@ -123,9 +123,8 @@ fn resolve_dir(preferred: &Path, fallback: &Path) -> Result<PathBuf> {
 }
 fn fallback_dir(path: &Path) -> Result<PathBuf> {
     match fs::DirBuilder::new().mode(0o700).create(path) {
-        Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e.into()),
+        created => created.context(path.display())?,
     }
     if !owned_dir(path) {
         return Err(err("Unsafe runtime directory"));
@@ -133,7 +132,8 @@ fn fallback_dir(path: &Path) -> Result<PathBuf> {
     let directory = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)?;
+        .open(path)
+        .context(path.display())?;
     let metadata = directory.metadata()?;
     if metadata.uid() != uid() {
         return Err(err("Runtime directory owner changed"));
@@ -147,6 +147,7 @@ fn lock_file(name: &str) -> Result<File> {
     if Path::new(name).components().count() != 1 {
         return Err(err("Invalid lock name"));
     }
+    let path = dir()?.join(name);
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -154,7 +155,8 @@ fn lock_file(name: &str) -> Result<File> {
         .truncate(false)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(dir()?.join(name))?;
+        .open(&path)
+        .context(path.display())?;
     if file.metadata()?.uid() != uid() || !file.metadata()?.is_file() {
         return Err(err("Unsafe lock file"));
     }
@@ -219,13 +221,15 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| err("Missing parent directory"))?;
-    fs::create_dir_all(parent)?;
-    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    fs::create_dir_all(parent).context(parent.display())?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent).context(parent.display())?;
     temp.as_file()
         .set_permissions(fs::Permissions::from_mode(0o600))?;
     temp.write_all(data)?;
     temp.as_file().sync_all()?;
-    temp.persist(path)?;
+    temp.persist(path)
+        .map_err(|error| error.error)
+        .context(path.display())?;
     Ok(())
 }
 pub(crate) fn matches_process(pid: i32, name: &str) -> bool {
@@ -374,6 +378,12 @@ mod tests {
         assert!(!acquired(&second).unwrap());
         drop(first);
         assert!(acquired(&second).unwrap());
+    }
+    #[test]
+    fn file_errors_name_the_path() {
+        let missing = Path::new("/proc/hype-missing/state");
+        let error = atomic_write(missing, b"").unwrap_err().to_string();
+        assert!(error.starts_with("/proc/hype-missing: "), "{error}");
     }
     #[test]
     fn fallback_rejects_links_and_repairs_permissions() {

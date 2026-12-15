@@ -1,4 +1,6 @@
-use crate::{Result, bus, display, err, helpers, ipc, notify, runtime, scope, wallpaper, watchers};
+use crate::{
+    Context, Result, bus, display, err, helpers, ipc, notify, runtime, scope, wallpaper, watchers,
+};
 use gtk::{glib, prelude::*};
 use serde_json::{Value, json};
 use std::{
@@ -226,7 +228,10 @@ async fn restart(name: &str) -> Result<bool> {
         "notch" => {
             let notch = runtime::home()?.join(".config/scripts/hype-notch");
             stop(Target::Name("hype-notch"), libc::SIGUSR1)?;
-            let mut start = Command::new(&notch).stdin(Stdio::null()).spawn()?;
+            let mut start = Command::new(&notch)
+                .stdin(Stdio::null())
+                .spawn()
+                .context(notch.display())?;
             ready(deadline, async || {
                 healthy(&mut start)?;
                 Ok(layers_present("hype-notch").unwrap_or(false))
@@ -242,12 +247,16 @@ async fn restart(name: &str) -> Result<bool> {
         }
         "notifications" => {
             if !running(Target::Name("mako")) {
-                let mako = Command::new("mako").stdin(Stdio::null()).spawn()?;
+                let mako = Command::new("mako")
+                    .stdin(Stdio::null())
+                    .spawn()
+                    .context("mako")?;
                 scope::adopt_in(mako.id(), "mako", scope::Slice::Session).await;
             } else if !Command::new("makoctl")
                 .arg("reload")
                 .stdin(Stdio::null())
-                .status()?
+                .status()
+                .context("makoctl")?
                 .success()
             {
                 return Ok(false);
@@ -303,7 +312,10 @@ async fn restart(name: &str) -> Result<bool> {
         "watchers" => watchers::restart().map(|()| true),
         "polkit" => {
             if !running(Target::Exe(Path::new(POLKIT))) {
-                let agent = Command::new(POLKIT).stdin(Stdio::null()).spawn()?;
+                let agent = Command::new(POLKIT)
+                    .stdin(Stdio::null())
+                    .spawn()
+                    .context(POLKIT)?;
                 scope::adopt_in(agent.id(), "polkit-agent", scope::Slice::Session).await;
             }
             Ok(true)
