@@ -570,14 +570,6 @@ fn binaries_are_executable_and_legacy_links_retire_after_publish() {
     );
     assert!(!scripts.join("notch.sh").is_symlink());
     assert!(!scripts.join("fullscreen-toggle.sh").exists());
-    for entry in ["blueman.desktop", "nm-applet.desktop"] {
-        assert!(
-            fs::read_to_string(installer.user(".config/autostart").join(entry))
-                .unwrap()
-                .contains("\nHidden=true\n"),
-            "{entry}"
-        );
-    }
     assert_eq!(
         fs::read_to_string(scripts.join("hype-control")).unwrap(),
         "staged executable"
@@ -624,6 +616,14 @@ fn binaries_are_executable_and_legacy_links_retire_after_publish() {
     assert_eq!(output.stdout, b"auto-power-profile probe\n");
     installer.setup_desktop_integrations().unwrap();
     assert!(!scripts.join("auto-power-profile.sh").exists());
+    for entry in ["blueman.desktop", "nm-applet.desktop"] {
+        assert!(
+            fs::read_to_string(installer.user(".config/autostart").join(entry))
+                .unwrap()
+                .contains("\nHidden=true\n"),
+            "{entry}"
+        );
+    }
     installer.build_programs().unwrap();
     assert_eq!(
         fake.calls
@@ -650,6 +650,11 @@ fn reinstall_preserves_monitor_settings_and_moves_existing_drive_links() {
         symlink(&target, drives.join(name)).unwrap();
     }
     installer.copy_configs().unwrap();
+    assert!(
+        drives.exists(),
+        "the configs phase leaves user folders alone"
+    );
+    installer.setup_user_dirs().unwrap();
     assert_eq!(fs::read_to_string(saved).unwrap(), "output settings");
     assert_eq!(
         fs::read_to_string(installer.user(".config/niri/config.kdl")).unwrap(),
@@ -699,6 +704,7 @@ fn wallpaper_seed_handles_large_directories_and_keeps_existing_files_and_pointer
         "repository wallpaper",
     );
     installer.copy_configs().unwrap();
+    installer.setup_user_dirs().unwrap();
     let pointer = installer.user(".local/state/niri/current_wallpaper");
     assert_eq!(fs::read_to_string(first.clone()).unwrap(), "user wallpaper");
     assert_eq!(fs::read_link(&pointer).unwrap(), first);
@@ -708,7 +714,7 @@ fn wallpaper_seed_handles_large_directories_and_keeps_existing_files_and_pointer
     fs::remove_file(&pointer).unwrap();
     let chosen = wallpapers.join("00001 wallpaper.jpg");
     symlink(&chosen, &pointer).unwrap();
-    installer.copy_configs().unwrap();
+    installer.setup_user_dirs().unwrap();
     assert_eq!(fs::read_link(pointer).unwrap(), chosen);
     assert_eq!(fs::read_link(lock).unwrap(), first);
 }
@@ -727,6 +733,7 @@ fn user_data_symlinks_stay_linked_without_copying_unrelated_collections() {
         symlink(&external, installer.user(name)).unwrap();
     }
     installer.copy_configs().unwrap();
+    installer.setup_user_dirs().unwrap();
     for name in ["pictures", ".cache", ".local"] {
         assert!(
             installer.user(name).is_symlink(),
@@ -908,7 +915,7 @@ fn user_dirs_adopt_legacy_and_keep_nonempty_conflicts_and_external_paths() {
     assert!(!installer.user("Pictures").exists());
     assert!(!installer.user("Music").exists());
     assert_eq!(
-        fs::read_to_string(installer.user("pictures/Wallpapers/kept.jpg")).unwrap(),
+        fs::read_to_string(installer.user("pictures/wallpapers/kept.jpg")).unwrap(),
         "wallpaper"
     );
     assert!(installer.user("Videos/clip.mp4").exists());

@@ -34,6 +34,7 @@ pub const PHASES: &[(&str, Phase)] = &[
     ("Set up NVIDIA driver", Installer::setup_nvidia),
     ("Back up your configs", Installer::backup_configs),
     ("Copy desktop configs", Installer::copy_configs),
+    ("Set up user folders", Installer::setup_user_dirs),
     ("Set up LazyVim", Installer::setup_lazyvim),
     ("Set up Zsh", Installer::setup_shell),
     ("Apply GTK theme", Installer::setup_gtk),

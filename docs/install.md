@@ -104,7 +104,6 @@ cargo build --release --locked -p hype-notch --bin hype-notch -p hype-desktop --
 
 mkdir -p ~/.config
 ./target/release/hype-install --source "$PWD" --phase user-dirs
-mkdir -p ~/pictures/screenshots ~/pictures/wallpapers
 
 cp -r config/niri config/waybar config/alacritty config/mako config/fastfetch config/hypr ~/.config/
 mkdir -p ~/.config/scripts
@@ -115,8 +114,6 @@ cp system/systemd/user/hype-*.service ~/.config/systemd/user/
 systemctl --user daemon-reload
 touch ~/.config/niri/outputs.kdl
 
-[ -d wallpapers ] && cp -an wallpapers/. ~/pictures/wallpapers/
-
 cp config/zsh/.zshrc ~/
 cp config/zsh/.p10k.zsh ~/
 
@@ -124,6 +121,8 @@ cp config/zsh/.p10k.zsh ~/
 # Optional: explicitly install/configure the LazyVim starter
 # ./target/release/hype-install --source "$PWD" --phase lazyvim
 ```
+
+The `user-dirs` phase also creates `~/pictures/screenshots` and `~/pictures/wallpapers`, and copies the repository wallpapers without replacing existing files.
 
 The Niri configuration sets `DE=generic`, so `xdg-open` and `xdg-settings` skip their X11 `xprop` checks and do not start Xwayland.
 

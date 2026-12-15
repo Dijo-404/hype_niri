@@ -585,8 +585,10 @@ impl Installer {
         }
         let control = config.join("scripts/hype-control");
         let _ = self.output(path_arg(&control)?, &["display-scale", "--no-reload"]);
+        self.save_optional_groups()
+    }
 
-        self.setup_user_dirs()?;
+    fn adopt_user_media(&self) -> Result<()> {
         if fs::symlink_metadata(self.user("Drives")).is_ok_and(|metadata| metadata.is_dir()) {
             adopt_lowercase_dir(self, &self.user("Drives"), &self.user("drives"))?;
         }
@@ -626,15 +628,6 @@ impl Installer {
             && let Ok(target) = fs::read_link(&pointer)
         {
             write_symlink(&target, &lock)?;
-        }
-        self.save_optional_groups()?;
-        let autostart = self.prepare_user_directory(".config/autostart")?;
-        for entry in ["blueman.desktop", "nm-applet.desktop"] {
-            write_file(
-                &autostart.join(entry),
-                b"[Desktop Entry]\nType=Application\nHidden=true\n",
-                0o644,
-            )?;
         }
         Ok(())
     }
@@ -685,7 +678,7 @@ impl Installer {
                 "xdg-user-dirs-update not found; created lowercase directories"
             ));
         }
-        Ok(())
+        self.adopt_user_media()
     }
 
     pub fn setup_lazyvim(&mut self) -> Result<()> {
@@ -981,6 +974,14 @@ impl Installer {
             Path::new("../hype-auto-power-profile.service"),
             &wants.join("hype-auto-power-profile.service"),
         )?;
+        let autostart = self.prepare_user_directory(".config/autostart")?;
+        for entry in ["blueman.desktop", "nm-applet.desktop"] {
+            write_file(
+                &autostart.join(entry),
+                b"[Desktop Entry]\nType=Application\nHidden=true\n",
+                0o644,
+            )?;
+        }
         let indexer = self.user(".config/systemd/user/localsearch-3.service");
         let masked = self
             .prepare_user_directory(".config/hype-niri")?
