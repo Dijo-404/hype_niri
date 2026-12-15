@@ -209,7 +209,20 @@ async fn set_profile(connection: &gio::DBusConnection, profile: &str) -> Result<
 
 async fn power_profile_menu() -> Result<()> {
     let connection = bus::system().await?;
-    let mut order = read_available_profiles(&connection).await?;
+    let mut order = match read_available_profiles(&connection).await {
+        Ok(order) => order,
+        Err(error) => {
+            let _ = notify::send(
+                2004,
+                "Could not set Power Mode",
+                &error.to_string(),
+                None,
+                "",
+            )
+            .await;
+            return Err(error);
+        }
+    };
     order.reverse();
     let choices: Vec<_> = order
         .iter()
