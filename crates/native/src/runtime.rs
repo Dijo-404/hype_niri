@@ -445,10 +445,10 @@ mod tests {
     }
     #[test]
     fn signals_count_only_processes_that_were_still_running() {
-        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
-        let process = Process::open(child.id()).unwrap().unwrap();
+        let mut child = crate::KillOnDrop(Command::new("sleep").arg("30").spawn().unwrap());
+        let process = Process::open(child.0.id()).unwrap().unwrap();
         assert!(process.kill().unwrap());
-        child.wait().unwrap();
+        child.0.wait().unwrap();
         assert!(!process.terminate().unwrap());
     }
     #[test]

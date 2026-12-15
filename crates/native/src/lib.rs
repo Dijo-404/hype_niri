@@ -19,6 +19,15 @@ pub fn err(message: impl Into<String>) -> Box<dyn std::error::Error> {
 // GLib deadlocks when two threads register or initialize GObject types at the same time.
 #[cfg(test)]
 pub(crate) static GIO_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[cfg(test)]
+pub(crate) struct KillOnDrop(pub(crate) std::process::Child);
+#[cfg(test)]
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
 pub trait Context<T> {
     fn context(self, what: impl std::fmt::Display) -> std::io::Result<T>;
 }

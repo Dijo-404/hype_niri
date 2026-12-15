@@ -1449,13 +1449,6 @@ mod protocol_tests {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
-    struct Child(std::process::Child);
-    impl Drop for Child {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
     fn offer(mime: &str, data: &[u8], sensitive: bool) {
         let mut options = copy::Options::new();
         options
@@ -1498,7 +1491,7 @@ mod protocol_tests {
         );
         update(None).unwrap();
         let status = binary.with_file_name("hype-status");
-        let mut watcher = Child(
+        let mut watcher = crate::KillOnDrop(
             Command::new(&status)
                 .args(["clipboard", "watch"])
                 .spawn()
@@ -1552,18 +1545,20 @@ mod protocol_tests {
                 .iter()
                 .any(|entry| entry.data == Data::Inline(b"sensitive fixture never retained".into()))
         );
-        let mut selected = Command::new(&binary)
-            .args(["clipboard", "copy", &saved_image.id()])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        until(|| selected.try_wait().unwrap().is_some());
-        assert!(selected.wait().unwrap().success());
+        let mut selected = crate::KillOnDrop(
+            Command::new(&binary)
+                .args(["clipboard", "copy", &saved_image.id()])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        until(|| selected.0.try_wait().unwrap().is_some());
+        assert!(selected.0.wait().unwrap().success());
         // A retained owner must not keep callers' captured output pipes open.
         assert!(
             bounded_read(
-                selected.stdout.take().unwrap(),
+                selected.0.stdout.take().unwrap(),
                 4096,
                 Duration::from_millis(500)
             )
@@ -1571,7 +1566,7 @@ mod protocol_tests {
         );
         assert!(
             bounded_read(
-                selected.stderr.take().unwrap(),
+                selected.0.stderr.take().unwrap(),
                 4096,
                 Duration::from_millis(500)
             )

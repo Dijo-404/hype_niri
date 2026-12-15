@@ -466,7 +466,7 @@ mod tests {
         let exe = dir.path().join("hype-status");
         fs::copy("/usr/bin/yes", &exe).unwrap();
         let mut tries = 0;
-        let mut child = loop {
+        let child = crate::KillOnDrop(loop {
             match Command::new(&exe)
                 .args(["caffeine", "hold", "tok-1"])
                 .stdout(Stdio::null())
@@ -480,10 +480,10 @@ mod tests {
                 }
                 spawned => break spawned.unwrap(),
             }
-        };
+        });
         let holder = Holder {
-            pid: child.id(),
-            start: runtime::start_time(child.id()).unwrap(),
+            pid: child.0.id(),
+            start: runtime::start_time(child.0.id()).unwrap(),
             token: "tok-1".into(),
         };
         let matched = (0..200).any(|_| {
@@ -494,8 +494,6 @@ mod tests {
             start: holder.start + 1,
             ..holder.clone()
         });
-        child.kill().unwrap();
-        child.wait().unwrap();
         assert!(matched);
         assert!(!reused);
     }

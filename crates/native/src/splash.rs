@@ -424,20 +424,22 @@ mod tests {
                 }
             })
             .collect();
-        let mut splash = Command::new(&binary)
-            .args([
-                "reload-splash",
-                "bar",
-                "notch",
-                "wallpaper",
-                "notifications",
-            ])
-            .args(["tray", "idle", "watchers", "polkit", "display"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let stdout = splash.stdout.take().unwrap();
+        let mut splash = crate::KillOnDrop(
+            Command::new(&binary)
+                .args([
+                    "reload-splash",
+                    "bar",
+                    "notch",
+                    "wallpaper",
+                    "notifications",
+                ])
+                .args(["tray", "idle", "watchers", "polkit", "display"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let stdout = splash.0.stdout.take().unwrap();
         let (sender, shown) = mpsc::channel();
         thread::spawn(move || {
             let mut line = String::new();
@@ -455,7 +457,7 @@ mod tests {
                 "{output}: not dimmed when shown {corner:?} over {raw:?}"
             );
         }
-        let mut input = splash.stdin.take().unwrap();
+        let mut input = splash.0.stdin.take().unwrap();
         input
             .write_all(b"bar ready\nnotch failed\npolkit ready\n")
             .unwrap();
@@ -475,7 +477,7 @@ mod tests {
         drop(input);
         let closed = Instant::now();
         let status = loop {
-            if let Some(status) = splash.try_wait().unwrap() {
+            if let Some(status) = splash.0.try_wait().unwrap() {
                 break status;
             }
             assert!(

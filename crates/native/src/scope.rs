@@ -249,18 +249,20 @@ mod tests {
 
     #[test]
     fn helpers_left_in_the_launcher_cgroup_follow_the_app() {
-        let mut app = Command::new("sh")
-            .args(["-c", "sleep 30 & exec sleep 31"])
-            .spawn()
-            .unwrap();
-        let pid = app.id();
+        let procs = tempfile::NamedTempFile::new().unwrap();
+        let app = crate::KillOnDrop(
+            Command::new("sh")
+                .args(["-c", "sleep 30 & exec sleep 31"])
+                .spawn()
+                .unwrap(),
+        );
+        let pid = app.0.id();
         let deadline = Instant::now() + Duration::from_secs(2);
         while fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|comm| comm != "sleep\n")
             && Instant::now() < deadline
         {
             thread::sleep(Duration::from_millis(5));
         }
-        let procs = tempfile::NamedTempFile::new().unwrap();
         move_helpers(pid, procs.path(), &cgroup_of(pid).unwrap_or_default());
         let helpers = descendants(pid, &process_tree());
         for helper in &helpers {
@@ -268,8 +270,6 @@ mod tests {
                 let _ = process.kill();
             }
         }
-        let _ = app.kill();
-        let _ = app.wait();
         assert_eq!(helpers.len(), 1);
         assert_eq!(
             fs::read_to_string(procs.path()).unwrap(),

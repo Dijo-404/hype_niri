@@ -499,26 +499,30 @@ mod tests {
     #[test]
     fn live_matching_ignores_other_sessions_and_names() {
         let display = env::var_os("WAYLAND_DISPLAY").unwrap_or_default();
-        let mut ours = Command::new("sleep")
-            .arg("30")
-            .env("WAYLAND_DISPLAY", &display)
-            .spawn()
-            .unwrap();
-        let mut other = Command::new("sleep")
-            .arg("30")
-            .env("WAYLAND_DISPLAY", "hype-test-other")
-            .spawn()
-            .unwrap();
+        let mut ours = crate::KillOnDrop(
+            Command::new("sleep")
+                .arg("30")
+                .env("WAYLAND_DISPLAY", &display)
+                .spawn()
+                .unwrap(),
+        );
+        let mut other = crate::KillOnDrop(
+            Command::new("sleep")
+                .arg("30")
+                .env("WAYLAND_DISPLAY", "hype-test-other")
+                .spawn()
+                .unwrap(),
+        );
         // posix_spawn returns before the kernel finishes exec and fills in the environment.
-        for pid in [ours.id(), other.id()] {
+        for pid in [ours.0.id(), other.0.id()] {
             let deadline = Instant::now() + Duration::from_secs(2);
             while fs::read(format!("/proc/{pid}/environ")).is_ok_and(|environ| environ.is_empty()) {
                 assert!(Instant::now() < deadline);
                 thread::sleep(Duration::from_millis(5));
             }
         }
-        let sleep = fs::read_link(format!("/proc/{}/exe", ours.id())).unwrap();
-        let (ours_pid, other_pid) = (ours.id() as i32, other.id() as i32);
+        let sleep = fs::read_link(format!("/proc/{}/exe", ours.0.id())).unwrap();
+        let (ours_pid, other_pid) = (ours.0.id() as i32, other.0.id() as i32);
         assert!(matches(Target::Name("sleep"), ours_pid));
         assert!(matches(Target::Exe(&sleep), ours_pid));
         assert!(!matches(Target::Name("sleep"), other_pid));
@@ -526,8 +530,8 @@ mod tests {
         assert!(!matches(Target::Name("slee"), ours_pid));
         assert!(!matches(Target::Exe(Path::new("/usr/bin/true")), ours_pid));
         for child in [&mut ours, &mut other] {
-            child.kill().unwrap();
-            child.wait().unwrap();
+            child.0.kill().unwrap();
+            child.0.wait().unwrap();
         }
         assert!(!matches(Target::Name("sleep"), ours_pid));
     }
