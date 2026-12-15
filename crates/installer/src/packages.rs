@@ -1,5 +1,11 @@
 use crate::{Installer, Result, error};
-use std::{collections::HashSet, fs, io::Write};
+use std::{
+    collections::HashSet,
+    ffi::OsString,
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 pub(crate) const AUR_ANSWERS: &[&str] = &[
     "--noconfirm",
@@ -33,11 +39,8 @@ impl Installer {
         if !self.runner.available("yay") {
             self.install_yay()?;
         }
-        let yay_config = std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|dir| !dir.is_empty())
-            .map_or_else(|| self.user(".config"), std::path::PathBuf::from)
-            .join("yay/config.json");
-        if !fs::read_to_string(yay_config).is_ok_and(|config| config.contains("\"cleanAfter\""))
+        let config = yay_config(&self.home, std::env::var_os("XDG_CONFIG_HOME"));
+        if !fs::read_to_string(config).is_ok_and(|config| config.contains("\"cleanAfter\""))
             && !self
                 .output("yay", &["-Y", "--cleanafter", "--save"])
                 .is_ok_and(|saved| saved.success())
@@ -319,6 +322,13 @@ impl Installer {
             Err(failure) => error(format!("{message}. Could not preserve log: {failure}")),
         }
     }
+}
+
+fn yay_config(home: &Path, xdg_config_home: Option<OsString>) -> PathBuf {
+    xdg_config_home
+        .filter(|dir| !dir.is_empty())
+        .map_or_else(|| home.join(".config"), PathBuf::from)
+        .join("yay/config.json")
 }
 
 fn package_lines(contents: &str) -> Result<Vec<String>> {
@@ -736,8 +746,34 @@ mod tests {
         assert!(installer.install_packages().is_err());
     }
     #[test]
+    fn yay_config_follows_xdg_config_home() {
+        let home = Path::new("/home/user");
+        let default = home.join(".config/yay/config.json");
+        assert_eq!(yay_config(home, None), default);
+        assert_eq!(yay_config(home, Some("".into())), default);
+        assert_eq!(
+            yay_config(home, Some("/elsewhere".into())),
+            Path::new("/elsewhere/yay/config.json")
+        );
+    }
+    #[test]
     fn aur_upgrade_saves_cleanafter_once_and_keeps_a_saved_choice() {
-        if std::env::var_os("XDG_CONFIG_HOME").is_some_and(|dir| !dir.is_empty()) {
+        if std::env::var_os("XDG_CONFIG_HOME").is_some() {
+            // The real yay config must not decide this test; rerun it without the variable.
+            let rerun = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "packages::tests::aur_upgrade_saves_cleanafter_once_and_keeps_a_saved_choice",
+                ])
+                .env_remove("XDG_CONFIG_HOME")
+                .output()
+                .unwrap();
+            assert!(
+                rerun.status.success()
+                    && String::from_utf8_lossy(&rerun.stdout).contains("1 passed"),
+                "{}",
+                String::from_utf8_lossy(&rerun.stdout)
+            );
             return;
         }
         let (_root, mut installer, calls) = fixture(false, false, false);
