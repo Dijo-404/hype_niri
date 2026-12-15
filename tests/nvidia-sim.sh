@@ -33,7 +33,8 @@ RUN useradd -m tester && echo 'tester ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/
 USER tester
 WORKDIR /home/tester
 DOCKERFILE
-args=(--rm -t -v "$repo:/src:ro" -v "$(realpath "$bin"):/usr/local/bin/hype-install:ro")
+args=(--rm -v "$repo:/src:ro" -v "$(realpath "$bin"):/usr/local/bin/hype-install:ro")
+[[ -t 0 || $scenario == tostop-rollback ]] && args+=(-t)
 
 gpu() {
     mkdir -p "$fake/$1"

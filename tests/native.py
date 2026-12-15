@@ -373,6 +373,7 @@ class DesktopBus(BusFixture):
 class NativeRuntimeTests(unittest.TestCase):
     def setUp(self):
         self.assertTrue(BINARY.is_file(), f"Build hype-control first: {BINARY}")
+        self.assertTrue(STATUS.is_file(), f"Build hype-status first: {STATUS}")
         temporary = tempfile.TemporaryDirectory(prefix="hype-native-runtime-")
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
@@ -495,7 +496,6 @@ class NativeRuntimeTests(unittest.TestCase):
             "inactive",
         )
 
-    @unittest.skipUnless(STATUS.is_file(), "Build the hype-status binary")
     def test_hotspot_stream_updates_from_active_connections_without_profile_rescan(
         self,
     ):
@@ -717,7 +717,6 @@ esac
         self.run_control("power-profile", "cycle")
         self.assertEqual(len(self.bus.snapshot()["sets"]), 4)
 
-    @unittest.skipUnless(STATUS.is_file(), "Build the hype-status binary")
     def test_status_binary_runs_headless_controls_without_gtk(self):
         if shutil.which("readelf"):
             needed = subprocess.run(
