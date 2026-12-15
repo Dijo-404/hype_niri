@@ -174,7 +174,6 @@ fn button(icon: &str, name: &str) -> gtk::Button {
     widget
 }
 fn set_button(widget: &gtk::Button, icon: &str, name: &str) {
-    // Setting the same icon again clears and reloads it, which queues a resize.
     if widget.icon_name().as_deref() != Some(icon) {
         widget.set_icon_name(icon);
     }
@@ -301,7 +300,6 @@ impl View {
         flow_button.set_focus_on_click(false);
         flow_button.set_widget_name("notch-dictation");
         flow_button.set_size_request(WIDTH, -1);
-        // Widget margins sit outside the allocation, so the input region matches.
         flow_button.set_margin_top(2);
         flow_button.set_margin_bottom(8);
         let capsule = gtk::Box::new(gtk::Orientation::Horizontal, 10);

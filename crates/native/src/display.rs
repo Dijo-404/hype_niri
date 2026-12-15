@@ -292,7 +292,6 @@ fn validate_replacement(root: &Path, target: &Path, replacement: &str) -> Result
     )?;
     niri_validate(&staged)
 }
-// Leave scale to niri's DPI-aware guess; only rename connector blocks to stable output ids.
 async fn adopt_stable_ids(args: &[String]) -> Result<()> {
     let Some(_guard) = runtime::lock("hype-niri-outputs.lock", Duration::from_secs(5))? else {
         return Ok(());
@@ -347,7 +346,6 @@ fn modes(o: &Output) -> Vec<(Mode, bool)> {
     }
     modes.into_values().rev().collect()
 }
-// A new resolution drops the saved scale so niri guesses one that fits it.
 fn stale_settings(output: &Output, mode: &Mode) -> &'static [&'static str] {
     let current = output.current_mode.and_then(|i| output.modes.get(i));
     if current.is_some_and(|m| (m.width, m.height) == (mode.width, mode.height)) {

@@ -815,7 +815,6 @@ fn start_owner(entry: &Entry, blobs: &Path) -> Result<()> {
     let (mut parent, child_socket) = UnixStream::pair()?;
     parent.set_read_timeout(Some(OWNER_TIMEOUT))?;
     parent.set_write_timeout(Some(OWNER_TIMEOUT))?;
-    // hype-status serves the selection without loading GTK for the owner's lifetime.
     let mut child = Command::new(std::env::current_exe()?.with_file_name("hype-status"))
         .args(["clipboard", "owner", &token])
         .stdin(Stdio::from(std::os::fd::OwnedFd::from(child_socket)))
@@ -834,7 +833,6 @@ fn start_owner(entry: &Entry, blobs: &Path) -> Result<()> {
     })();
     match transfer {
         Ok(()) => {
-            // The owner outlives this short-lived process and is reaped by the session.
             drop(child);
             Ok(())
         }

@@ -503,7 +503,6 @@ impl Installer {
                         Some(0o644),
                         true,
                     )?;
-                    // Waybar compatibility links, plus the old before-sleep hook until the new watcher holds its inhibitor.
                     for name in WAYBAR_COMPATIBILITY.iter().chain(&["prepare-sleep"]) {
                         symlink("hype-control", staged.join(format!("{name}.sh")))?;
                     }

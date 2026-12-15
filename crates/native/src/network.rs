@@ -31,7 +31,6 @@ pub type ObjectPath = glib::variant::ObjectPath;
 pub fn path(value: &str) -> Result<ObjectPath> {
     Ok(ObjectPath::try_from(value)?)
 }
-// NetworkManager drops an active connection object as soon as it deactivates.
 fn vanished(error: &(dyn std::error::Error + 'static)) -> bool {
     matches!(
         bus::remote_error(error).as_deref(),
@@ -56,7 +55,6 @@ impl Manager {
         method: &str,
         args: Option<&glib::Variant>,
     ) -> Result<glib::Variant> {
-        // Settings writes and secrets wait while polkit asks for a password.
         let timeout = match method {
             "AddConnection" | "Update" | "UpdateUnsaved" | "GetSecrets" => 120_000,
             _ => 5000,

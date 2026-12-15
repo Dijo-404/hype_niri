@@ -267,7 +267,6 @@ async fn restart(name: &str) -> Result<bool> {
                 )?);
             }
             helpers::start_tray_applets().await?;
-            // start_tray_applets keeps one applet per user, so another session's copy counts.
             ready(deadline, async || {
                 Ok(applets
                     .iter()

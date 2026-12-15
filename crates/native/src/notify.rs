@@ -29,7 +29,6 @@ fn request(
     category: &str,
 ) -> glib::Variant {
     let mut hints = HashMap::<String, glib::Variant>::new();
-    // Servers honour replaces_id only for ids they issued, so replacement goes through the tag.
     if id != 0 {
         hints.insert(
             "x-canonical-private-synchronous".into(),

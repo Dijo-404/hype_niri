@@ -94,7 +94,6 @@ const OOM_PROPERTIES: &[(&str, &str)] = &[
     ("MemoryAccounting", "yes"),
     ("ManagedOOMMemoryPressure", "kill"),
     ("ManagedOOMSwap", "kill"),
-    // 40% of 2^32, the fixed-point form systemctl show prints for the drop-in's percentage.
     ("ManagedOOMMemoryPressureLimit", "1717986918"),
     ("ManagedOOMMemoryPressureDurationUSec", "10s"),
 ];
@@ -468,7 +467,6 @@ impl Installer {
             let contents = fs::read(self.source.join(source))?;
             self.write_system(destination, &contents, 0o644)?;
             let (parent, _) = destination.rsplit_once('/').unwrap_or_default();
-            // A former `sudo hype-install --setup-oomd` left these 0700, hidden from the user manager.
             if self
                 .system(parent)
                 .metadata()
@@ -787,7 +785,6 @@ impl Installer {
         Ok((edits, names))
     }
 
-    // systemd-boot and systemd-stub export these; GRUB exports neither.
     fn boot_loader_interface(&self) -> bool {
         ["LoaderInfo", "StubInfo"].iter().any(|name| {
             self.system(&format!(

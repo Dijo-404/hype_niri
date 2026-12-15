@@ -262,7 +262,6 @@ mod tests {
             .spawn()
             .unwrap();
         let pid = app.id();
-        // sh forks the helper before it execs, so a sleep comm means the helper exists.
         let deadline = Instant::now() + Duration::from_secs(2);
         while fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|comm| comm != "sleep\n")
             && Instant::now() < deadline

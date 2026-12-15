@@ -720,7 +720,6 @@ impl TuiRunner {
         }
         let errors = tempfile::NamedTempFile::new()?;
         let mut reader = errors.reopen()?;
-        // With -S, sudo writes PAM info such as fingerprint and security key cues to stdout.
         let mut child = command("sudo", &["-S", "-p", PROMPT, "-v"])
             .stdin(Stdio::piped())
             .stdout(errors.as_file().try_clone()?)

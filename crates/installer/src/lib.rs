@@ -268,7 +268,6 @@ impl Runner for ProcessRunner {
         std::thread::spawn(move || done_out.send(copy_output(stdout, io::stdout(), log_out)));
         std::thread::spawn(move || done.send(copy_output(stderr, io::stderr(), file)));
         let status = child.wait()?;
-        // A daemon the command started may keep the pipes open long after it exits.
         let deadline = Instant::now() + Duration::from_secs(2);
         for _ in 0..2 {
             match finished.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
@@ -348,7 +347,6 @@ pub(crate) fn executable(path: &Path) -> bool {
         .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 pub fn effective_uid() -> u32 {
-    // SAFETY: geteuid has no preconditions.
     unsafe { libc::geteuid() }
 }
 pub struct NvidiaNotice {
@@ -432,7 +430,6 @@ impl Installer {
             .to_str()
             .ok_or_else(|| error("Invalid destination"))?;
         let replacement = format!("{destination}.hype-new");
-        // install unlinks and recreates the target; a synced rename never leaves it empty.
         let mode = format!("{mode:o}");
         self.command(
             "sudo",

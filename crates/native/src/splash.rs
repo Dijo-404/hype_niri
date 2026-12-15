@@ -159,7 +159,6 @@ fn view(
     window.set_namespace(Some("hype-reload"));
     window.set_monitor(Some(monitor));
     let area = monitor.geometry();
-    // GTK otherwise sizes the surface from the card's natural width, so narrow outputs clip it.
     window.set_default_size(area.width(), area.height());
     window.set_layer(Layer::Overlay);
     for edge in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {

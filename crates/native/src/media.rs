@@ -38,7 +38,6 @@ pub async fn run(args: &[String]) -> Result<()> {
         .filter(|name| name.starts_with("org.mpris.MediaPlayer2."))
         .collect();
     names.sort();
-    // Ask every player at once so one hung player costs its timeout only once.
     let replies: Vec<_> = names
         .into_iter()
         .take(64)

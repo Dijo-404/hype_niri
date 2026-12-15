@@ -70,7 +70,6 @@ fn sanitize_name(name: &str) -> String {
     let mut value = name
         .replace(['/', '\\'], "-")
         .replace(['\n', '\r', '\t'], " ");
-    // Leaves room for a "-N" suffix within NAME_MAX.
     value.truncate(value.floor_char_boundary(200));
     let value = value.trim().to_owned();
     if value.is_empty() || value == "." || value == ".." {

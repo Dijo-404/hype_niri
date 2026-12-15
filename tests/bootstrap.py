@@ -137,7 +137,6 @@ cp -a "$BOOTSTRAP_SOURCE/." "$destination/"
             if answer is not None:
                 os.write(master, answer)
             deadline = time.monotonic() + 15
-            # Keep reading after exit so the last lines written before it are not lost.
             while time.monotonic() < deadline:
                 if select.select([master], [], [], 0.05)[0]:
                     try:

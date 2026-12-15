@@ -13,7 +13,6 @@ impl Installer {
         if !self.selected("hype-flow") {
             return Ok(());
         }
-        // The desktop refresh replaced config.kdl; updates belong to "Update Hype Flow".
         let installed = if self.user(".local/bin/hype-flow").is_file() {
             self.hype_flow_shortcuts()
         } else {

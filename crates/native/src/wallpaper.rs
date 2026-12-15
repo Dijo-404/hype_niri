@@ -505,7 +505,6 @@ fn lock_size((width, height): (u32, u32), outputs: &[BgInfo]) -> Option<(u32, u3
     let (w, h) = (scale(width), scale(height));
     (u64::from(w) * u64::from(h) * 4 <= u64::from(width) * u64::from(height) * 3).then_some((w, h))
 }
-// Resample a large source once; every output group and the lock copy start from this cover.
 fn cover(image: DynamicImage, outputs: &[BgInfo]) -> DynamicImage {
     match lock_size((image.width(), image.height()), outputs) {
         Some((width, height)) => image.resize_exact(width, height, FilterType::Lanczos3),
@@ -646,7 +645,6 @@ fn apply(path: &Path, outputs: &[BgInfo], animate: bool) -> Result<bool> {
     }
     let path = path.canonicalize()?;
     let (image, orientation) = decode(&path)?;
-    // Lock-copy names use the source size; restored_from_cache recomputes it from the file.
     let dim = (image.width(), image.height());
     let image = cover(image, outputs);
     let (request, animated) = build_request(&path, &image, outputs, animate)?;

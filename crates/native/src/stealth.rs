@@ -1502,7 +1502,6 @@ async fn manage(start: bool) -> Result<()> {
         return Ok(());
     }
     if bus::unit_state(&connection, SERVICE).await? == "activating" {
-        // The running start holds the lock; stopping its job interrupts it and rolls it back.
         bus::unit_change(&connection, SERVICE, false, Duration::from_secs(120)).await?;
     }
     execute("stop", true).await?;

@@ -88,7 +88,6 @@ fn application() -> Result<Option<gtk::Application>> {
     Ok(Some(application))
 }
 
-// One name per command, so a hotkey toggles only its own dialog. niri's window rule matches the prefix.
 fn application_id(command: Option<String>) -> String {
     command
         .map(|command| format!("dev.hype_niri.Control.{}", command.replace('-', "_")))
@@ -96,7 +95,6 @@ fn application_id(command: Option<String>) -> String {
         .unwrap_or_else(|| "dev.hype_niri.Control".into())
 }
 
-/// Takes the dialog slot before a caller prepares its data; false means an open dialog was toggled.
 pub fn claim() -> Result<bool> {
     Ok(application()?.is_some())
 }
@@ -153,7 +151,6 @@ async fn show(window: &gtk::ApplicationWindow, focus: &impl IsA<gtk::Widget>) {
     focus.grab_focus();
     let _ = closed.await;
     window.destroy();
-    // Free the bus name for later hotkeys; with no window left, run just shuts down and unregisters.
     if let Some(application) = APPLICATION.with(|slot| slot.borrow_mut().take()) {
         let (done, released) = oneshot::channel();
         // run iterates the main loop, which aborts the process if done inside this polled future.
@@ -370,7 +367,6 @@ async fn pick(
     search.set_hexpand(true);
     search.set_placeholder_text(Some(title));
     search_row.append(&search);
-    // Shortcut letters act at once, so a search field would only invite destructive typos.
     search_row.set_visible(shortcuts.is_empty());
     content.append(&search_row);
 
@@ -941,7 +937,6 @@ mod tests {
             }
             glib::timeout_add_local_once(std::time::Duration::from_secs(5), move || window.close());
         });
-        // Closing while other previews still load must not abort the process.
         let result = glib::MainContext::default()
             .block_on(images_lazy("Wallpaper", &choices, |image| {
                 std::thread::sleep(std::time::Duration::from_millis(2));

@@ -161,7 +161,6 @@ class RuntimeTests(RuntimeFixture):
 
     @staticmethod
     def opened_elsewhere(path):
-        # Compare link text: stat() would follow every host fd, including hung mounts.
         for fd in Path("/proc").glob("[0-9]*/fd/*"):
             if fd.parts[2] == str(os.getpid()):
                 continue
@@ -338,7 +337,6 @@ class RuntimeTests(RuntimeFixture):
             "control start-tray-applets\n"
             + "".join(f'wait_for "$FIXTURE_ROOT/{name}.started"\n' for name in expected)
         )
-        # An applet is spawned only after its lock exists, so the launcher skipped every other one.
         self.assertCountEqual(
             [path.name for path in self.runtime.glob("hype-tray-*.lock")],
             [
@@ -520,7 +518,6 @@ class RuntimeTests(RuntimeFixture):
             extra_env=session,
             timeout=20,
         )
-        # Bar and Tray wait out the 10 s reload deadline; sequential waits would take twice that.
         self.assertLess(time.monotonic() - began, 14)
         summary = failed.stderr.rpartition("Could not restart: ")[2].split("\n")[0]
         self.assertEqual(sorted(summary.split(", ")), ["Bar", "Idle", "Tray"])
@@ -599,7 +596,6 @@ class RuntimeTests(RuntimeFixture):
             "began=$EPOCHREALTIME\n"
             "if control reload-desktop wallpaper; then exit 3; fi\n"
             '! kill -0 "$(cat "$FIXTURE_ROOT/awww.pid")"\n'
-            # The Ping probe, stop and 2 s lock wait must fit the 10 s reload deadline.
             'printf "%s" "$(( ${EPOCHREALTIME/./} - ${began/./} ))"',
         )
         self.assertIn("Wallpaper did not become ready", failed.stderr)

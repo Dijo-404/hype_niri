@@ -74,7 +74,6 @@ fn gtk4_parity_and_native_dbus() {
         "UI tests require two enabled outputs"
     );
     let view = shared.views.borrow()[0].clone();
-    // Hold the full-height window until it is checked, however slow startup is.
     view.settle_source.take().unwrap().remove();
     settle();
     view.collapse();

@@ -788,7 +788,6 @@ mod tests {
     #[test]
     fn aur_upgrade_saves_cleanafter_once_and_keeps_a_saved_choice() {
         if std::env::var_os("XDG_CONFIG_HOME").is_some() {
-            // The real yay config must not decide this test; rerun it without the variable.
             let rerun = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",

@@ -405,7 +405,6 @@ pub async fn run(_command: &str, args: &[String]) -> Result<()> {
         return Ok(());
     }
     let current = read_holder(&dir);
-    // Holders only start under caffeine.lock, so a busy holder lock here means a held inhibitor.
     let mut active = !released(Duration::ZERO).await?
         || current.as_ref().is_some_and(|holder| {
             fs::read_to_string(dir.join("caffeine_state"))
@@ -519,7 +518,6 @@ mod tests {
             start: process_start(child.id()).unwrap(),
             token: "tok-1".into(),
         };
-        // spawn() returns before exec has published the new cmdline.
         let matched = (0..200).any(|_| {
             std::thread::sleep(Duration::from_millis(5));
             holder_matches(&holder)
