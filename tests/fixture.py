@@ -84,7 +84,6 @@ def stop(process):
 
 
 def start_bus(root, add_cleanup):
-    """Serve a bus with no activatable services, so tests never start host programs."""
     config = root / "bus.conf"
     config.write_text(
         f"<busconfig><type>session</type><listen>unix:path={root / 'bus'}</listen>"
