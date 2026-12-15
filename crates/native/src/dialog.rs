@@ -411,7 +411,7 @@ async fn pick(
             match (artwork, &thumbnail) {
                 (Artwork::Icon(icon), _) => image.set_from_gicon(icon),
                 (Artwork::Preview(path), Some(load)) => {
-                    // One never-freed decoder thread caps full-size decodes; freeing a pool waits for them.
+                    // Cap concurrent decoding of full-sized source images.
                     static DECODER: OnceLock<Option<glib::ThreadPool>> = OnceLock::new();
                     image.clear();
                     let cancel = gio::Cancellable::new();

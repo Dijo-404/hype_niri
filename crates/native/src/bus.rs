@@ -245,7 +245,6 @@ pub(crate) mod fake {
         }
     }
 
-    // A job ends when its finish state is set; "activating" or "deactivating" never ends.
     pub(crate) async fn systemd(units: &[(&str, &str)]) -> Systemd {
         let (server, client) = peers().await;
         let xml = gio::DBusNodeInfo::for_xml(
