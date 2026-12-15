@@ -26,6 +26,16 @@ class MonitorTests(RuntimeFixture):
             self.control("monitors", *arguments, status=1)
             self.assertFalse((self.root / "niri-log").exists())
 
+    def test_sleep_lock_starts_locker_when_logind_has_no_session(self):
+        (self.root / "no-session").touch()
+        self.mock(
+            "hyprlock",
+            'touch "$FIXTURE_ROOT/locker-started"\nwhile :; do sleep 0.05; done',
+        )
+        self.isolated(
+            'control prepare-sleep && exit 1\nwait_for "$FIXTURE_ROOT/locker-started"'
+        )
+
     def test_sleep_watcher_preserves_caffeine_and_blanks_before_releasing_delay(self):
         scripts = self.home / ".config/scripts"
         scripts.mkdir(parents=True)
