@@ -348,6 +348,8 @@ fn gtk4_parity_and_native_dbus() {
     let read_track = Rc::new(Cell::new(false));
     let current = Rc::clone(&read_playing);
     let track = Rc::clone(&read_track);
+    let failures = Rc::new(RefCell::new(Vec::<String>::new()));
+    let failed = failures.clone();
     let registration = bus
         .register_object("/org/mpris/MediaPlayer2", &interface)
         .property(move |_, _, _, _, property| match property {
@@ -361,33 +363,38 @@ fn gtk4_parity_and_native_dbus() {
             "CanGoPrevious" => false.to_variant(),
             _ => true.to_variant(),
         })
-        .method_call(
-            move |connection, _, path, interface, method, _, invocation| {
-                if method == "PlayPause" {
-                    current.set(!current.get());
-                }
-                if method == "Next" {
-                    track.set(true);
-                }
-                let changes = HashMap::from([
-                    (
-                        "PlaybackStatus",
-                        if current.get() { "Playing" } else { "Paused" }.to_variant(),
-                    ),
-                    ("Metadata", metadata(track.get())),
-                ]);
-                connection
-                    .emit_signal(
-                        None,
-                        path,
-                        "org.freedesktop.DBus.Properties",
-                        "PropertiesChanged",
-                        Some(&(interface.unwrap(), changes, Vec::<String>::new()).to_variant()),
+        .method_call(move |connection, _, path, _, method, _, invocation| {
+            if method == "PlayPause" {
+                current.set(!current.get());
+            }
+            if method == "Next" {
+                track.set(true);
+            }
+            let changes = HashMap::from([
+                (
+                    "PlaybackStatus",
+                    if current.get() { "Playing" } else { "Paused" }.to_variant(),
+                ),
+                ("Metadata", metadata(track.get())),
+            ]);
+            if let Err(error) = connection.emit_signal(
+                None,
+                path,
+                "org.freedesktop.DBus.Properties",
+                "PropertiesChanged",
+                Some(
+                    &(
+                        "org.mpris.MediaPlayer2.Player",
+                        changes,
+                        Vec::<String>::new(),
                     )
-                    .unwrap();
-                invocation.return_value(None);
-            },
-        )
+                        .to_variant(),
+                ),
+            ) {
+                failed.borrow_mut().push(error.to_string());
+            }
+            invocation.return_value(None);
+        })
         .build()
         .unwrap();
     let owner = gio::bus_own_name_on_connection(
@@ -422,6 +429,7 @@ fn gtk4_parity_and_native_dbus() {
     let info = gio::DBusNodeInfo::for_xml(xml).unwrap();
     let notices = Rc::new(RefCell::new(Vec::<(u32, String, String, String)>::new()));
     let seen = notices.clone();
+    let failed = failures.clone();
     let server = bus
         .register_object(
             "/org/freedesktop/Notifications",
@@ -432,18 +440,24 @@ fn gtk4_parity_and_native_dbus() {
         .method_call(
             move |_, _, _, _, method, parameters, invocation| match method {
                 "Notify" => {
-                    let (_, replaces, icon, summary, body, _, hints, _) = parameters
-                        .get::<(
-                            String,
-                            u32,
-                            String,
-                            String,
-                            String,
-                            Vec<String>,
-                            HashMap<String, glib::Variant>,
-                            i32,
-                        )>()
-                        .unwrap();
+                    let Some((_, replaces, icon, summary, body, _, hints, _)) = parameters.get::<(
+                        String,
+                        u32,
+                        String,
+                        String,
+                        String,
+                        Vec<String>,
+                        HashMap<String, glib::Variant>,
+                        i32,
+                    )>(
+                    ) else {
+                        failed.borrow_mut().push(format!("Notify {parameters}"));
+                        invocation.return_dbus_error(
+                            "org.freedesktop.DBus.Error.InvalidArgs",
+                            "Unexpected Notify arguments",
+                        );
+                        return;
+                    };
                     let icon = hints
                         .get("image-path")
                         .and_then(|value| value.get::<String>())
@@ -532,6 +546,7 @@ fn gtk4_parity_and_native_dbus() {
     assert_eq!(notices.borrow()[2].1, "Focus complete");
     *shared.timer.borrow_mut() = FocusTimer::default();
     shared.sync_clocks();
+    assert!(failures.borrow().is_empty(), "{:?}", failures.borrow());
     for name in names {
         gio::bus_unown_name(name);
     }
