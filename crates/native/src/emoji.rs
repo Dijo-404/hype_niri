@@ -238,6 +238,9 @@ fn remember(path: &Path, label: &str) -> Result<()> {
         }
     }
     history.write_all(format!("{separator}{label}\n").as_bytes())?;
+    if metadata.len() > 2 * MAX_HISTORY_BYTES {
+        runtime::atomic_write(path, read_text(path, MAX_HISTORY_BYTES, true)?.as_bytes())?;
+    }
     Ok(())
 }
 fn focused_window() -> Result<Option<u64>> {
@@ -345,6 +348,16 @@ mod tests {
             fs::read_to_string(&history).unwrap(),
             "🦊 Fox\n🥑 Avocado\n"
         );
-        assert_eq!(fs::metadata(history).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(fs::metadata(&history).unwrap().mode() & 0o777, 0o600);
+        let line = "🦊 Fox\n";
+        fs::write(
+            &history,
+            line.repeat(2 * MAX_HISTORY_BYTES as usize / line.len() + 1),
+        )
+        .unwrap();
+        remember(&history, "🥑 Avocado").unwrap();
+        let text = fs::read_to_string(&history).unwrap();
+        assert!(text.len() as u64 <= MAX_HISTORY_BYTES);
+        assert!(text.starts_with("🦊 Fox\n") && text.ends_with("\n🥑 Avocado\n"));
     }
 }
