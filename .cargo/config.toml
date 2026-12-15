@@ -1,0 +1,3 @@
+[env]
+# GLib deadlocks when two threads register GObject types at the same time.
+RUST_TEST_THREADS = "1"
