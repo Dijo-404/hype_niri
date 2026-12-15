@@ -585,7 +585,7 @@ fn verified_ip(text: &str) -> Result<String> {
 async fn tor_check(url: &str, interrupted: &gio::Cancellable) -> Result<String> {
     let curl = gio::Subprocess::newv(
         &[
-            "curl",
+            "/usr/bin/curl",
             "-q",
             "--silent",
             "--show-error",
@@ -672,7 +672,7 @@ fn clone_settings(settings: &mut Settings, state: &State) {
 }
 fn nm_defaults(interface: &str) -> String {
     format!(
-        "[connection-stealth]\nmatch-device=interface-name:{interface}\nwifi.cloned-mac-address=random\nipv4.dhcp-send-hostname=0\n"
+        "[connection-stealth]\nmatch-device=interface-name:{interface}\nwifi.cloned-mac-address=random\nipv4.dhcp-send-hostname=0\nipv4.dhcp-client-id=mac\n"
     )
 }
 
