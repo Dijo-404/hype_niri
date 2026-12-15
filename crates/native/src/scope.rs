@@ -166,14 +166,18 @@ async fn sweep_helpers(pid: u32, origin: &str) {
         }
     }
     let Some(target) = target else { return };
-    let procs = Path::new("/sys/fs/cgroup")
-        .join(target.trim_start_matches('/'))
-        .join("cgroup.procs");
-    for helper in descendants(pid, &process_tree()) {
-        if cgroup_of(helper).as_deref() == Some(origin) {
-            let _ = fs::write(&procs, helper.to_string());
+    let origin = origin.to_owned();
+    let _ = gio::spawn_blocking(move || {
+        let procs = Path::new("/sys/fs/cgroup")
+            .join(target.trim_start_matches('/'))
+            .join("cgroup.procs");
+        for helper in descendants(pid, &process_tree()) {
+            if cgroup_of(helper).as_ref() == Some(&origin) {
+                let _ = fs::write(&procs, helper.to_string());
+            }
         }
-    }
+    })
+    .await;
 }
 
 fn cgroup_of(pid: u32) -> Option<String> {
