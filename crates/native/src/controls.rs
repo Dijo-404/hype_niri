@@ -1,4 +1,4 @@
-use crate::{Result, bus, dialog, err, notify, runtime};
+use crate::{Context, Result, bus, dialog, err, notify, runtime};
 use gtk::{gio, glib, prelude::*};
 use libpulse_binding::volume::Volume;
 use pulse::{Device, Pulse};
@@ -88,7 +88,9 @@ async fn step_brightness(root: &Path, up: bool) -> Result<Option<i32>> {
             glib::timeout_future(Duration::from_millis(5)).await;
         }
     }
-    let current = fs::read_to_string(light.path.join("brightness"))?
+    let brightness = light.path.join("brightness");
+    let current = fs::read_to_string(&brightness)
+        .context(brightness.display())?
         .trim()
         .parse::<u32>()?;
     Ok(Some(

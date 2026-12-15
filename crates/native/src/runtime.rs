@@ -177,20 +177,20 @@ fn lock_file(name: &str) -> Result<File> {
 }
 pub(crate) fn lock_blocking(name: &str) -> Result<Lock> {
     let file = lock_file(name)?;
-    file.lock()?;
+    file.lock().context(name)?;
     Ok(Lock(file))
 }
-fn acquired(file: &File) -> Result<bool> {
+fn acquired(file: &File) -> std::io::Result<bool> {
     match file.try_lock() {
         Ok(()) => Ok(true),
         Err(TryLockError::WouldBlock) => Ok(false),
-        Err(TryLockError::Error(error)) => Err(error.into()),
+        Err(TryLockError::Error(error)) => Err(error),
     }
 }
 pub fn lock(name: &str, timeout: Duration) -> Result<Option<Lock>> {
     let file = lock_file(name)?;
     let deadline = Instant::now() + timeout;
-    while !acquired(&file)? {
+    while !acquired(&file).context(name)? {
         if Instant::now() >= deadline {
             return Ok(None);
         }
@@ -200,9 +200,12 @@ pub fn lock(name: &str, timeout: Duration) -> Result<Option<Lock>> {
 }
 pub(crate) async fn lock_async(name: &str, timeout: Duration) -> Result<Option<Lock>> {
     let file = lock_file(name)?;
-    Ok(acquired_within(&file, timeout).await?.then_some(Lock(file)))
+    Ok(acquired_within(&file, timeout)
+        .await
+        .context(name)?
+        .then_some(Lock(file)))
 }
-async fn acquired_within(file: &File, timeout: Duration) -> Result<bool> {
+async fn acquired_within(file: &File, timeout: Duration) -> std::io::Result<bool> {
     let deadline = Instant::now() + timeout;
     while !acquired(file)? {
         if Instant::now() >= deadline {

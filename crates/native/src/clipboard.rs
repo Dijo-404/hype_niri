@@ -428,7 +428,8 @@ fn save(path: &Path, history: &History) -> Result<()> {
             let mut staged = tempfile::NamedTempFile::new_in(&blobs).context(blobs.display())?;
             staged
                 .as_file()
-                .set_permissions(fs::Permissions::from_mode(0o600))?;
+                .set_permissions(fs::Permissions::from_mode(0o600))
+                .context(blob.display())?;
             staged.write_all(bytes).context(blob.display())?;
             staged.as_file().sync_all().context(blob.display())?;
             staged
@@ -441,7 +442,8 @@ fn save(path: &Path, history: &History) -> Result<()> {
     let mut staged = tempfile::NamedTempFile::new_in(directory).context(directory.display())?;
     staged
         .as_file()
-        .set_permissions(fs::Permissions::from_mode(0o600))?;
+        .set_permissions(fs::Permissions::from_mode(0o600))
+        .context(path.display())?;
     {
         let mut writer = BufWriter::new(staged.as_file_mut());
         history
@@ -823,12 +825,16 @@ fn start_owner(entry: &Entry, blobs: &Path) -> Result<()> {
     let (mut parent, child_socket) = UnixStream::pair()?;
     parent.set_read_timeout(Some(OWNER_TIMEOUT))?;
     parent.set_write_timeout(Some(OWNER_TIMEOUT))?;
-    let mut child = Command::new(std::env::current_exe()?.with_file_name("hype-status"))
+    let owner = std::env::current_exe()
+        .context("current executable")?
+        .with_file_name("hype-status");
+    let mut child = Command::new(&owner)
         .args(["clipboard", "owner", &token])
         .stdin(Stdio::from(std::os::fd::OwnedFd::from(child_socket)))
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()?;
+        .spawn()
+        .context(owner.display())?;
     let transfer = (|| -> Result<()> {
         entry.write_to(&mut parent)?;
         parent.shutdown(Shutdown::Write)?;

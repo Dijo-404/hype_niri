@@ -209,16 +209,17 @@ impl Paths {
         match fs::DirBuilder::new().mode(0o755).create(&self.directory) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e.into()),
+            Err(e) => Err(e).context(self.directory.display())?,
         }
-        let metadata = fs::symlink_metadata(&self.directory)?;
+        let metadata = fs::symlink_metadata(&self.directory).context(self.directory.display())?;
         if !metadata.is_dir()
             || metadata.file_type().is_symlink()
             || metadata.uid() != runtime::uid()
         {
             return Err(err("Unsafe Stealth state directory"));
         }
-        fs::set_permissions(&self.directory, fs::Permissions::from_mode(0o755))?;
+        fs::set_permissions(&self.directory, fs::Permissions::from_mode(0o755))
+            .context(self.directory.display())?;
         Ok(())
     }
     fn read_state(&self) -> Result<State> {
@@ -255,15 +256,17 @@ fn read_private(path: &Path) -> Result<String> {
     let mut file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)?;
-    let m = file.metadata()?;
+        .open(path)
+        .context(path.display())?;
+    let m = file.metadata().context(path.display())?;
     if !m.is_file() || m.uid() != runtime::uid() || m.mode() & 0o077 != 0 {
         return Err(err("Unsafe Stealth recovery file"));
     }
     let mut text = String::new();
     Read::by_ref(&mut file)
         .take(16385)
-        .read_to_string(&mut text)?;
+        .read_to_string(&mut text)
+        .context(path.display())?;
     if text.len() > 16384 {
         return Err(err("Stealth recovery file is too large"));
     }
@@ -509,7 +512,8 @@ fn current_mac(interface: &str) -> Result<String> {
     if !valid_interface(interface) {
         return Err(err("Invalid interface name"));
     }
-    let value = fs::read_to_string(Path::new("/sys/class/net").join(interface).join("address"))?;
+    let address = Path::new("/sys/class/net").join(interface).join("address");
+    let value = fs::read_to_string(&address).context(address.display())?;
     Ok(mac_text(
         &mac_bytes(value.trim()).ok_or_else(|| err("Invalid interface MAC address"))?,
     ))
@@ -803,7 +807,7 @@ impl Platform for Native {
         }
         self.nft.run(&format!(
             "define uplink = \"{interface}\"\n{}",
-            fs::read_to_string(&self.paths.rules)?
+            fs::read_to_string(&self.paths.rules).context(self.paths.rules.display())?
         ))?;
         Ok(())
     }
@@ -958,7 +962,8 @@ impl Platform for Native {
                         "AddressData",
                     )
                     .await?;
-                let route = fs::read_to_string("/proc/net/route")?
+                let route = fs::read_to_string("/proc/net/route")
+                    .context("/proc/net/route")?
                     .lines()
                     .skip(1)
                     .any(|line| {
@@ -1193,7 +1198,7 @@ impl<P: Platform> Engine<P> {
             let ip=self.platform.verify(Duration::from_secs(90)).await?;self.checkpoint()?;
             self.paths.log(&format!("Stealth active: {} {} MAC {mac}; Tor exit {ip}.",state.link.name(),state.interface));
             self.paths.log("Host IPv4 TCP and DNS use Tor; IPv6, other UDP, ICMP, and forwarded traffic are blocked.");
-            runtime::atomic_write(&self.paths.active(),b"")?;fs::set_permissions(self.paths.active(),fs::Permissions::from_mode(0o644))?;
+            runtime::atomic_write(&self.paths.active(),b"")?;fs::set_permissions(self.paths.active(),fs::Permissions::from_mode(0o644)).context(self.paths.active().display())?;
             Ok::<_,Box<dyn std::error::Error>>(())
         }.await;
         if result.is_err() {
@@ -1481,11 +1486,14 @@ async fn execute(action: &str, check_tor: bool) -> Result<()> {
         .append(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(&paths.log)?;
-    if !log.metadata()?.is_file() || log.metadata()?.uid() != 0 {
+        .open(&paths.log)
+        .context(paths.log.display())?;
+    let metadata = log.metadata().context(paths.log.display())?;
+    if !metadata.is_file() || metadata.uid() != 0 {
         return Err(err("Unsafe Stealth log file"));
     }
-    log.set_permissions(fs::Permissions::from_mode(0o600))?;
+    log.set_permissions(fs::Permissions::from_mode(0o600))
+        .context(paths.log.display())?;
     let _lock = if action != "status" {
         Some(RootLock::acquire()?)
     } else {

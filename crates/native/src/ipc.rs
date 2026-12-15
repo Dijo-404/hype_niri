@@ -1,4 +1,4 @@
-use crate::{Result, err};
+use crate::{Context, Result, err};
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -51,7 +51,8 @@ pub(crate) fn connect_timeout(path: &Path, timeout: Duration) -> std::io::Result
 }
 pub fn request(request: Value) -> Result<Value> {
     let path = std::env::var_os("NIRI_SOCKET").ok_or_else(|| err("NIRI_SOCKET is unset"))?;
-    let mut socket = connect_timeout(Path::new(&path), Duration::from_secs(2))?;
+    let path = Path::new(&path);
+    let mut socket = connect_timeout(path, Duration::from_secs(2)).context(path.display())?;
     socket.set_read_timeout(Some(Duration::from_secs(2)))?;
     serde_json::to_writer(&mut socket, &request)?;
     socket.write_all(b"\n")?;

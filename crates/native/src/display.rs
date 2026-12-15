@@ -1,5 +1,5 @@
 //! Native Niri output configuration. Validation runs the installed compositor's `niri validate`.
-use crate::{Result, err, ipc, runtime};
+use crate::{Context, Result, err, ipc, runtime};
 use kdl::KdlDocument;
 use serde::Deserialize;
 use serde_json::json;
@@ -176,9 +176,9 @@ fn upsert(
     Ok(out)
 }
 fn validate(text: &str) -> Result<()> {
-    let stage = tempfile::tempdir()?;
+    let stage = tempfile::tempdir().context("temporary directory")?;
     let file = stage.path().join("config.kdl");
-    fs::write(&file, text)?;
+    fs::write(&file, text).context(file.display())?;
     niri_validate(&file)
 }
 fn niri_validate(file: &Path) -> Result<()> {
@@ -215,7 +215,7 @@ fn normalized(path: &Path) -> PathBuf {
 }
 // Stage the complete include graph so the actual opacity file is never published before validation.
 fn validate_replacement(root: &Path, target: &Path, replacement: &str) -> Result<()> {
-    let stage = tempfile::tempdir()?;
+    let stage = tempfile::tempdir().context("temporary directory")?;
     fn stage_file(
         path: &Path,
         target: &Path,
@@ -231,7 +231,7 @@ fn validate_replacement(root: &Path, target: &Path, replacement: &str) -> Result
         let mut text = if path == normalized(target) {
             replacement.to_owned()
         } else {
-            fs::read_to_string(&path)?
+            fs::read_to_string(&path).context(path.display())?
         };
         let parsed = doc(&text)?;
         let mut edits = Vec::new();
@@ -278,7 +278,7 @@ fn validate_replacement(root: &Path, target: &Path, replacement: &str) -> Result
         }
         let dest = dir.join(format!("config-{}.kdl", *counter));
         *counter += 1;
-        fs::write(&dest, text)?;
+        fs::write(&dest, text).context(dest.display())?;
         stack.remove(&path);
         Ok(dest)
     }
@@ -489,7 +489,7 @@ async fn toggle_opacity() -> Result<()> {
         if existed {
             runtime::atomic_write(&path, original.as_bytes())?;
         } else {
-            fs::remove_file(&path)?;
+            fs::remove_file(&path).context(path.display())?;
         }
         let _ = reload();
         return Err(error);

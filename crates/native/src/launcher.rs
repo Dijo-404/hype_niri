@@ -1,4 +1,4 @@
-use crate::{Result, dialog, err, notify, scope};
+use crate::{Context, Result, dialog, err, notify, scope};
 use gtk::{gio, glib, prelude::*};
 use std::process::Command;
 
@@ -55,12 +55,16 @@ async fn launch_preferred(kind: &str) -> Result<bool> {
         return Ok(false);
     };
     let child = if kind == "brave" {
-        Command::new(&program).spawn()?
+        Command::new(&program).spawn().context(program.display())?
     } else {
         let Some(terminal) = glib::find_program_in_path("alacritty") else {
             return Ok(false);
         };
-        Command::new(terminal).arg("-e").arg(&program).spawn()?
+        Command::new(&terminal)
+            .arg("-e")
+            .arg(&program)
+            .spawn()
+            .context(terminal.display())?
     };
     scope::adopt_command(child.id(), &program).await;
     Ok(true)

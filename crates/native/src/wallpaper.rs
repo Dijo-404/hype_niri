@@ -1,5 +1,5 @@
 //! Wallpaper state and awww 0.12.1 IPC; no CLI image/control subprocesses.
-use crate::{Result, err, runtime, scope};
+use crate::{Context, Result, err, runtime, scope};
 use awww_common::{
     cache,
     compression::Compressor,
@@ -89,21 +89,22 @@ fn update_link(
     image: &Path,
     accept: impl FnOnce(&Path) -> Result<bool>,
 ) -> Result<()> {
-    let image = image.canonicalize()?;
+    let image = image.canonicalize().context(image.display())?;
     if !image.is_file() {
         return Err(err("Wallpaper must be a regular image file"));
     }
     let dir = link
         .parent()
         .ok_or_else(|| err("Wallpaper state has no parent"))?;
-    fs::create_dir_all(dir)?;
+    fs::create_dir_all(dir).context(dir.display())?;
     let temporary = tempfile::Builder::new()
         .prefix(".current-wallpaper.")
-        .tempdir_in(dir)?;
+        .tempdir_in(dir)
+        .context(dir.display())?;
     let staged = temporary.path().join("link");
-    symlink(&image, &staged)?;
+    symlink(&image, &staged).context(staged.display())?;
     if accept(&image)? {
-        fs::rename(staged, link)?;
+        fs::rename(staged, link).context(link.display())?;
     }
     Ok(())
 }
@@ -117,7 +118,9 @@ fn ensure(link: &Path, dir: &Path) -> Result<()> {
     update_link(link, &first, |_| Ok(true))
 }
 fn decode(path: &Path) -> Result<(DynamicImage, Orientation)> {
-    let reader = ImageReader::open(path)?.with_guessed_format()?;
+    let reader = ImageReader::open(path)
+        .and_then(ImageReader::with_guessed_format)
+        .context(path.display())?;
     let mut decoder = reader.into_decoder()?;
     let orientation = decoder.orientation()?;
     let mut image = DynamicImage::from_decoder(decoder)?;
@@ -125,9 +128,10 @@ fn decode(path: &Path) -> Result<(DynamicImage, Orientation)> {
     Ok((image, orientation))
 }
 fn source_hash(path: &Path) -> Result<String> {
-    let metadata = fs::metadata(path)?;
+    let metadata = fs::metadata(path).context(path.display())?;
     let modified = metadata
-        .modified()?
+        .modified()
+        .context(path.display())?
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
     let mut hash = Sha256::new();
@@ -148,10 +152,10 @@ fn prune_thumbnails(cache: &Path, images: &[PathBuf]) -> Result<()> {
     let entries = match fs::read_dir(cache) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
+        Err(error) => Err(error).context(cache.display())?,
     };
     for entry in entries {
-        let entry = entry?;
+        let entry = entry.context(cache.display())?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
             continue;
@@ -159,8 +163,9 @@ fn prune_thumbnails(cache: &Path, images: &[PathBuf]) -> Result<()> {
         let cached = name.strip_suffix(".png").is_some_and(|hash| {
             hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         });
-        if cached && !keep.contains(name) && entry.file_type()?.is_file() {
-            fs::remove_file(entry.path())?;
+        let path = entry.path();
+        if cached && !keep.contains(name) && entry.file_type().context(path.display())?.is_file() {
+            fs::remove_file(&path).context(path.display())?;
         }
     }
     Ok(())
@@ -170,7 +175,7 @@ fn thumbnail(path: &Path, cache: &Path) -> Result<PathBuf> {
     if destination.metadata().is_ok_and(|m| m.len() > 0) {
         return Ok(destination);
     }
-    fs::create_dir_all(cache)?;
+    fs::create_dir_all(cache).context(cache.display())?;
     let image = decode(path)?.0.thumbnail(256, 256);
     let mut encoded = Cursor::new(Vec::new());
     image.write_to(&mut encoded, ImageFormat::Png)?;
@@ -211,7 +216,8 @@ async fn ensure_daemon() -> Result<bool> {
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .spawn()?;
+                .spawn()
+                .context("awww-daemon")?;
             scope::adopt_in(child.id(), "awww-daemon", scope::Slice::Session).await;
             Some(child)
         }
@@ -321,7 +327,9 @@ fn animation(
     format: PixelFormat,
     budget: &mut u64,
 ) -> Result<Option<ipc::Animation>> {
-    let reader = ImageReader::open(path)?.with_guessed_format()?;
+    let reader = ImageReader::open(path)
+        .and_then(ImageReader::with_guessed_format)
+        .context(path.display())?;
     let source_format = reader.format();
     let file = reader.into_inner();
     let (source_dim, mut frames) = match source_format {
@@ -643,7 +651,7 @@ fn apply(path: &Path, outputs: &[BgInfo], animate: bool) -> Result<bool> {
     if outputs.is_empty() {
         return Ok(false);
     }
-    let path = path.canonicalize()?;
+    let path = path.canonicalize().context(path.display())?;
     let (image, orientation) = decode(&path)?;
     let dim = (image.width(), image.height());
     let image = cover(image, outputs);
@@ -718,10 +726,7 @@ pub async fn run(args: &[String]) -> Result<()> {
                 return Ok(());
             }
             drop(guard);
-            let cache = std::env::var_os("XDG_CACHE_HOME")
-                .map(PathBuf::from)
-                .unwrap_or(runtime::home()?.join(".cache"))
-                .join("hype-niri/wallpapers");
+            let cache = runtime::cache_dir().join("hype-niri/wallpapers");
             let items: Vec<_> = images
                 .iter()
                 .map(|path| (label(path.strip_prefix(&dir).unwrap_or(path)), path.clone()))

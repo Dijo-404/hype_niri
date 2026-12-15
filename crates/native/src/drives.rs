@@ -1,5 +1,5 @@
 use crate::{
-    Result,
+    Context, Result,
     bus::{self, Properties},
     dialog, err, notify, runtime,
 };
@@ -111,16 +111,18 @@ fn mountinfo_paths(contents: &[u8]) -> Vec<PathBuf> {
 fn replace_link(root: &Path, target: &Path, destination: &Path) -> std::io::Result<()> {
     let path = tempfile::Builder::new()
         .prefix(".drive-link-")
-        .tempfile_in(root)?
+        .tempfile_in(root)
+        .context(root.display())?
         .into_temp_path();
-    fs::remove_file(&path)?;
-    symlink(target, &path)?;
-    fs::rename(&path, destination)
+    fs::remove_file(&path).context(path.display())?;
+    symlink(target, &path).context(path.display())?;
+    fs::rename(&path, destination).context(destination.display())
 }
 fn links(root: &Path, media: &Path, devices: &Objects, kernel_mounts: &[PathBuf]) -> Result<()> {
-    for entry in fs::read_dir(root)?.flatten() {
-        if entry.file_type()?.is_symlink() && !entry.path().exists() {
-            fs::remove_file(entry.path())?;
+    for entry in fs::read_dir(root).context(root.display())?.flatten() {
+        let path = entry.path();
+        if entry.file_type().context(path.display())?.is_symlink() && !path.exists() {
+            fs::remove_file(&path).context(path.display())?;
         }
     }
     let mut entries: Vec<_> = devices.iter().collect();
@@ -273,7 +275,7 @@ pub async fn run(args: &[String]) -> Result<()> {
         return Ok(());
     };
     let root = runtime::home()?.join("drives");
-    fs::create_dir_all(&root)?;
+    fs::create_dir_all(&root).context(root.display())?;
     let mut snapshot = Objects::new();
     let mounting: Result<()> = async {
         let manager = bus::system().await;

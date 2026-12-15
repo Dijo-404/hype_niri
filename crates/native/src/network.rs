@@ -1,5 +1,5 @@
 use crate::{
-    Result,
+    Context, Result,
     bus::{self, Properties},
     dialog, err, notify, runtime,
 };
@@ -666,7 +666,8 @@ pub async fn run(args: &[String]) -> Result<()> {
                 let uuid = text(&settings, "connection", "uuid").ok_or_else(|| err("Missing profile UUID"))?;
                 let editor = std::process::Command::new("nm-connection-editor")
                     .arg(format!("--edit={uuid}"))
-                    .spawn()?;
+                    .spawn()
+                    .context("nm-connection-editor")?;
                 crate::scope::adopt(editor.id(), "nm-connection-editor").await;
             }
             _ => return Err(err("Usage: hype-control hotspot {status|menu|toggle|start|stop|credentials|password|edit}")),
