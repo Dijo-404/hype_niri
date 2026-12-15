@@ -1149,6 +1149,25 @@ fn validation_warns_about_unapplied_tuning_and_processes_leaked_into_niri() {
 }
 
 #[test]
+fn warp_asks_without_a_default_and_enter_keeps_a_registered_setup() {
+    let mut f = Fixture::new();
+    f.calls.borrow_mut().interrupt = Some("Cloudflare WARP");
+    assert!(f.installer.setup_cloudflare().is_err());
+    assert!(f.log().is_empty());
+
+    let mut f = Fixture::new();
+    f.installer.setup_cloudflare().unwrap();
+    assert!(!f.log().iter().any(|call| call.contains("registration new")
+        || call.contains(" mode ")
+        || call.ends_with(" connect")));
+    assert!(
+        f.messages()
+            .iter()
+            .any(|line| line.contains("mode and connection preserved"))
+    );
+}
+
+#[test]
 fn warp_waits_before_registration_and_respects_skip_connection() {
     let mut f = Fixture::new();
     f.calls.borrow_mut().answer = "3".into();

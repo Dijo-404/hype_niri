@@ -854,7 +854,7 @@ impl Installer {
             return Ok(());
         }
         if !self.confirm_explicit(
-            "Configure ufw with desktop defaults (deny incoming, allow outgoing)?",
+            "Configure ufw with desktop defaults (deny incoming, allow outgoing, allow forwarding and DHCP/DNS for Wi-Fi hotspot sharing)?",
         )? {
             self.note(format_args!(
                 "Firewall setup skipped. You can run 'sudo ufw enable' later."
@@ -948,9 +948,9 @@ impl Installer {
             ));
             return Ok(());
         }
-        if !self
-            .confirm("Set up Cloudflare WARP (DNS-over-HTTPS by default, full VPN optional)?")?
-        {
+        if !self.confirm_explicit(
+            "Set up Cloudflare WARP and accept its terms of service (DNS-over-HTTPS by default, full VPN optional)?",
+        )? {
             self.note(format_args!("Cloudflare WARP setup skipped"));
             return Ok(());
         }
@@ -982,7 +982,8 @@ impl Installer {
                 Err(_) => thread::sleep(Duration::from_secs(1)),
             }
         }
-        if !self.succeeded("warp-cli", &["--accept-tos", "registration", "show"]) {
+        let registered = self.succeeded("warp-cli", &["--accept-tos", "registration", "show"]);
+        if !registered {
             if let Err(cause) =
                 warp_result(self.output("warp-cli", &["--accept-tos", "registration", "new"]))
             {
@@ -998,13 +999,18 @@ impl Installer {
             }
             self.note(format_args!("Device registered with Cloudflare"));
         }
-        let selection = self.runner.input(
-            "Choose WARP mode:\n  1) DNS-over-HTTPS only [default]\n  2) Full WARP VPN (encrypted tunnel)\n  3) Preserve the current mode and connection\nMode [1/2/3]: ",
-        )?;
-        let (mode, description) = match selection.trim() {
-            "1" | "" => ("doh", "DoH"),
-            "2" => ("warp", "WARP (VPN)"),
-            "3" => {
+        let (doh, keep) = if registered {
+            ("", " [default]")
+        } else {
+            (" [default]", "")
+        };
+        let selection = self.runner.input(&format!(
+            "Choose WARP mode:\n  1) DNS-over-HTTPS only{doh}\n  2) Full WARP VPN (encrypted tunnel)\n  3) Preserve the current mode and connection{keep}\nMode [1/2/3]: "
+        ))?;
+        let (mode, description) = match (selection.trim(), registered) {
+            ("1", _) | ("", false) => ("doh", "DoH"),
+            ("2", _) => ("warp", "WARP (VPN)"),
+            ("3", _) | ("", true) => {
                 self.note(format_args!("WARP mode and connection preserved"));
                 return Ok(());
             }
