@@ -82,6 +82,7 @@ struct Calls {
     decline: bool,
     prompts: Vec<String>,
     messages: Vec<String>,
+    hooks: HashMap<String, Box<dyn FnOnce()>>,
 }
 
 struct Fake {
@@ -92,6 +93,10 @@ struct Fake {
 impl Runner for Fake {
     fn output(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
         let call = format!("{program} {}", args.join(" "));
+        let hook = self.calls.borrow_mut().hooks.remove(&call);
+        if let Some(hook) = hook {
+            hook();
+        }
         let mut calls = self.calls.borrow_mut();
         calls.log.push(call.clone());
         let key = if program == "tor"
@@ -264,6 +269,13 @@ impl Fixture {
                 .map(|(code, output)| (*code, (*output).into()))
                 .collect(),
         );
+    }
+
+    fn on_call(&self, command: &str, hook: impl FnOnce() + 'static) {
+        self.calls
+            .borrow_mut()
+            .hooks
+            .insert(command.into(), Box::new(hook));
     }
 
     fn log(&self) -> Vec<String> {
@@ -1606,6 +1618,86 @@ fn trim_failure_restores_only_files_it_backed_up_and_keeps_the_cause() {
             && line.contains("restored the previous boot configuration")
     }));
     assert!(!f.log().iter().any(|call| call.contains("mkinitcpio")));
+}
+
+#[test]
+fn trim_failure_names_each_backup_it_could_not_restore() {
+    let f = Fixture::new();
+    crypt_disk(&f, "CRYPT-LUKS2-abc-root", "0");
+    let cmdline = f.installer.system("/etc/kernel/cmdline");
+    put(&cmdline, "cryptdevice=UUID=abc:root\n");
+    let crypttab = "root UUID=abc none luks\n";
+    put(&f.installer.system("/etc/crypttab.initramfs"), crypttab);
+    f.override_call("sudo mkinitcpio -P", &[(1, "")]);
+    let blocked = cmdline.clone();
+    f.on_call("sudo mkinitcpio -P", move || {
+        fs::remove_file(&blocked).unwrap();
+        put(&blocked.join("busy"), "");
+    });
+    f.installer.setup_trim().unwrap();
+    assert_eq!(
+        fs::read_to_string(f.installer.system("/etc/crypttab.initramfs")).unwrap(),
+        crypttab
+    );
+    let messages = f.messages();
+    let report = messages
+        .iter()
+        .find(|line| line.contains("TRIM setup is incomplete"))
+        .unwrap();
+    assert!(report.contains("sudo mkinitcpio -P. Could not restore every file"));
+    assert!(report.contains("copy these backups back by hand: /etc/kernel/cmdline.hype-niri-"));
+    assert!(!report.contains("crypttab"), "{report}");
+    assert_eq!(backups(&f, "/etc/kernel/cmdline").len(), 1);
+}
+
+#[test]
+fn trim_failure_after_the_initramfs_rebuild_rebuilds_it_again() {
+    for (rebuilds, expected) in [
+        (
+            &[(0, ""), (0, "")][..],
+            "restored the previous boot configuration",
+        ),
+        (
+            &[(0, ""), (1, "")][..],
+            "initramfs images allow TRIM until sudo mkinitcpio -P succeeds",
+        ),
+    ] {
+        let f = Fixture::new();
+        crypt_disk(&f, "CRYPT-LUKS2-abc-root", "0");
+        let cmdline = "cryptdevice=UUID=abc:root\n";
+        put(&f.installer.system("/etc/kernel/cmdline"), cmdline);
+        let grub = "GRUB_CMDLINE_LINUX=\"cryptdevice=UUID=abc:root\"\n";
+        put(&f.installer.system("/etc/default/grub"), grub);
+        put(&f.installer.system("/boot/grub/grub.cfg"), "");
+        f.override_call("sudo mkinitcpio -P", rebuilds);
+        f.override_call("sudo grub-mkconfig -o /boot/grub/grub.cfg", &[(1, "")]);
+        f.installer.setup_trim().unwrap();
+        for (path, before) in [
+            ("/etc/kernel/cmdline", cmdline),
+            ("/etc/default/grub", grub),
+        ] {
+            assert_eq!(
+                fs::read_to_string(f.installer.system(path)).unwrap(),
+                before
+            );
+        }
+        let log = f.log();
+        let rebuilt: Vec<_> = log
+            .iter()
+            .filter(|call| call.contains("mkinitcpio") || call.contains("grub-mkconfig"))
+            .collect();
+        assert_eq!(
+            rebuilt,
+            [
+                "sudo mkinitcpio -P",
+                "sudo grub-mkconfig -o /boot/grub/grub.cfg",
+                "sudo mkinitcpio -P"
+            ]
+        );
+        assert!(f.messages().iter().any(|line| {
+            line.contains("TRIM setup is incomplete: sudo grub-mkconfig") && line.contains(expected)
+        }));
+    }
 }
 
 #[test]

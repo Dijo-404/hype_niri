@@ -310,11 +310,11 @@ dm-crypt blocks TRIM unless the boot configuration allows it. When an encrypted 
 The installer edits the files that carry `cryptdevice=` or `rd.luks.*` options for that disk:
 
 1. `/etc/kernel/cmdline` and `/etc/cmdline.d/*.conf`, which mkinitcpio embeds in unified kernel images. It adds `allow-discards` to the `cryptdevice=` options, or `rd.luks.options=discard` for `rd.luks.*`. Then it runs `sudo mkinitcpio -P`.
-2. `GRUB_CMDLINE_LINUX` or `GRUB_CMDLINE_LINUX_DEFAULT` in `/etc/default/grub`, with the same change, only when no file from item 1 carries the options. Then it runs `sudo grub-mkconfig -o /boot/grub/grub.cfg`.
+2. `GRUB_CMDLINE_LINUX` or `GRUB_CMDLINE_LINUX_DEFAULT` in `/etc/default/grub`, with the same change. It edits GRUB only when no file from item 1 carries the options, or when `/boot/grub/grub.cfg` exists and no systemd-boot or unified kernel image reports itself in the EFI variables. Then it runs `sudo grub-mkconfig -o /boot/grub/grub.cfg`.
 3. The `options` lines of systemd-boot entries in `/boot/loader/entries/`.
 4. The options column of `/etc/crypttab.initramfs`, where it adds `discard`. Then it runs `sudo mkinitcpio -P`.
 
-The installer reads files that only root can read, such as those under a `0700` `/boot`, with `sudo`. When a file cannot be read, it changes nothing. When `mkinitcpio`, `grub-mkconfig` or `/boot/grub/grub.cfg` is missing, it reports what is missing and changes nothing. Each changed file keeps a copy next to it, named `<file>.hype-niri-<seconds>.bak`. When the rebuild fails, the installer restores the previous files, so the next run tries again. TRIM starts after the next reboot.
+The installer reads files that only root can read, such as those under a `0700` `/boot`, with `sudo`. When a file cannot be read, it changes nothing. When `mkinitcpio`, `grub-mkconfig` or `/boot/grub/grub.cfg` is missing, it reports what is missing and changes nothing. Each changed file keeps a copy next to it, named `<file>.hype-niri-<seconds>.bak`. When a write or rebuild fails, the installer restores the previous files and runs `sudo mkinitcpio -P` again if the initramfs was already rebuilt, so the next run tries again. It lists every file it could not restore with its backup copy. TRIM starts after the next reboot.
 
 When no file names the disk, the installer prints this command for LUKS2 disks. Replace `<name>` with the mapping name of the disk, for example `root`. The command asks for the disk passphrase:
 

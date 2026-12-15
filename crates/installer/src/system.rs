@@ -814,6 +814,7 @@ impl Installer {
         }
         let seconds = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
         let mut backed_up = 0;
+        let mut rebuilt = false;
         let applied = (|| -> Result<()> {
             for (path, old, new, mode) in &changed {
                 let backup = format!("{path}.hype-niri-{seconds}.bak");
@@ -826,29 +827,41 @@ impl Installer {
             }
             if initramfs {
                 self.privileged("mkinitcpio", &["-P"])?;
+                rebuilt = true;
             }
             if grub {
                 self.privileged("grub-mkconfig", &["-o", GRUB_CONFIG])?;
             }
             Ok(())
         })();
-        if let Err(cause) = applied {
-            let mut failed = Vec::new();
-            for (path, old, _, mode) in &changed[..backed_up] {
-                if let Err(restore) = self.write_system(path, old.as_bytes(), *mode) {
-                    failed.push(format!("{path}.hype-niri-{seconds}.bak ({restore})"));
-                }
+        let Err(cause) = applied else {
+            return Ok(());
+        };
+        let mut failed = Vec::new();
+        for (path, old, _, mode) in &changed[..backed_up] {
+            if let Err(restore) = self.write_system(path, old.as_bytes(), *mode) {
+                failed.push(format!("{path}.hype-niri-{seconds}.bak ({restore})"));
             }
-            return Err(error(if failed.is_empty() {
-                format!("{cause}; restored the previous boot configuration")
-            } else {
-                format!(
-                    "{cause}. Could not restore every file; copy these backups back by hand: {}",
-                    failed.join(", ")
-                )
-            }));
         }
-        Ok(())
+        if !failed.is_empty() {
+            let rebuild = if rebuilt {
+                ", then run sudo mkinitcpio -P"
+            } else {
+                ""
+            };
+            return Err(error(format!(
+                "{cause}. Could not restore every file; copy these backups back by hand{rebuild}: {}",
+                failed.join(", ")
+            )));
+        }
+        if rebuilt && let Err(rebuild) = self.privileged("mkinitcpio", &["-P"]) {
+            return Err(error(format!(
+                "{cause}. The previous files are restored, but the initramfs images allow TRIM until sudo mkinitcpio -P succeeds: {rebuild}"
+            )));
+        }
+        Err(error(format!(
+            "{cause}; restored the previous boot configuration"
+        )))
     }
 
     pub fn setup_logind(&mut self) -> Result<()> {
