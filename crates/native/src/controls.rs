@@ -25,6 +25,7 @@ const DEVICE: &str = "org.freedesktop.UPower.Device";
 const PROFILES: &str = "org.freedesktop.UPower.PowerProfiles";
 const PROFILES_PATH: &str = "/org/freedesktop/UPower/PowerProfiles";
 const PROFILE_NAMES: [&str; 3] = ["power-saver", "balanced", "performance"];
+const POWER_PROFILE_SIGNAL: i32 = 16;
 
 fn brightness_target(current: u32, maximum: u32, up: bool) -> u32 {
     let step = ((u64::from(maximum) + 50) / 100).max(1) as u32;
@@ -53,22 +54,10 @@ async fn brightness(action: &str) -> Result<()> {
     let Some(lock) = runtime::lock("brightness-control.lock", Duration::ZERO)? else {
         return Ok(());
     };
-    let Some(light) = backlight::find(Path::new("/sys/class/backlight")) else {
+    let Some(percent) = step_brightness(Path::new("/sys/class/backlight"), action == "up").await?
+    else {
         return Ok(());
     };
-    let target = brightness_target(light.current, light.maximum, action == "up");
-    let ramp = brightness_ramp(light.current, target);
-    for (index, value) in ramp.iter().enumerate() {
-        backlight::write(&light, *value).await?;
-        if index + 1 < ramp.len() {
-            glib::timeout_future(Duration::from_millis(5)).await;
-        }
-    }
-    let current = fs::read_to_string(light.path.join("brightness"))?
-        .trim()
-        .parse::<u32>()?;
-    let percent = ((u64::from(current) * 100 + u64::from(light.maximum) / 2)
-        / u64::from(light.maximum)) as i32;
     drop(lock);
     let icon = if percent < 30 {
         "󰃞"
@@ -86,6 +75,27 @@ async fn brightness(action: &str) -> Result<()> {
     )
     .await;
     Ok(())
+}
+
+async fn step_brightness(root: &Path, up: bool) -> Result<Option<i32>> {
+    let Some(light) = backlight::find(root) else {
+        return Ok(None);
+    };
+    let target = brightness_target(light.current, light.maximum, up);
+    let ramp = brightness_ramp(light.current, target);
+    for (index, value) in ramp.iter().enumerate() {
+        backlight::write(&light, *value).await?;
+        if index + 1 < ramp.len() {
+            glib::timeout_future(Duration::from_millis(5)).await;
+        }
+    }
+    let current = fs::read_to_string(light.path.join("brightness"))?
+        .trim()
+        .parse::<u32>()?;
+    Ok(Some(
+        ((u64::from(current) * 100 + u64::from(light.maximum) / 2) / u64::from(light.maximum))
+            as i32,
+    ))
 }
 
 fn change_audio(mic: bool, action: &str) -> Result<Device> {
@@ -208,6 +218,9 @@ async fn set_profile(connection: &gio::DBusConnection, profile: &str) -> Result<
 }
 
 async fn power_profile_menu() -> Result<()> {
+    if !dialog::claim()? {
+        return Ok(());
+    }
     let connection = bus::system().await?;
     let mut order = match read_available_profiles(&connection).await {
         Ok(order) => order,
@@ -218,9 +231,6 @@ async fn power_profile_menu() -> Result<()> {
                 &error.to_string(),
                 None,
                 "",
-    if !dialog::claim()? {
-        return Ok(());
-    }
             )
             .await;
             return Err(error);
@@ -308,7 +318,7 @@ async fn apply_profile(
             }
         }
     }
-    let _ = runtime::signal_waybar(16);
+    let _ = runtime::signal_waybar(POWER_PROFILE_SIGNAL);
     Ok(())
 }
 
@@ -419,7 +429,7 @@ impl AutoPolicy {
         if state.active != self.last_active {
             self.last_active = state.active.clone();
             if !state.active.is_empty() {
-                let _ = runtime::signal_waybar(16);
+                let _ = runtime::signal_waybar(POWER_PROFILE_SIGNAL);
             }
         }
     }
@@ -649,6 +659,40 @@ mod tests {
         assert_eq!(
             brightness_ramp(500, 510),
             [501, 502, 503, 505, 506, 507, 508, 510]
+        );
+    }
+    #[test]
+    fn brightness_steps_the_preferred_backlight_and_reports_its_level() {
+        let root = tempfile::tempdir().unwrap();
+        for (name, kind, current) in [("raw", "raw", "500"), ("panel", "firmware", "120")] {
+            let light = root.path().join(name);
+            fs::create_dir(&light).unwrap();
+            fs::write(light.join("type"), kind).unwrap();
+            fs::write(light.join("max_brightness"), "400").unwrap();
+            fs::write(light.join("brightness"), current).unwrap();
+        }
+        let level = |name: &str| fs::read_to_string(root.path().join(name).join("brightness"));
+        glib::MainContext::new().block_on(async {
+            assert_eq!(step_brightness(root.path(), true).await.unwrap(), Some(31));
+            assert_eq!(level("panel").unwrap(), "124");
+            assert_eq!(step_brightness(root.path(), false).await.unwrap(), Some(30));
+            assert_eq!(level("panel").unwrap(), "120");
+            assert_eq!(level("raw").unwrap(), "500");
+            assert_eq!(
+                step_brightness(&root.path().join("none"), true)
+                    .await
+                    .unwrap(),
+                None
+            );
+        });
+    }
+    #[test]
+    fn waybar_refreshes_the_power_profile_module_on_its_signal() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../../../config/waybar/config.jsonc")).unwrap();
+        assert_eq!(
+            config["custom/power-profile"]["signal"],
+            POWER_PROFILE_SIGNAL
         );
     }
     #[test]
