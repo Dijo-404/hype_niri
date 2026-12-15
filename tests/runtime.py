@@ -163,16 +163,15 @@ class RuntimeTests(RuntimeFixture):
 
     @staticmethod
     def opened_elsewhere(path):
-        target = path.stat()
+        # Compare link text: stat() would follow every host fd, including hung mounts.
         for fd in Path("/proc").glob("[0-9]*/fd/*"):
             if fd.parts[2] == str(os.getpid()):
                 continue
             try:
-                opened = fd.stat()
+                if os.readlink(fd) == str(path):
+                    return True
             except OSError:
                 continue
-            if (opened.st_dev, opened.st_ino) == (target.st_dev, target.st_ino):
-                return True
         return False
 
     def test_volume_waits_for_inflight_update(self):
