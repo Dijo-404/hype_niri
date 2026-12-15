@@ -115,6 +115,10 @@ class CaffeineTests(RuntimeFixture):
                 "other\n"
                 '[[ -e "$XDG_RUNTIME_DIR/caffeine_pid" ]]\n'
                 'rm "$XDG_RUNTIME_DIR/caffeine_pid" "$XDG_RUNTIME_DIR/caffeine_state"\n'
+                "other\n"
+                "started=${EPOCHREALTIME//[!0-9]/}\n"
+                "control caffeine toggle\n"
+                "(( ${EPOCHREALTIME//[!0-9]/} - started < 1000000 ))\n"
                 "control caffeine toggle\n"
                 "other stop\n"
                 "other",
@@ -126,7 +130,14 @@ class CaffeineTests(RuntimeFixture):
 
         self.assertEqual(
             [json.loads(line)["class"] for line in result.stdout.splitlines()],
-            ["activated", "activated", "activated", "deactivated"],
+            [
+                "activated",
+                "activated",
+                "activated",
+                "deactivated",
+                "activated",
+                "deactivated",
+            ],
         )
 
 

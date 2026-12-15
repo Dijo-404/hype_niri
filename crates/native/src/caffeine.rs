@@ -405,16 +405,18 @@ pub async fn run(_command: &str, args: &[String]) -> Result<()> {
         return Ok(());
     }
     let current = read_holder(&dir);
-    let active = current.as_ref().is_some_and(|holder| {
-        fs::read_to_string(dir.join("caffeine_state"))
-            .ok()
-            .as_deref()
-            == Some(holder.token.as_str())
-            && acquired(&dir, holder)
-    }) || legacy_holders(&dir)?
-        .iter()
-        .any(|(_, ready)| fs::metadata(ready).is_ok_and(|m| m.is_file() && m.len() > 0));
-    let mut active = active;
+    // Holders only start under caffeine.lock, so a busy holder lock here means a held inhibitor.
+    let mut active = !released(Duration::ZERO).await?
+        || current.as_ref().is_some_and(|holder| {
+            fs::read_to_string(dir.join("caffeine_state"))
+                .ok()
+                .as_deref()
+                == Some(holder.token.as_str())
+                && acquired(&dir, holder)
+        })
+        || legacy_holders(&dir)?
+            .iter()
+            .any(|(_, ready)| fs::metadata(ready).is_ok_and(|m| m.is_file() && m.len() > 0));
     if action == "toggle" {
         if active {
             stop(&dir).await?;
@@ -490,14 +492,7 @@ mod tests {
         assert_eq!(holder("/opt/hype-status", command), Some(expected.clone()));
         assert_eq!(
             holder("/elsewhere/hype-control (deleted)", command),
-            Some(expected.clone())
-        );
-        assert_ne!(
-            holder("/opt/hype-status", command),
-            Some(Holder {
-                start: 992,
-                ..expected
-            })
+            Some(expected)
         );
         assert_eq!(holder("/usr/bin/bash", command), None);
         for command in [
@@ -508,12 +503,35 @@ mod tests {
         ] {
             assert_eq!(holder("/opt/hype-status", command), None);
         }
-        let current = Holder {
-            pid: std::process::id(),
-            start: process_start(std::process::id()).unwrap(),
-            token: "unit-test".into(),
+    }
+    #[test]
+    fn running_holder_matches_only_its_recorded_start_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("hype-status");
+        fs::copy("/usr/bin/yes", &exe).unwrap();
+        let mut child = Command::new(&exe)
+            .args(["caffeine", "hold", "tok-1"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let holder = Holder {
+            pid: child.id(),
+            start: process_start(child.id()).unwrap(),
+            token: "tok-1".into(),
         };
-        assert!(!holder_matches(&current));
+        // spawn() returns before exec has published the new cmdline.
+        let matched = (0..200).any(|_| {
+            std::thread::sleep(Duration::from_millis(5));
+            holder_matches(&holder)
+        });
+        let reused = holder_matches(&Holder {
+            start: holder.start + 1,
+            ..holder.clone()
+        });
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(matched);
+        assert!(!reused);
     }
 
     fn descriptor_fixture(missing_fd: bool) {
