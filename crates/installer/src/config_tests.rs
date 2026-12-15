@@ -160,6 +160,10 @@ impl Runner for Rc<Fake> {
     fn confirm(&self, _: &str) -> Result<bool> {
         Ok(!self.decline)
     }
+    fn confirm_explicit(&self, prompt: &str) -> Result<bool> {
+        self.record("confirm_explicit", &[prompt]);
+        Ok(!self.decline)
+    }
     fn input(&self, _: &str) -> Result<String> {
         Err(error("unexpected input"))
     }
@@ -1528,6 +1532,8 @@ fn login_shell_comes_from_passwd_and_a_decline_is_remembered() {
         installer.setup_shell().unwrap();
         let chsh = ["chsh", "-s", "/usr/bin/zsh", "user"];
         assert_eq!(fake.called("sudo", &chsh), changed, "{shell} {decline}");
+        let asked = fake.called("confirm_explicit", &["Change default shell to zsh?"]);
+        assert_eq!(asked, shell != "/usr/bin/zsh", "{shell} {decline}");
         let marker = installer.user(".config/hype-niri/zsh-declined");
         assert_eq!(marker.exists(), decline, "{shell} {decline}");
     }

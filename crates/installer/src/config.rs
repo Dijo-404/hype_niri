@@ -791,7 +791,7 @@ impl Installer {
             self.note(format_args!(
                 "Kept the {shell} login shell. Run chsh -s /usr/bin/zsh to switch."
             ));
-        } else if self.confirm("Change default shell to zsh?")? {
+        } else if self.confirm_explicit("Change default shell to zsh?")? {
             self.command("sudo", &["chsh", "-s", "/usr/bin/zsh", name])?;
             self.note(format_args!(
                 "Default shell changed to zsh. Log out and back in for this to take effect."
