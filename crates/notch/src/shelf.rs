@@ -31,7 +31,7 @@ pub struct CachedFile {
     path: PathBuf,
     source: Option<PathBuf>,
     _directory: ItemDir,
-    _lock: fs::File,
+    lock: fs::File,
     pub thumbnail: OnceCell<Option<gdk::Texture>>,
     pub waiting: RefCell<Vec<glib::SendWeakRef<gtk::Image>>>,
 }
@@ -141,7 +141,7 @@ fn prune_item(item: fs::DirEntry, now: SystemTime) -> io::Result<Option<(CachedF
                                 path,
                                 source,
                                 _directory: ItemDir(item.path()),
-                                _lock: lock,
+                                lock,
                                 thumbnail: OnceCell::new(),
                                 waiting: RefCell::default(),
                             },
@@ -199,7 +199,7 @@ impl CachedFile {
             path,
             source,
             _directory: directory,
-            _lock: lock,
+            lock,
             thumbnail: OnceCell::new(),
             waiting: RefCell::default(),
         })
@@ -315,6 +315,9 @@ impl Shelf {
     }
 
     pub fn keep(self) {
+        for (file, _) in &self.0 {
+            let _ = file.lock.unlock();
+        }
         std::mem::forget(self);
     }
 }
@@ -326,9 +329,7 @@ mod tests {
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\nimage bytes\0\0\0\0IEND\xae\x42\x60\x82";
 
     fn exit(file: CachedFile) {
-        let CachedFile {
-            _directory, _lock, ..
-        } = file;
+        let CachedFile { _directory, .. } = file;
         std::mem::forget(_directory);
     }
 
@@ -495,7 +496,24 @@ mod tests {
             .map(|file| file.path().to_path_buf())
             .collect();
         shelf.keep();
-        assert!(kept.iter().all(|path| path.is_file()));
+        let mut restored: Vec<_> = prune(&root, start)
+            .unwrap()
+            .into_iter()
+            .map(|(file, expires)| (file.path().to_path_buf(), expires))
+            .collect();
+        restored.sort();
+        let mut kept: Vec<_> = kept
+            .into_iter()
+            .map(|path| (path, start + LIFETIME))
+            .collect();
+        kept.sort();
+        assert_eq!(restored.len(), 5);
+        for ((restored, expires), (kept, wanted)) in restored.iter().zip(&kept) {
+            assert_eq!(restored, kept);
+            assert!(expires.duration_since(*wanted).unwrap_or_default() < Duration::from_secs(2));
+            assert!(wanted.duration_since(*expires).unwrap_or_default() < Duration::from_secs(2));
+        }
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
     }
 
     #[test]

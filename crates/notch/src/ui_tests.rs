@@ -731,9 +731,41 @@ fn gtk4_parity_and_native_dbus() {
         "notch clipped by {} px",
         overflow.get()
     );
-    shared.views.borrow_mut().clear();
-    view.window.destroy();
+    let kept = fixture.path().join("kept.txt");
+    std::fs::write(&kept, "kept").unwrap();
+    view.store_paths(vec![kept], 1);
+    until(|| shared.shelf_files().len() == 1);
+    let cached = shared.shelf_files()[0].path().to_path_buf();
+    view.timer_button.emit_clicked();
+    view.watch_button.emit_clicked();
+    let state = Rc::new(RefCell::new(Some(shared.clone())));
+    let signals = crate::quit_on_signals(&app, state.clone());
+    assert_eq!(unsafe { libc::raise(libc::SIGUSR1) }, 0);
+    until(|| shared.shelf_files().is_empty());
+    for signal in signals {
+        signal.remove();
+    }
+    state.take();
+    let stopped = Rc::downgrade(&shared);
     drop(view);
+    drop(shared);
+    assert!(stopped.upgrade().is_none());
+    settle();
+    assert!(cached.is_file());
+    let shared = Controller::new(&app);
+    until(|| shared.shelf_files().len() == 1);
+    assert_eq!(shared.shelf_files()[0].path(), cached);
+    assert!(shared.timer.borrow().running());
+    assert!(shared.stopwatch.borrow().running);
+    until(|| {
+        shared
+            .views
+            .borrow()
+            .iter()
+            .all(|view| view.shelf_items.observe_children().n_items() == 1)
+    });
+    shared.clear_files();
+    assert!(!cached.exists());
     drop(shared);
     settle();
 }

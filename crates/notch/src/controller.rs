@@ -87,14 +87,15 @@ pub struct Controller {
 }
 impl Controller {
     pub fn new(app: &gtk::Application) -> Rc<Self> {
+        let (timer, stopwatch) = restore_clocks().unwrap_or_default();
         let this = Rc::new(Self {
             app: app.clone(),
             audio: Audio::default(),
             volume_writes: RefCell::new(WriteQueue::default()),
             brightness_writes: RefCell::new(WriteQueue::default()),
             views: RefCell::new(Vec::new()),
-            timer: RefCell::new(FocusTimer::default()),
-            stopwatch: RefCell::new(Stopwatch::default()),
+            timer: RefCell::new(timer),
+            stopwatch: RefCell::new(stopwatch),
             weather: RefCell::new(None),
             weather_loaded: Cell::new(false),
             flow: RefCell::new(FlowState::default()),
@@ -127,6 +128,7 @@ impl Controller {
             }
         });
         this.start_services();
+        this.sync_clocks();
         this
     }
     fn sync_monitors(self: &Rc<Self>) {
@@ -185,8 +187,14 @@ impl Controller {
         self.shelf.take();
         self.sync_shelf();
     }
-    pub fn keep_shelf(&self) {
+    pub fn keep_state(&self) {
         self.shelf.take().keep();
+        let clocks = crate::model::clocks_text(&self.timer.borrow(), &self.stopwatch.borrow());
+        if let Err(error) = clocks_file()
+            .and_then(|path| hype_desktop::runtime::atomic_write(&path, clocks.as_bytes()))
+        {
+            eprintln!("Could not keep the notch timers: {error}");
+        }
     }
     fn sync_shelf(self: &Rc<Self>) {
         if let Some(source) = self.shelf_source.take() {
@@ -826,6 +834,17 @@ impl Drop for Controller {
         }
         self.hold.take();
     }
+}
+
+fn clocks_file() -> hype_desktop::Result<PathBuf> {
+    Ok(hype_desktop::runtime::dir()?.join("hype-notch-clocks"))
+}
+
+fn restore_clocks() -> Option<(FocusTimer, Stopwatch)> {
+    let path = clocks_file().ok()?;
+    let text = fs::read_to_string(&path).ok()?;
+    let _ = fs::remove_file(&path);
+    crate::model::parse_clocks(&text)
 }
 
 fn flow_off() -> PathBuf {
