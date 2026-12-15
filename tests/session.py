@@ -4,6 +4,7 @@
 import concurrent.futures
 import json
 import select
+import shutil
 import socket
 import unittest
 
@@ -90,6 +91,42 @@ class MonitorTests(RuntimeFixture):
         self.assertEqual(
             [json.loads(line)["class"] for line in result.stdout.splitlines()],
             ["activated", "activated"],
+        )
+
+
+class CaffeineTests(RuntimeFixture):
+    def test_holder_stays_tracked_from_other_binaries_and_orphans_recover(self):
+        other = self.root / "other"
+        other.mkdir()
+        shutil.copy2(self.binary.with_name("hype-status"), other)
+
+        def inhibitor():
+            what, reader = self.bus.inhibitors.get(timeout=5)
+            self.addCleanup(reader.close)
+            self.assertEqual(what, "idle")
+            reader.settimeout(5)
+            return reader
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+            running = executor.submit(
+                self.isolated,
+                'other() { "$FIXTURE_ROOT/other/hype-status" caffeine "$@"; }\n'
+                "control caffeine toggle\n"
+                "other\n"
+                '[[ -e "$XDG_RUNTIME_DIR/caffeine_pid" ]]\n'
+                'rm "$XDG_RUNTIME_DIR/caffeine_pid" "$XDG_RUNTIME_DIR/caffeine_state"\n'
+                "control caffeine toggle\n"
+                "other stop\n"
+                "other",
+            )
+            orphan = inhibitor()
+            self.assertEqual(orphan.recv(1), b"")
+            self.assertEqual(inhibitor().recv(1), b"")
+            result = running.result(timeout=15)
+
+        self.assertEqual(
+            [json.loads(line)["class"] for line in result.stdout.splitlines()],
+            ["activated", "activated", "activated", "deactivated"],
         )
 
 
