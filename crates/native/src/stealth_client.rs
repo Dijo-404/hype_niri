@@ -1,4 +1,4 @@
-use crate::{Result, err, runtime};
+use crate::{Result, err};
 use gtk::gio;
 use std::{ffi::OsStr, fs, path::Path};
 pub async fn run(args: &[String]) -> Result<()> {
@@ -23,9 +23,6 @@ pub async fn run(args: &[String]) -> Result<()> {
         gio::SubprocessFlags::STDIN_INHERIT,
     )?;
     pkexec.wait_future().await?;
-    if action != "status" {
-        let _ = runtime::signal_waybar(18);
-    }
     if pkexec.is_successful() {
         Ok(())
     } else {
