@@ -12,6 +12,10 @@ mod flow;
 mod nvidia;
 pub mod packages;
 pub mod system;
+#[cfg(test)]
+extern crate self as hype_install;
+#[cfg(test)]
+pub(crate) mod test_support;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub fn error(message: impl Into<String>) -> Box<dyn std::error::Error> {
@@ -518,16 +522,7 @@ mod tests {
     }
     #[test]
     fn unsafe_nvidia_state_fails_the_run() {
-        let mut installer = Installer {
-            source: PathBuf::new(),
-            home: PathBuf::new(),
-            root: PathBuf::new(),
-            backup: None,
-            runner: Box::new(ProcessRunner),
-            optional_groups: None,
-            build_dir: None,
-            nvidia: None,
-        };
+        let mut installer = crate::test_support::installer(ProcessRunner);
         assert!(installer.nvidia_outcome().is_ok());
         installer.nvidia = Some(NvidiaNotice {
             message: "kept nouveau".into(),
@@ -596,14 +591,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("etc/new.conf");
         let installer = Installer {
-            source: PathBuf::new(),
-            home: PathBuf::new(),
             root: PathBuf::from("/"),
-            backup: None,
-            runner: Box::new(WithoutSudo(std::rc::Rc::clone(&calls))),
-            optional_groups: None,
-            build_dir: None,
-            nvidia: None,
+            ..crate::test_support::installer(WithoutSudo(std::rc::Rc::clone(&calls)))
         };
         for contents in ["old\n", "new\n"] {
             installer

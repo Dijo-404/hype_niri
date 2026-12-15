@@ -1,13 +1,16 @@
-use hype_install::{CommandOutput, Installer, Result, Runner, error};
+#[path = "../src/test_support.rs"]
+mod test_support;
+
+use hype_install::Installer;
 use std::{
     cell::RefCell,
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     fs::{self, File},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::Command,
     rc::Rc,
 };
+use test_support::{Calls, Fake, OOM_POLICY, installer};
 
 const OLD_OOM_DEST: &str = "/etc/systemd/system/user@.service.d/60-hype-niri-oomd.conf";
 const APP_OOM_DEST: &str = "/etc/systemd/user/app.slice.d/60-hype-niri-oomd.conf";
@@ -70,141 +73,6 @@ const MEMORY_FILES: &[(&str, &str)] = &[
 ];
 const ZRAM_GENERATOR: &str = "/usr/lib/systemd/system-generators/zram-generator";
 const APP_POLICY_QUERY: &str = "systemctl --user show app.slice -p MemoryAccounting -p ManagedOOMMemoryPressure -p ManagedOOMSwap -p ManagedOOMMemoryPressureLimit -p ManagedOOMMemoryPressureDurationUSec";
-const OOM_POLICY: &str = "MemoryAccounting=yes\nManagedOOMMemoryPressure=kill\nManagedOOMSwap=kill\nManagedOOMMemoryPressureLimit=1717986918\nManagedOOMMemoryPressureDurationUSec=10s\n";
-
-#[derive(Default)]
-struct Calls {
-    log: Vec<String>,
-    overrides: HashMap<String, VecDeque<(i32, String)>>,
-    answer: String,
-    unavailable: Vec<String>,
-    interrupt: Option<&'static str>,
-    decline: bool,
-    prompts: Vec<String>,
-    messages: Vec<String>,
-    hooks: HashMap<String, Box<dyn FnOnce()>>,
-}
-
-struct Fake {
-    calls: Rc<RefCell<Calls>>,
-    fixture: PathBuf,
-}
-
-impl Runner for Fake {
-    fn output(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
-        let call = format!("{program} {}", args.join(" "));
-        let hook = self.calls.borrow_mut().hooks.remove(&call);
-        if let Some(hook) = hook {
-            hook();
-        }
-        let mut calls = self.calls.borrow_mut();
-        calls.log.push(call.clone());
-        let key = if program == "tor"
-            && args
-                .last()
-                .is_some_and(|path| path.ends_with("torrc.preview"))
-        {
-            "tor preview"
-        } else if args.contains(&"--install-stealth") {
-            "elevated stealth install"
-        } else if args == ["version"] {
-            "stealth version"
-        } else {
-            &call
-        };
-        let (code, stdout) =
-            if let Some(response) = calls.overrides.get_mut(key).and_then(VecDeque::pop_front) {
-                response
-            } else if program == "cp" {
-                assert!(
-                    args[args.len() - 2..]
-                        .iter()
-                        .all(|p| Path::new(p).starts_with(&self.fixture))
-                );
-                (
-                    i32::from(!Command::new("cp").args(args).status()?.success()),
-                    String::new(),
-                )
-            } else if args == ["version"] {
-                (0, "stealth-transparent-v2\n".into())
-            } else if program == "cargo" && args == ["-vV"] {
-                (0, "host: x86_64-unknown-linux-gnu\n".into())
-            } else if program == "systemctl" && args.contains(&"list-unit-files") {
-                (0, format!("{} enabled\n", args[args.len() - 2]))
-            } else if program == "systemctl" && args == ["--version"] {
-                (0, "systemd 257 (257)\n".into())
-            } else if program == "systemctl" && args.contains(&"app.slice") {
-                (0, OOM_POLICY.into())
-            } else if call.starts_with("systemctl is-active --quiet user@")
-                || matches!(
-                    call.as_str(),
-                    "systemctl --user show-environment"
-                        | "systemctl is-active --quiet stealth.service"
-                        | "systemctl is-active --quiet privacy-shield.service"
-                        | "systemctl is-active --quiet tor.service"
-                        | "nft list table inet stealth"
-                        | "nft list table inet privacy_shield"
-                        | "systemctl is-enabled --quiet docker.service"
-                        | "getent group docker"
-                )
-            {
-                (3, String::new())
-            } else if call == "visudo -c" {
-                (
-                    0,
-                    format!(
-                        "{}: parsed OK\n",
-                        self.fixture.join("root/etc/sudoers.d/stealth").display()
-                    ),
-                )
-            } else {
-                (0, String::new())
-            };
-        Ok(CommandOutput {
-            code,
-            stdout,
-            stderr: String::new(),
-        })
-    }
-
-    fn run(&self, program: &str, args: &[&str]) -> Result<()> {
-        if self.output(program, args)?.success() {
-            Ok(())
-        } else {
-            Err(error(format!("{program} {}", args.join(" "))))
-        }
-    }
-
-    fn confirm(&self, prompt: &str) -> Result<bool> {
-        let mut calls = self.calls.borrow_mut();
-        calls.prompts.push(prompt.into());
-        Ok(!calls.decline)
-    }
-
-    fn confirm_explicit(&self, prompt: &str) -> Result<bool> {
-        match self.calls.borrow().interrupt {
-            Some(topic) if prompt.contains(topic) => Err(error("Installation interrupted")),
-            _ => Ok(true),
-        }
-    }
-
-    fn message(&self, message: std::fmt::Arguments<'_>, _: bool) {
-        self.calls.borrow_mut().messages.push(message.to_string());
-    }
-
-    fn input(&self, _: &str) -> Result<String> {
-        Ok(self.calls.borrow().answer.clone())
-    }
-
-    fn available(&self, program: &str) -> bool {
-        !self
-            .calls
-            .borrow()
-            .unavailable
-            .iter()
-            .any(|name| name == program)
-    }
-}
 
 struct Fixture {
     _dir: tempfile::TempDir,
@@ -220,13 +88,6 @@ impl Fixture {
             source: dir.path().join("source"),
             home: dir.path().join("home with spaces"),
             root: dir.path().join("root"),
-            backup: None,
-            runner: Box::new(Fake {
-                calls: calls.clone(),
-                fixture: dir.path().into(),
-            }),
-            build_dir: None,
-            nvidia: None,
             optional_groups: Some(
                 [
                     "bluetooth",
@@ -243,6 +104,10 @@ impl Fixture {
                 .map(str::to_owned)
                 .collect(),
             ),
+            ..installer(Fake {
+                calls: calls.clone(),
+                fixture: dir.path().into(),
+            })
         };
         for shipped in [
             "system/logind.conf.d/10-hype-niri-lid.conf",

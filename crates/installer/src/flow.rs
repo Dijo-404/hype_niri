@@ -111,30 +111,8 @@ impl Installer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CommandOutput, Runner};
-    use std::{cell::RefCell, rc::Rc};
-
-    struct Log(Rc<RefCell<Vec<String>>>);
-    impl Runner for Log {
-        fn output(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
-            self.0
-                .borrow_mut()
-                .push(format!("{program} {}", args.join(" ")));
-            Ok(CommandOutput::default())
-        }
-        fn run(&self, program: &str, args: &[&str]) -> Result<()> {
-            self.output(program, args).map(drop)
-        }
-        fn confirm(&self, _: &str) -> Result<bool> {
-            unreachable!()
-        }
-        fn input(&self, _: &str) -> Result<String> {
-            unreachable!()
-        }
-        fn available(&self, _: &str) -> bool {
-            true
-        }
-    }
+    use crate::test_support::{Fake, installer};
+    use std::rc::Rc;
 
     #[test]
     fn installed_hype_flow_only_restores_its_niri_shortcuts() {
@@ -147,16 +125,17 @@ mod tests {
             source: home.path().into(),
             home: home.path().into(),
             root: home.path().into(),
-            backup: None,
-            runner: Box::new(Log(Rc::clone(&calls))),
             optional_groups: Some(vec!["hype-flow".into()]),
-            build_dir: None,
-            nvidia: None,
+            ..installer(Fake {
+                calls: Rc::clone(&calls),
+                fixture: home.path().into(),
+            })
         };
         installer.setup_hype_flow().unwrap();
         let config = home.path().join(".config/niri/config.kdl");
+        assert!(calls.borrow().prompts.is_empty());
         assert_eq!(
-            *calls.borrow(),
+            calls.borrow().log,
             [format!(
                 "env NIRI_CONFIG={} {} --setup",
                 config.display(),

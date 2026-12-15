@@ -664,11 +664,8 @@ mod tests {
                 source: dir.path().join("source"),
                 home: dir.path().join("home"),
                 root: dir.path().join("system"),
-                backup: None,
-                build_dir: None,
-                nvidia: None,
                 optional_groups: Some(vec!["hardware-nvidia".into()]),
-                runner: Box::new(Fake(state.clone())),
+                ..crate::test_support::installer(Fake(state.clone()))
             };
             Self {
                 _catch: HoldSignals::new(catch),

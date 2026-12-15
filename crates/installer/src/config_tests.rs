@@ -187,10 +187,6 @@ fn fixture(fake: Fake) -> (TempDir, Installer, Rc<Fake>) {
         source: temp.path().join("checkout"),
         home: temp.path().join("home"),
         root: temp.path().join("root"),
-        backup: None,
-        runner: Box::new(Rc::clone(&fake)),
-        build_dir: None,
-        nvidia: None,
         optional_groups: Some(
             [
                 "bluetooth",
@@ -204,6 +200,7 @@ fn fixture(fake: Fake) -> (TempDir, Installer, Rc<Fake>) {
             .map(str::to_owned)
             .collect(),
         ),
+        ..crate::test_support::installer(Rc::clone(&fake))
     };
     for dir in [
         "config/niri",

@@ -1068,6 +1068,7 @@ impl Runner for TuiRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{Calls, Fake, installer};
 
     #[test]
     fn shielded_install_ignores_interrupts() {
@@ -1094,20 +1095,22 @@ mod tests {
     #[test]
     fn update_preselects_saved_groups_still_in_the_manifest() {
         let home = tempfile::tempdir().unwrap();
+        let calls = std::rc::Rc::default();
         let mut installer = Installer {
             source: home.path().into(),
             home: home.path().into(),
             root: home.path().into(),
-            backup: None,
-            runner: Box::new(ProcessRunner),
-            optional_groups: None,
-            build_dir: None,
-            nvidia: None,
+            ..installer(Fake {
+                calls: std::rc::Rc::clone(&calls),
+                fixture: home.path().into(),
+            })
         };
         let groups = vec![("firefox".into(), vec![]), ("docker".into(), vec![])];
         assert!(update_defaults(&installer, &groups).unwrap().is_empty());
         installer.optional_groups = Some(vec!["retired".into(), "docker".into()]);
         installer.save_optional_groups().unwrap();
         assert_eq!(update_defaults(&installer, &groups).unwrap(), ["docker"]);
+        let calls: std::cell::Ref<Calls> = calls.borrow();
+        assert!(calls.log.is_empty() && calls.prompts.is_empty());
     }
 }

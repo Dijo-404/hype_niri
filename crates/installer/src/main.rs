@@ -4,6 +4,8 @@ use hype_install::{
     effective_uid, error,
 };
 use std::{io::Write, os::fd::AsRawFd, path::PathBuf};
+#[cfg(test)]
+mod test_support;
 mod tui;
 
 #[derive(Debug, PartialEq)]

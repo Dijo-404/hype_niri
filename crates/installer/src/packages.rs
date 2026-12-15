@@ -498,11 +498,8 @@ mod tests {
             source: root.path().to_owned(),
             home: root.path().join("home"),
             root: root.path().join("system"),
-            backup: None,
-            build_dir: None,
-            nvidia: None,
             optional_groups: Some(Vec::new()),
-            runner: Box::new(Fake {
+            ..crate::test_support::installer(Fake {
                 calls: calls.clone(),
                 metadata_fails,
                 install_fails,
@@ -510,7 +507,7 @@ mod tests {
                 yay_available: true,
                 unattended: false,
                 answers: RefCell::default(),
-            }),
+            })
         };
         (root, installer, calls)
     }
