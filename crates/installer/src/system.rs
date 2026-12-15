@@ -774,7 +774,7 @@ impl Installer {
         for path in self.list_system(CMDLINE_DIR)? {
             uki |= edit(&path, cmdline_discards)?;
         }
-        if !uki {
+        if !uki || !self.boot_loader_interface() {
             edit(GRUB_DEFAULTS, grub_discards)?;
         }
         for entry in self.list_system(LOADER_ENTRIES)? {
@@ -782,6 +782,16 @@ impl Installer {
         }
         edit(CRYPTTAB_INITRAMFS, crypttab_discards)?;
         Ok((edits, names))
+    }
+
+    // systemd-boot and systemd-stub export these; GRUB exports neither.
+    fn boot_loader_interface(&self) -> bool {
+        ["LoaderInfo", "StubInfo"].iter().any(|name| {
+            self.system(&format!(
+                "/sys/firmware/efi/efivars/{name}-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+            ))
+            .exists()
+        })
     }
 
     fn apply_trim(&self, edits: &[TrimEdit]) -> Result<()> {
@@ -803,10 +813,12 @@ impl Installer {
             )));
         }
         let seconds = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        let mut backed_up = 0;
         let applied = (|| -> Result<()> {
             for (path, old, new, mode) in &changed {
                 let backup = format!("{path}.hype-niri-{seconds}.bak");
                 self.write_system(&backup, old.as_bytes(), *mode)?;
+                backed_up += 1;
                 self.write_system(path, new.as_bytes(), *mode)?;
                 self.note(format_args!(
                     "Allowed TRIM in {path}; the previous file is {backup}"
@@ -821,12 +833,20 @@ impl Installer {
             Ok(())
         })();
         if let Err(cause) = applied {
-            for (path, old, _, mode) in &changed {
-                self.write_system(path, old.as_bytes(), *mode)?;
+            let mut failed = Vec::new();
+            for (path, old, _, mode) in &changed[..backed_up] {
+                if let Err(restore) = self.write_system(path, old.as_bytes(), *mode) {
+                    failed.push(format!("{path}.hype-niri-{seconds}.bak ({restore})"));
+                }
             }
-            return Err(error(format!(
-                "{cause}; restored the previous boot configuration"
-            )));
+            return Err(error(if failed.is_empty() {
+                format!("{cause}; restored the previous boot configuration")
+            } else {
+                format!(
+                    "{cause}. Could not restore every file; copy these backups back by hand: {}",
+                    failed.join(", ")
+                )
+            }));
         }
         Ok(())
     }

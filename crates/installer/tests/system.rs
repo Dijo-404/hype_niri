@@ -1434,6 +1434,12 @@ fn trim_leaves_grub_alone_when_the_kernel_cmdline_carries_the_encryption_options
     for cmdline in ["/etc/kernel/cmdline", "/etc/cmdline.d/root.conf"] {
         let f = Fixture::new();
         crypt_disk(&f, "CRYPT-LUKS2-abc-root", "0");
+        put(
+            &f.installer.system(
+                "/sys/firmware/efi/efivars/LoaderInfo-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f",
+            ),
+            "",
+        );
         let grub = "GRUB_CMDLINE_LINUX=\"cryptdevice=UUID=abc:root\"\n";
         put(&f.installer.system("/etc/default/grub"), grub);
         put(&f.installer.system("/boot/grub/grub.cfg"), "");
@@ -1458,6 +1464,55 @@ fn trim_leaves_grub_alone_when_the_kernel_cmdline_carries_the_encryption_options
         assert!(!f.log().iter().any(|call| call.contains("grub-mkconfig")));
         assert!(f.log().contains(&"sudo mkinitcpio -P".into()));
     }
+}
+
+#[test]
+fn trim_edits_grub_too_when_grub_boots_beside_a_stale_kernel_cmdline() {
+    let f = Fixture::new();
+    crypt_disk(&f, "CRYPT-LUKS2-abc-root", "0");
+    put(
+        &f.installer.system("/etc/kernel/cmdline"),
+        "cryptdevice=UUID=abc:root\n",
+    );
+    put(
+        &f.installer.system("/etc/default/grub"),
+        "GRUB_CMDLINE_LINUX=\"cryptdevice=UUID=abc:root\"\n",
+    );
+    put(&f.installer.system("/boot/grub/grub.cfg"), "");
+    f.installer.setup_trim().unwrap();
+    assert_eq!(
+        fs::read_to_string(f.installer.system("/etc/default/grub")).unwrap(),
+        "GRUB_CMDLINE_LINUX=\"cryptdevice=UUID=abc:root:allow-discards\"\n"
+    );
+    let log = f.log();
+    assert!(log.contains(&"sudo mkinitcpio -P".into()));
+    assert!(log.contains(&"sudo grub-mkconfig -o /boot/grub/grub.cfg".into()));
+}
+
+#[test]
+fn trim_failure_restores_only_files_it_backed_up_and_keeps_the_cause() {
+    let f = Fixture::new();
+    crypt_disk(&f, "CRYPT-LUKS2-abc-root", "0");
+    let cmdline = "cryptdevice=UUID=abc:root\n";
+    put(&f.installer.system("/etc/kernel/cmdline"), cmdline);
+    put(
+        &f.installer.system("/etc/crypttab.initramfs"),
+        "root UUID=abc none luks\n",
+    );
+    let etc = f.installer.system("/etc");
+    fs::set_permissions(&etc, fs::Permissions::from_mode(0o555)).unwrap();
+    f.installer.setup_trim().unwrap();
+    fs::set_permissions(&etc, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        fs::read_to_string(f.installer.system("/etc/kernel/cmdline")).unwrap(),
+        cmdline
+    );
+    assert!(f.messages().iter().any(|line| {
+        line.contains("TRIM setup is incomplete")
+            && line.contains("Permission denied")
+            && line.contains("restored the previous boot configuration")
+    }));
+    assert!(!f.log().iter().any(|call| call.contains("mkinitcpio")));
 }
 
 #[test]
