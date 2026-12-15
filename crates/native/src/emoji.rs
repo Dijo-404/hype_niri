@@ -9,6 +9,7 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
+    process::{Command, Stdio},
     time::{Duration, Instant},
 };
 
@@ -99,24 +100,40 @@ fn recent_choices(text: &str, limit: usize) -> Vec<Choice> {
         .map(|(symbol, (_, _, label))| (symbol, label))
         .collect()
 }
+fn remote_choices(url: &str) -> Result<Vec<Choice>> {
+    // -q skips ~/.curlrc, which could add -L or -k; without -L no redirect is followed.
+    let output = Command::new("curl")
+        .args([
+            "-q",
+            "-g",
+            "-fsS",
+            "--proto",
+            "=https",
+            "--max-time",
+            "2",
+            "--max-filesize",
+        ])
+        .arg(MAX_LIST_BYTES.to_string())
+        .arg(url)
+        .stdin(Stdio::null())
+        .output()?;
+    if !output.status.success() {
+        return Err(err(String::from_utf8_lossy(&output.stderr)
+            .trim()
+            .to_owned()));
+    }
+    if output.stdout.len() as u64 > MAX_LIST_BYTES {
+        return Err(err("Emoji list exceeds size limit"));
+    }
+    Ok(parse_choices(&String::from_utf8_lossy(&output.stdout)))
+}
 fn custom_choices() -> Result<Vec<Choice>> {
     if let Some(path) = option_path("BEMOJI_CUSTOM_LIST") {
         if let Some(url) = path
             .to_str()
             .filter(|value| value.starts_with("https://") || value.starts_with("http://"))
         {
-            let response = reqwest::blocking::Client::builder()
-                .timeout(Duration::from_secs(2))
-                .build()?
-                .get(url)
-                .send()?
-                .error_for_status()?;
-            let mut bytes = Vec::new();
-            response.take(MAX_LIST_BYTES + 1).read_to_end(&mut bytes)?;
-            if bytes.len() as u64 > MAX_LIST_BYTES {
-                return Err(err("Emoji list exceeds size limit"));
-            }
-            return Ok(parse_choices(&String::from_utf8_lossy(&bytes)));
+            return remote_choices(url);
         }
         return Ok(parse_choices(&read_text(&path, MAX_LIST_BYTES, false)?));
     }
@@ -223,6 +240,9 @@ fn remember(path: &Path, label: &str) -> Result<()> {
         }
     }
     history.write_all(format!("{separator}{label}\n").as_bytes())?;
+    if metadata.len() > 2 * MAX_HISTORY_BYTES {
+        runtime::atomic_write(path, read_text(path, MAX_HISTORY_BYTES, true)?.as_bytes())?;
+    }
     Ok(())
 }
 fn focused_window() -> Result<Option<u64>> {
@@ -237,7 +257,7 @@ pub async fn run(args: &[String]) -> Result<()> {
         return Err(err("Usage: hype-control emoji"));
     }
     let target = if std::env::var_os("NIRI_SOCKET").is_some() {
-        Some(focused_window()?)
+        Some(focused_window()?.ok_or_else(|| err("No focused application to receive the emoji"))?)
     } else {
         None
     };
@@ -255,7 +275,6 @@ pub async fn run(args: &[String]) -> Result<()> {
         display.sync();
     }
     if let Some(target) = target {
-        let target = target.ok_or_else(|| err("No focused application to receive the emoji"))?;
         let deadline = Instant::now() + Duration::from_secs(1);
         while focused_window()? != Some(target) {
             if Instant::now() >= deadline {
@@ -306,6 +325,17 @@ mod tests {
         assert_eq!(custom[2], ("👩🏽‍💻".into(), "👩🏽‍💻 Woman technologist".into()));
     }
     #[test]
+    fn custom_lists_are_fetched_only_over_https() {
+        let error = remote_choices("http://127.0.0.1:9/list.txt")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Protocol \"http\""), "{error}");
+        let error = remote_choices("https://127.0.0.1:9/[1-3].txt")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error.lines().count(), 1, "{error}");
+    }
+    #[test]
     fn bounded_history_reads_only_complete_recent_lines() {
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("history");
@@ -324,6 +354,16 @@ mod tests {
             fs::read_to_string(&history).unwrap(),
             "🦊 Fox\n🥑 Avocado\n"
         );
-        assert_eq!(fs::metadata(history).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(fs::metadata(&history).unwrap().mode() & 0o777, 0o600);
+        let line = "🦊 Fox\n";
+        fs::write(
+            &history,
+            line.repeat(2 * MAX_HISTORY_BYTES as usize / line.len() + 1),
+        )
+        .unwrap();
+        remember(&history, "🥑 Avocado").unwrap();
+        let text = fs::read_to_string(&history).unwrap();
+        assert!(text.len() as u64 <= MAX_HISTORY_BYTES);
+        assert!(text.starts_with("🦊 Fox\n") && text.ends_with("\n🥑 Avocado\n"));
     }
 }

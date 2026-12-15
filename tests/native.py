@@ -748,6 +748,31 @@ class NativeRuntimeTests(unittest.TestCase):
         self.assertEqual(len(profile["802-11-wireless-security"]["psk"]), 24)
         self.assertEqual(profile["802-11-wireless-security"]["pairwise"], ["ccmp"])
 
+    def test_cliphist_import_keeps_readable_entries_and_marks_the_database(self):
+        database = self.root / "db"
+        database.touch()
+        cliphist = self.root / "bin/cliphist"
+        cliphist.parent.mkdir()
+        cliphist.write_text(
+            rf"""#!/bin/sh
+if [ "$1" = version ]; then printf 'db-path\t%s\n' '{database}' >&2; exit; fi
+[ "$6" = '{database}' ] || exit 2
+case "$7" in
+list) printf '3\tc\n2\tb\n1\ta\n' ;;
+decode) [ "$8" = 2 ] && exit 1; printf %s "$8" ;;
+esac
+"""
+        )
+        cliphist.chmod(0o755)
+        self.environment["PATH"] = f"{cliphist.parent}:{os.environ['PATH']}"
+        result = self.run_control("clipboard", "import-cliphist")
+        self.assertIn("Imported 2 ", result.stdout)
+        self.assertIn("cliphist entry 2 was not imported", result.stderr)
+        state = self.home / ".local/state/hype-niri-clipboard"
+        self.assertTrue((state / "cliphist-imported").is_file())
+        listed = self.run_control("clipboard", "list").stdout.splitlines()
+        self.assertEqual([line.split("\t")[1] for line in listed], ["3", "1"])
+
     def test_power_profile_cycle_wraps_and_skips_unavailable_modes(self):
         with ThreadPoolExecutor(max_workers=2) as executor:
             commands = [
