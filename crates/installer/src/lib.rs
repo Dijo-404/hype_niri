@@ -406,16 +406,20 @@ impl Installer {
             staged
                 .as_file()
                 .set_permissions(std::fs::Permissions::from_mode(mode))?;
+            staged.as_file().sync_all()?;
             staged.persist(&destination).map_err(|e| e.error)?;
             return Ok(());
         }
         let mut staged = tempfile::NamedTempFile::new()?;
         staged.write_all(contents)?;
+        // install unlinks and recreates the target; a synced rename never leaves it empty.
         self.command(
             "sudo",
             &[
-                "install",
-                "-Dm",
+                "sh",
+                "-c",
+                r#"install -Dm "$1" -- "$2" "$3.hype-new" && sync -- "$3.hype-new" && mv -f -- "$3.hype-new" "$3""#,
+                "sh",
                 &format!("{mode:o}"),
                 staged
                     .path()
@@ -542,6 +546,54 @@ mod tests {
             }
             .success()
         );
+    }
+    #[test]
+    fn system_write_replaces_the_file_in_one_step() {
+        struct WithoutSudo;
+        impl Runner for WithoutSudo {
+            fn output(&self, _: &str, _: &[&str]) -> Result<CommandOutput> {
+                unreachable!()
+            }
+            fn run(&self, program: &str, args: &[&str]) -> Result<()> {
+                assert_eq!(program, "sudo");
+                ProcessRunner.run(args[0], &args[1..])
+            }
+            fn confirm(&self, _: &str) -> Result<bool> {
+                unreachable!()
+            }
+            fn input(&self, _: &str) -> Result<String> {
+                unreachable!()
+            }
+            fn available(&self, _: &str) -> bool {
+                false
+            }
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("etc/new.conf");
+        let installer = Installer {
+            source: PathBuf::new(),
+            home: PathBuf::new(),
+            root: PathBuf::from("/"),
+            backup: None,
+            runner: Box::new(WithoutSudo),
+            optional_groups: None,
+            build_dir: None,
+            nvidia: None,
+        };
+        for contents in ["old\n", "new\n"] {
+            installer
+                .write_system(target.to_str().unwrap(), contents.as_bytes(), 0o640)
+                .unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new\n");
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o640);
+        let names: Vec<_> = std::fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["new.conf"]);
     }
     #[test]
     fn explicit_confirm_accepts_only_yes() {
