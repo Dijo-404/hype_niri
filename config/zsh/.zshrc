@@ -1,6 +1,13 @@
-typeset -g POWERLEVEL9K_INSTANT_PROMPT=off
-
 [[ $- != *i* ]] && return
+
+if [[ -z "${HYPE_NIRI_FASTFETCH_SHOWN:-}" && -t 1 ]] && command -v fastfetch >/dev/null; then
+    export HYPE_NIRI_FASTFETCH_SHOWN=1
+    fastfetch
+fi
+
+if [[ -r "${XDG_CACHE_HOME:-$HOME/.cache}/p10k-instant-prompt-${(%):-%n}.zsh" ]]; then
+    source "${XDG_CACHE_HOME:-$HOME/.cache}/p10k-instant-prompt-${(%):-%n}.zsh"
+fi
 
 
 alias c='clear'
@@ -50,14 +57,12 @@ alias free='free -h'
 alias psg='ps aux | grep -v grep | grep -i -e VSZ -e'
 alias ports='ss -tulnp'
 
-alias install='yay -S'
+alias yin='yay -S'
 alias remove='yay -Rns'
 alias search='yay -Ss'
 alias pkginfo='yay -Qi'
 
-syu() {
-    sudo pacman -Syu && yay -Syu
-}
+alias syu='yay -Syu'
 
 alias v='nvim'
 alias vim='nvim'
@@ -65,7 +70,7 @@ alias nv='nvim'
 alias e='nvim'
 
 alias lg='lazygit'
-alias ld='lazydocker'
+alias lzd='lazydocker'
 alias h='history'
 alias j='jobs -l'
 alias path='echo "$PATH" | tr ":" "\n"'
@@ -120,18 +125,6 @@ if command -v bat &> /dev/null; then
     export MANPAGER="sh -c 'col -bx | bat -l man -p'"
 fi
 
-if [ -d "$HOME/miniconda3" ]; then
-    __conda_setup="$("$HOME/miniconda3/bin/conda" 'shell.zsh' 'hook' 2> /dev/null)"
-    if [ $? -eq 0 ]; then
-        eval "$__conda_setup"
-    elif [ -f "$HOME/miniconda3/etc/profile.d/conda.sh" ]; then
-        . "$HOME/miniconda3/etc/profile.d/conda.sh"
-    else
-        export PATH="$HOME/miniconda3/bin:$PATH"
-    fi
-    unset __conda_setup
-fi
-
 
 HISTFILE=~/.zsh_history
 HISTSIZE=10000
@@ -144,7 +137,18 @@ setopt SHARE_HISTORY
 
 autoload -Uz compinit
 mkdir -p "${XDG_CACHE_HOME:-$HOME/.cache}/zsh"
-compinit -i -d "${XDG_CACHE_HOME:-$HOME/.cache}/zsh/zcompdump"
+() {
+    setopt local_options extended_glob
+    local dir stale
+    [[ -n $1(#qN.mh-24) ]] || stale=1
+    for dir in $fpath; do [[ $dir -nt $1 ]] && stale=1; done
+    if [[ -n $stale ]]; then
+        # compinit leaves an unchanged dump alone, so touch it to skip the audit for the next 24 h.
+        compinit -i -d "$1" && touch -c -- "$1"
+    else
+        compinit -C -d "$1"
+    fi
+} "${XDG_CACHE_HOME:-$HOME/.cache}/zsh/zcompdump"
 zstyle ':completion:*' matcher-list 'm:{a-z}={A-Z}'
 
 for fzf_tab_plugin in \
@@ -165,11 +169,6 @@ autoload -Uz colors && colors
 [[ -f /usr/share/zsh-theme-powerlevel10k/powerlevel10k.zsh-theme ]] && \
     source /usr/share/zsh-theme-powerlevel10k/powerlevel10k.zsh-theme
 
-if [[ -z "${HYPE_NIRI_FASTFETCH_SHOWN:-}" && -t 1 ]] && command -v fastfetch >/dev/null; then
-    export HYPE_NIRI_FASTFETCH_SHOWN=1
-    fastfetch
-fi
-
 
 [[ -f /usr/share/zsh/plugins/zsh-autosuggestions/zsh-autosuggestions.zsh ]] && \
     source /usr/share/zsh/plugins/zsh-autosuggestions/zsh-autosuggestions.zsh
@@ -182,18 +181,7 @@ fi
 export ZSH_AUTOSUGGEST_HIGHLIGHT_STYLE="fg=245"
 
 
-[[ -f "$HOME/.local/bin/env" ]] && . "$HOME/.local/bin/env"
 [[ ":$PATH:" == *":$HOME/bin:"* ]] || export PATH="$HOME/bin:$PATH"
-
-
-[[ -d "$HOME/.opencode/bin" ]] && export PATH="$HOME/.opencode/bin:$PATH"
-[[ -d "$HOME/.npm-global/bin" ]] && export PATH="$HOME/.npm-global/bin:$PATH"
-
-if [[ -d "$HOME/.bun" ]]; then
-    export BUN_INSTALL="$HOME/.bun"
-    export PATH="$BUN_INSTALL/bin:$PATH"
-    [ -s "$HOME/.bun/_bun" ] && source "$HOME/.bun/_bun"
-fi
 
 [[ -f "$HOME/.local/share/stealth/stealth.zsh" ]] && \
     source "$HOME/.local/share/stealth/stealth.zsh"
@@ -205,3 +193,13 @@ backward-delete-one-word() {
 zle -N backward-delete-one-word
 bindkey -M emacs $'\e\x7f' backward-delete-one-word
 bindkey -M viins $'\e\x7f' backward-delete-one-word
+paste-clipboard() {
+    LBUFFER+="${$(timeout 2 wl-paste --no-newline --type text 2>/dev/null)//$'\r'}"
+}
+zle -N paste-clipboard
+bindkey -M emacs '^V' paste-clipboard
+bindkey -M viins '^V' paste-clipboard
+
+if [[ -r ~/.zshrc.local ]]; then
+    source ~/.zshrc.local
+fi

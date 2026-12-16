@@ -34,6 +34,7 @@ Hype Niri is a set of dotfiles and an interactive installer for a Niri desktop o
 - **Keep controls close.** Waybar shows system status. The notch provides app search, weather, media controls, a Pomodoro timer, and a stopwatch on each display.
 - **Manage displays and connections.** Pick a wallpaper with previews, set monitor refresh rates, and manage a saved NetworkManager hotspot from the desktop.
 - **Switch power profiles automatically.** Use Performance on AC where supported, Balanced on battery at 30% or above, and Power Saver below 30%.
+- **Set up NVIDIA graphics automatically.** The installer picks a driver for your GPU generation; see [NVIDIA drivers](docs/install.md#nvidia-drivers).
 - **Get the full desktop by default.** The installer includes browsers, tools, Bluetooth, and offline dictation with Hype Flow.
 
 ## Requirements
@@ -93,7 +94,7 @@ Choose **Update packages and Hype Niri** to also refresh `~/hype-niri/source` fr
 
 Choose **Update Hype Flow only** to rebuild Hype Flow from its GitHub `main` branch. It needs no password and leaves packages and desktop configs unchanged.
 
-Installations made before the repository layout change must refresh the `hype` command once before a desktop update. Run `curl -fsSL https://raw.githubusercontent.com/Dijo-404/hype_niri/main/install.sh | bash -s -- --setup-cli`, then `hype update`.
+For installations made before the repository layout change, see [Updating](docs/install.md#updating).
 
 ### Uninstalling
 
@@ -121,6 +122,8 @@ Desktop commands use the installed binaries. Run `hype --help` for installer opt
 | `~/.config/scripts/hype-control auto-power-profile --check` | Inspect the current power policy and D-Bus support.        |
 | `~/.config/scripts/hype-control clipboard clear`            | Clear stored clipboard history.                            |
 | `~/.config/scripts/hype-control clipboard import-cliphist`  | Import a legacy history using the installed cliphist tool. |
+| `~/.config/scripts/hype-control doctor`                     | Show memory, GPU use, niri.service strays and icon caches. |
+| `~/.config/scripts/hype-control doctor --perf`              | Same as `doctor`.                                          |
 | `~/.config/scripts/hype-notch --toggle`                     | Open or close the notch drawer.                            |
 | `./install.sh --help`                                       | Show bootstrap usage from a local checkout.                |
 
@@ -137,6 +140,7 @@ Desktop commands use the installed binaries. Run `hype --help` for installer opt
 | `Super+V`                   | Open clipboard history                   |
 | `Super+Shift+H`             | Open hotspot settings                    |
 | `Super+L`                   | Lock the session                         |
+| `Super+Alt+R`               | Reload the desktop shell                 |
 | `Alt+Space`                 | Start or finish dictation with Hype Flow |
 | `Super+Ctrl+Esc`            | Cancel dictation with Hype Flow          |
 
@@ -146,9 +150,11 @@ See the [full keybinding reference](docs/keys.md).
 
 **Use the notch.** Hover over the pill below Waybar for a compact view and move within it to open the controls. Press `Super+N` to pin the drawer and focus search. You can also open controls from the grid button in the file shelf. Press `Esc` to close it. The drawer includes media controls, volume and brightness sliders, a 25-minute focus timer with a five-minute break, and a stopwatch. With Hype Flow installed, it also shows dictation status and controls. The speech worker loads on first use and unloads after 10 idle minutes by default.
 
-**Hold files in the notch.** Hover over the notch and press `Ctrl+V` to paste a screenshot, or drag local files onto the pill. Either action opens the file shelf. Use the folder button beside search to reopen the shelf when it contains files. Drag one item, or drag the grip button to copy them all to another app. Use the **×** on a tile to remove its cached copy, or the trash button to clear the shelf. Copies in `~/.cache/hype-niri/notch-shelf/` expire after 10 minutes. The notch clears abandoned copies when it starts again.
+**Hold files in the notch.** Hover over the notch and press `Ctrl+V` to paste a screenshot, or drag local files onto the pill. Either action opens the file shelf. Use the folder button beside search to reopen the shelf when it contains files. Drag one item, or drag the grip button to copy them all to another app. Use the **×** on a tile to remove its cached copy, or the trash button to clear the shelf. Every item is a private copy taken when you drop it, so later changes to the original never reach the shelf. On the same btrfs filesystem as `~/.cache`, the copy is an instant clone. A file over 64 MiB that cannot be cloned is copied only while at least 2 GiB stays free. Removing an item never changes the original. Copies in `~/.cache/hype-niri/notch-shelf/` expire after 10 minutes. When the notch restarts after a desktop reload or a crash, it restores copies that have not expired and clears the rest. Quitting the notch clears the shelf.
 
-**Copy and paste in Alacritty.** Select text and press `Ctrl+C` to copy it. Press `Ctrl+V` to paste and `Ctrl+Shift+C` to interrupt a running command.
+**Reload the desktop.** Press `Super+Alt+R` to restart Waybar, the notch, the wallpaper daemon, tray applets and the Hype watchers, for example after one of them crashes. Mako reloads its configuration, hypridle restarts when it runs as a service, and a missing Mako, hypridle or Polkit agent starts again. A short splash on each display shows each part as it comes back, then fades out. Niri also reloads its configuration. Your windows stay open, a running focus timer or stopwatch keeps counting, and files on the notch shelf stay. If a part does not come back within 10 seconds, a notification names it.
+
+**Copy and paste in Alacritty.** Select text and press `Ctrl+C` to copy it. Press `Ctrl+V` to paste text in the shell or a screenshot in Claude Code. Press `Ctrl+Shift+V` to paste text in any other program. Press `Ctrl+Shift+C` to interrupt a running command.
 
 **Share a connection over Wi-Fi.** Click the hotspot icon in Waybar to toggle sharing. Right-click it or press `Super+Shift+H` for credentials and password settings. The first start creates `Hype-Niri` with a random password. It tries 5 GHz where supported, falls back to 2.4 GHz, and remembers the working band. The hotspot uses WPA2 Personal with AES/CCMP and accepts an 8–63 character ASCII password or a 64-digit hexadecimal key. Internet sharing requires an upstream connection such as Ethernet, USB tethering, or a second Wi-Fi adapter. Starting a hotspot can disconnect Wi-Fi on the selected adapter. Changing an active hotspot password restarts it.
 
@@ -168,12 +174,18 @@ output "DP-1" {
 
 ### Environment variables
 
-| Variable              | Effect                                                                      |
-| :-------------------- | :-------------------------------------------------------------------------- |
-| `WALLPAPER_DIR`       | Override the wallpaper directory used by the desktop controls.              |
-| `WAYBAR_CONFIG`       | Override the config path used by `hype-control start-waybar`.               |
-| `XDG_STATE_HOME`      | Override the state root used for clipboard history and the saved wallpaper. |
-| `HYPE_CONTROL_BINARY` | Select the `hype-control` binary used by Python runtime tests.              |
+| Variable                            | Effect                                                                                                                                                               |
+| :---------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `WALLPAPER_DIR`                     | Override the wallpaper directory used by the desktop controls.                                                                                                       |
+| `WAYBAR_CONFIG`                     | Override the config path used by `hype-control start-waybar`.                                                                                                        |
+| `XDG_STATE_HOME`                    | Override the state root used for clipboard history and the saved wallpaper.                                                                                          |
+| `HYPE_CONTROL_BINARY`               | Select the `hype-control` binary used by Python runtime tests.                                                                                                       |
+| `HYPE_INSTALL_BINARY`               | Select the `hype-install` binary used by the installer TUI tests.                                                                                                    |
+| `CARGO_TARGET_DIR`                  | The Python suites and `tests/nvidia-sim.sh` look for debug binaries in this Cargo build directory, `target/` by default.                                             |
+| `HYPE_GUI_CASE`                     | Run only the `tests/gui.py` checks whose name contains this text.                                                                                                    |
+| `HYPE_NOTCH_SCREENSHOT`             | Save a PNG of the notch from the GUI parity check to this path.                                                                                                      |
+| `HWMON_ROOT`, `THERMAL_ROOT`        | Read temperature sensors from these directories instead of `/sys/class/hwmon` and `/sys/class/thermal`, as the native tests do.                                      |
+| `HYPE_TUI_PREVIEW`, `HYPE_TUI_SIZE` | Write ANSI previews of each installer page to this directory when `cargo test -p hype-install every_page_shows_its_text` runs, at `WIDTHxHEIGHT` (default `100x30`). |
 
 ### Files it creates
 
@@ -184,12 +196,14 @@ output "DP-1" {
 | `~/.config/hype-niri/optional-groups`            | Selected extras                                                                                                                          |
 | `~/.config/scripts/`                             | Installed desktop binaries and compatibility links                                                                                       |
 | `~/.local/state/niri/current_wallpaper`          | Symlink to the selected wallpaper by default                                                                                             |
+| `~/.local/state/niri/lock_wallpaper`             | Symlink hyprlock reads: a lock-sized JPEG copy of the wallpaper in `lock_cache/`, or the wallpaper itself                                |
 | `~/.local/state/hype-niri-clipboard/history.bin` | Private clipboard history by default                                                                                                     |
-| `~/.cache/hype-niri/cargo-target/`               | Reusable Cargo build artifacts                                                                                                           |
+| `~/.cache/hype-niri/cargo-target/`               | Reusable Cargo build artifacts, shared with `install.sh` and cleared when the Rust toolchain changes                                     |
+| `~/.cache/hype-niri/flow-target/`                | Reusable Hype Flow build artifacts                                                                                                       |
 
 ## Privacy and safety
 
-- Clipboard history keeps supported text and images locally, up to 64 entries, 8 MiB per entry, and 32 MiB total. It skips selections marked as sensitive by supported clipboard hints.
+- Clipboard history keeps supported text and images locally, up to 750 entries, 8 MiB per entry, and 32 MiB total. It skips selections marked as sensitive by supported clipboard hints.
 - The notch requests IP-based weather from wttr.in every 30 minutes. Selecting the web search result opens the query in DuckDuckGo in your default browser.
 - Hype Flow transcribes locally after the initial model download. The notch receives dictation state and microphone levels over session D-Bus. Transcript text stays with Hype Flow and the dictation output it produces.
 - The installer asks before replacing backed-up configurations or applying optional changes such as a display-manager switch or firewall setup.
@@ -205,7 +219,7 @@ flowchart LR
     D -->|"Wayland, Niri IPC, and D-Bus"| E["Desktop services"]
 ```
 
-`hype-control` handles desktop actions. `hype-status` streams temperature and hotspot state to Waybar. A single GTK4 layer-shell process renders the notch on each active display and follows GTK's reduced-motion setting. Cargo pins the Niri configuration decoder to Niri 26.04 and the wallpaper client protocol to awww 0.12.1.
+`hype-control` handles desktop actions and dialogs. `hype-status` is the GTK-free headless binary: it streams temperature and hotspot state to Waybar, runs the clipboard and power-profile watchers and the Caffeine holder, and handles volume, microphone, brightness and media keys, so these start in a few milliseconds. A single GTK4 layer-shell process renders the notch on each active display and follows GTK's reduced-motion setting. Display changes are checked with the installed `niri validate`, and Cargo pins the wallpaper client protocol to awww 0.12.1.
 
 ## Tech stack
 
@@ -236,12 +250,12 @@ flowchart LR
 ```bash
 git clone https://github.com/Dijo-404/hype_niri.git
 cd hype_niri
-sudo pacman -Syu --needed base-devel rust gtk4 gtk4-layer-shell libpulse
+sudo pacman -Syu --needed base-devel rust gtk4 gtk4-layer-shell libpulse niri
 cargo test --workspace --locked
-cargo build --workspace --bins --locked
+cargo build --workspace --locked
 ```
 
-Run the regression suites against the debug binaries. The runtime tests use private Bubblewrap and D-Bus fixtures and need `python-gobject`, `bubblewrap`, and `dbus`. The GUI suite creates a private headless Sway session and requires Sway and `wtype`.
+The display unit tests run the installed `niri validate`. Run the regression suites against the debug binaries. The runtime tests use private Bubblewrap and D-Bus fixtures and need `python-gobject`, `bubblewrap`, and `dbus`; the Stealth checks in `tests/native.py` also need `nftables` and unprivileged user namespaces. The GUI suite and the Blueman module check in `tests/native.py` create a private headless Sway session and require Sway and `wtype`; the Blueman check also needs `gtk3`, and the reload splash check needs `grim`. Sway, `swaymsg` and `grim` are also found in `~/.cache/hype-niri/notch-build-deps/usr/bin`, with their libraries in its `lib` directory, when they are not installed.
 
 ```bash
 /usr/bin/python3 tests/bootstrap.py

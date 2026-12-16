@@ -1,3 +1,4 @@
+use std::os::unix::process::CommandExt;
 use std::{
     fs::File,
     io::{self, IsTerminal, Read, Write},
@@ -8,8 +9,13 @@ use std::{
 pub mod config;
 pub mod core;
 mod flow;
+mod nvidia;
 pub mod packages;
 pub mod system;
+#[cfg(test)]
+extern crate self as hype_install;
+#[cfg(test)]
+pub(crate) mod test_support;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub fn error(message: impl Into<String>) -> Box<dyn std::error::Error> {
@@ -61,7 +67,138 @@ pub trait Runner {
     fn run_logged(&self, program: &str, args: &[&str], _log: &Path) -> Result<()> {
         self.run(program, args)
     }
+    fn shield(&self, _active: bool) -> Result<()> {
+        Ok(())
+    }
 }
+
+static SHIELDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_shielded(active: bool) {
+    SHIELDED.store(active, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn shielded() -> bool {
+    SHIELDED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[doc(hidden)]
+pub struct ShieldTest {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl ShieldTest {
+    pub fn lock() -> Self {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        Self {
+            _lock: LOCK.lock().unwrap_or_else(|poison| poison.into_inner()),
+        }
+    }
+}
+
+impl Drop for ShieldTest {
+    fn drop(&mut self) {
+        set_shielded(false);
+    }
+}
+
+pub fn no_prompt<'a>(program: &str, args: &[&'a str]) -> Vec<&'a str> {
+    let mut args = args.to_vec();
+    match program {
+        "sudo"
+            if !args
+                .iter()
+                .take_while(|arg| arg.starts_with('-'))
+                .any(|arg| matches!(*arg, "-n" | "-S")) =>
+        {
+            args.insert(0, "-n")
+        }
+        "yay" if !args.contains(&"--sudoflags") => {
+            let at = 1.min(args.len());
+            args.splice(at..at, ["--sudoflags", "-n"]);
+        }
+        _ => {}
+    }
+    args
+}
+
+pub fn spawn_command(program: &str, args: &[&str]) -> Command {
+    let mut command = Command::new(program);
+    if shielded() {
+        command
+            .args(no_prompt(program, args))
+            .process_group(0)
+            .stdin(Stdio::null());
+    } else {
+        command.args(args).stdin(Stdio::inherit());
+    }
+    command
+}
+
+pub struct KeepAlive {
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl KeepAlive {
+    pub fn start() -> Self {
+        use std::sync::mpsc::{RecvTimeoutError, channel};
+        let (stop, wait) = channel::<()>();
+        let thread = std::thread::spawn(move || {
+            while let Err(RecvTimeoutError::Timeout) =
+                wait.recv_timeout(std::time::Duration::from_secs(60))
+            {
+                let _ = Command::new("sudo")
+                    .args(["-n", "-v"])
+                    .process_group(0)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        });
+        Self {
+            stop: Some(stop),
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for KeepAlive {
+    fn drop(&mut self) {
+        // Closing the channel wakes the thread at once.
+        self.stop.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+static PLAIN_KEEP_ALIVE: std::sync::Mutex<Option<KeepAlive>> = std::sync::Mutex::new(None);
+fn copy_output(
+    mut input: impl Read,
+    mut terminal: impl Write,
+    log: std::sync::Arc<std::sync::Mutex<File>>,
+) -> io::Result<()> {
+    let mut buffer = [0u8; 4096];
+    let mut shown = true;
+    loop {
+        let count = input.read(&mut buffer)?;
+        if count == 0 {
+            return Ok(());
+        }
+        if shown {
+            shown = terminal
+                .write_all(&buffer[..count])
+                .and_then(|()| terminal.flush())
+                .is_ok();
+        }
+        log.lock()
+            .map_err(|_| io::Error::other("Log lock failed"))?
+            .write_all(&buffer[..count])?;
+    }
+}
+
 pub struct ProcessRunner;
 impl ProcessRunner {
     fn read_input(prompt: &str, default: Option<&str>) -> Result<String> {
@@ -108,15 +245,16 @@ impl Runner for ProcessRunner {
     fn run_logged(&self, program: &str, args: &[&str], log: &Path) -> Result<()> {
         use std::{
             fs::OpenOptions,
-            io::Read,
-            sync::{Arc, Mutex},
+            sync::{
+                Arc, Mutex,
+                mpsc::{RecvTimeoutError, channel},
+            },
+            time::{Duration, Instant},
         };
         let file = Arc::new(Mutex::new(
             OpenOptions::new().create(true).append(true).open(log)?,
         ));
-        let mut child = Command::new(program)
-            .args(args)
-            .stdin(Stdio::inherit())
+        let mut child = spawn_command(program, args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
@@ -128,32 +266,21 @@ impl Runner for ProcessRunner {
             .stderr
             .take()
             .ok_or_else(|| error("Missing command stderr"))?;
-        fn stream(
-            mut input: impl Read,
-            mut terminal: impl Write,
-            log: Arc<Mutex<std::fs::File>>,
-        ) -> io::Result<()> {
-            let mut buffer = [0u8; 4096];
-            loop {
-                let count = input.read(&mut buffer)?;
-                if count == 0 {
-                    return Ok(());
-                }
-                terminal.write_all(&buffer[..count])?;
-                terminal.flush()?;
-                log.lock()
-                    .map_err(|_| io::Error::other("Log lock failed"))?
-                    .write_all(&buffer[..count])?;
-            }
-        }
+        let (done, finished) = channel();
         let log_out = file.clone();
-        let out = std::thread::spawn(move || stream(stdout, io::stdout(), log_out));
-        let err = std::thread::spawn(move || stream(stderr, io::stderr(), file));
+        let done_out = done.clone();
+        std::thread::spawn(move || done_out.send(copy_output(stdout, io::stdout(), log_out)));
+        std::thread::spawn(move || done.send(copy_output(stderr, io::stderr(), file)));
         let status = child.wait()?;
-        for thread in [out, err] {
-            thread
-                .join()
-                .map_err(|_| error("Command log reader failed"))??;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        for _ in 0..2 {
+            match finished.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(copied) => copied?,
+                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(error("Command log reader failed"));
+                }
+            }
         }
         if status.success() {
             Ok(())
@@ -162,7 +289,7 @@ impl Runner for ProcessRunner {
         }
     }
     fn output(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
-        let output = Command::new(program).args(args).output()?;
+        let output = spawn_command(program, args).stdin(Stdio::null()).output()?;
         Ok(CommandOutput {
             code: output.status.code().unwrap_or(1),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -170,10 +297,10 @@ impl Runner for ProcessRunner {
         })
     }
     fn run(&self, program: &str, args: &[&str]) -> Result<()> {
-        let status = Command::new(program)
-            .args(args)
-            .stdin(Stdio::inherit())
-            .status()?;
+        if shielded() {
+            return self.run_logged(program, args, Path::new("/dev/null"));
+        }
+        let status = spawn_command(program, args).status()?;
         if status.success() {
             Ok(())
         } else {
@@ -199,19 +326,36 @@ impl Runner for ProcessRunner {
     fn available(&self, program: &str) -> bool {
         available(program)
     }
+    fn shield(&self, active: bool) -> Result<()> {
+        let mut keep_alive = PLAIN_KEEP_ALIVE.lock().unwrap_or_else(|p| p.into_inner());
+        if active {
+            self.run("sudo", &["-v"])?;
+            *keep_alive = Some(KeepAlive::start());
+        } else {
+            keep_alive.take();
+        }
+        set_shielded(active);
+        Ok(())
+    }
 }
 pub fn available(program: &str) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    let executable = |p: PathBuf| {
-        p.is_file()
-            && p.metadata()
-                .is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
-    };
     if program.contains('/') {
-        return executable(PathBuf::from(program));
+        return executable(Path::new(program));
     }
     std::env::var_os("PATH")
-        .is_some_and(|paths| std::env::split_paths(&paths).any(|p| executable(p.join(program))))
+        .is_some_and(|paths| std::env::split_paths(&paths).any(|p| executable(&p.join(program))))
+}
+pub(crate) fn executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+pub fn effective_uid() -> u32 {
+    unsafe { libc::geteuid() }
+}
+pub struct NvidiaNotice {
+    pub message: String,
+    pub reboot_unsafe: bool,
 }
 pub struct Installer {
     pub source: PathBuf,
@@ -222,8 +366,15 @@ pub struct Installer {
     /// None means package groups have not been selected yet.
     pub optional_groups: Option<Vec<String>>,
     pub build_dir: Option<tempfile::TempDir>,
+    pub nvidia: Option<NvidiaNotice>,
 }
 impl Installer {
+    pub fn nvidia_outcome(&self) -> Result<()> {
+        match &self.nvidia {
+            Some(notice) if notice.reboot_unsafe => Err(error(notice.message.clone())),
+            _ => Ok(()),
+        }
+    }
     pub(crate) fn note(&self, message: std::fmt::Arguments<'_>) {
         self.runner.message(message, false);
     }
@@ -256,7 +407,7 @@ impl Installer {
     pub fn write_system(&self, absolute: &str, contents: &[u8], mode: u32) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let destination = self.system(absolute);
-        if self.root != Path::new("/") || unsafe { libc::geteuid() } == 0 {
+        if self.root != Path::new("/") || effective_uid() == 0 {
             if let Some(parent) = destination.parent() {
                 std::fs::create_dir_all(parent)?;
             }
@@ -269,32 +420,140 @@ impl Installer {
             staged
                 .as_file()
                 .set_permissions(std::fs::Permissions::from_mode(mode))?;
+            staged.as_file().sync_all()?;
             staged.persist(&destination).map_err(|e| e.error)?;
             return Ok(());
         }
         let mut staged = tempfile::NamedTempFile::new()?;
         staged.write_all(contents)?;
+        let source = staged
+            .path()
+            .to_str()
+            .ok_or_else(|| error("Invalid staging path"))?;
+        let destination = destination
+            .to_str()
+            .ok_or_else(|| error("Invalid destination"))?;
+        let replacement = format!("{destination}.hype-new");
+        let mode = format!("{mode:o}");
         self.command(
             "sudo",
-            &[
-                "install",
-                "-Dm",
-                &format!("{mode:o}"),
-                staged
-                    .path()
-                    .to_str()
-                    .ok_or_else(|| error("Invalid staging path"))?,
-                destination
-                    .to_str()
-                    .ok_or_else(|| error("Invalid destination"))?,
-            ],
-        )
+            &["install", "-Dm", &mode, "--", source, &replacement],
+        )?;
+        self.command("sudo", &["sync", "--", &replacement])?;
+        self.command("sudo", &["mv", "-f", "--", &replacement, destination])
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shielded_commands_leave_the_terminal_process_group() {
+        let group = |runner: &ProcessRunner| {
+            let reply = runner
+                .output("sh", &["-c", "cut -d' ' -f5 /proc/$$/stat"])
+                .unwrap();
+            reply.stdout.trim().parse::<i32>().unwrap()
+        };
+        let _shield = ShieldTest::lock();
+        let own = unsafe { libc::getpgrp() };
+        assert_eq!(group(&ProcessRunner), own);
+        set_shielded(true);
+        let shielded = group(&ProcessRunner);
+        set_shielded(false);
+        assert_ne!(shielded, own, "Ctrl+C would still reach the command");
+        assert_eq!(group(&ProcessRunner), own);
+    }
+    #[test]
+    fn lost_terminal_keeps_draining_command_output_into_the_log() {
+        struct Gone;
+        impl Write for Gone {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::from_raw_os_error(libc::EIO))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::from_raw_os_error(libc::EIO))
+            }
+        }
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let file = std::sync::Arc::new(std::sync::Mutex::new(log.reopen().unwrap()));
+        let output = vec![b'x'; 64 * 1024];
+        copy_output(output.as_slice(), Gone, file).unwrap();
+        assert_eq!(std::fs::read(log.path()).unwrap(), output);
+    }
+    #[test]
+    fn logged_command_returns_when_it_exits_even_if_a_daemon_keeps_its_output() {
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let pid = tempfile::NamedTempFile::new().unwrap();
+        let script = format!("sleep 30 & echo $! > {}; echo done", pid.path().display());
+        let started = std::time::Instant::now();
+        ProcessRunner
+            .run_logged("sh", &["-c", &script], log.path())
+            .unwrap();
+        let elapsed = started.elapsed();
+        let daemon = std::fs::read_to_string(pid.path()).unwrap();
+        unsafe { libc::kill(daemon.trim().parse().unwrap(), libc::SIGTERM) };
+        assert!(elapsed < std::time::Duration::from_secs(10), "{elapsed:?}");
+        assert_eq!(std::fs::read_to_string(log.path()).unwrap(), "done\n");
+    }
+    #[test]
+    fn shielded_run_does_not_write_to_the_terminal_directly() {
+        let own = std::fs::metadata("/proc/self/fd/1").unwrap();
+        let seen = tempfile::NamedTempFile::new().unwrap();
+        let script = format!("stat -L -c %d:%i /proc/$$/fd/1 > {}", seen.path().display());
+        let _shield = ShieldTest::lock();
+        set_shielded(true);
+        let result = ProcessRunner.run("sh", &["-c", &script]);
+        set_shielded(false);
+        result.unwrap();
+        use std::os::unix::fs::MetadataExt;
+        let inherited = format!("{}:{}", own.dev(), own.ino());
+        let child = std::fs::read_to_string(seen.path()).unwrap();
+        assert_ne!(
+            child.trim(),
+            inherited,
+            "a tostop terminal would suspend it"
+        );
+    }
+    #[test]
+    fn sudo_reading_the_password_from_stdin_is_not_made_non_interactive() {
+        let args = ["-S", "-p", "Password:", "-v"];
+        assert_eq!(no_prompt("sudo", &args), args);
+    }
+    #[test]
+    fn unsafe_nvidia_state_fails_the_run() {
+        let mut installer = crate::test_support::installer(ProcessRunner);
+        assert!(installer.nvidia_outcome().is_ok());
+        installer.nvidia = Some(NvidiaNotice {
+            message: "kept nouveau".into(),
+            reboot_unsafe: false,
+        });
+        assert!(installer.nvidia_outcome().is_ok());
+        installer.nvidia = Some(NvidiaNotice {
+            message: "do not reboot".into(),
+            reboot_unsafe: true,
+        });
+        let failure = installer.nvidia_outcome().unwrap_err().to_string();
+        assert!(failure.contains("do not reboot"), "{failure}");
+    }
+    #[test]
+    fn shielded_sudo_and_yay_never_prompt() {
+        assert_eq!(
+            no_prompt("sudo", &["pacman", "-Rns", "x"]),
+            ["-n", "pacman", "-Rns", "x"]
+        );
+        assert_eq!(
+            no_prompt("sudo", &["pacman", "-S", "x"]),
+            ["-n", "pacman", "-S", "x"]
+        );
+        assert_eq!(no_prompt("sudo", &["foo", "-n"]), ["-n", "foo", "-n"]);
+        assert_eq!(no_prompt("sudo", &["-n", "-v"]), ["-n", "-v"]);
+        assert_eq!(
+            no_prompt("yay", &["-S", "--aur", "x"]),
+            ["-S", "--sudoflags", "-n", "--aur", "x"]
+        );
+        assert_eq!(no_prompt("dkms", &["status"]), ["status"]);
+    }
     #[test]
     fn failed_command_does_not_look_successful() {
         assert!(
@@ -304,6 +563,60 @@ mod tests {
             }
             .success()
         );
+    }
+    #[test]
+    fn system_write_replaces_the_file_in_one_step() {
+        struct WithoutSudo(std::rc::Rc<std::cell::RefCell<Vec<String>>>);
+        impl Runner for WithoutSudo {
+            fn output(&self, _: &str, _: &[&str]) -> Result<CommandOutput> {
+                unreachable!()
+            }
+            fn run(&self, program: &str, args: &[&str]) -> Result<()> {
+                assert_eq!(program, "sudo");
+                self.0.borrow_mut().push(args.join(" "));
+                ProcessRunner.run(args[0], &args[1..])
+            }
+            fn confirm(&self, _: &str) -> Result<bool> {
+                unreachable!()
+            }
+            fn input(&self, _: &str) -> Result<String> {
+                unreachable!()
+            }
+            fn available(&self, _: &str) -> bool {
+                false
+            }
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let calls = std::rc::Rc::default();
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("etc/new.conf");
+        let installer = Installer {
+            root: PathBuf::from("/"),
+            ..crate::test_support::installer(WithoutSudo(std::rc::Rc::clone(&calls)))
+        };
+        for contents in ["old\n", "new\n"] {
+            installer
+                .write_system(target.to_str().unwrap(), contents.as_bytes(), 0o640)
+                .unwrap();
+        }
+        let target_name = target.to_str().unwrap();
+        let calls = calls.borrow();
+        assert_eq!(calls.len(), 6);
+        assert!(calls[3].starts_with("install -Dm 640 -- "));
+        assert!(calls[3].ends_with(&format!(" {target_name}.hype-new")));
+        assert_eq!(calls[4], format!("sync -- {target_name}.hype-new"));
+        assert_eq!(
+            calls[5],
+            format!("mv -f -- {target_name}.hype-new {target_name}")
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new\n");
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o640);
+        let names: Vec<_> = std::fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["new.conf"]);
     }
     #[test]
     fn explicit_confirm_accepts_only_yes() {

@@ -1,29 +1,47 @@
 use crate::{
     controller::Controller,
     model::{FocusTimer, Stopwatch, stopwatch_text},
-    morph::Morph,
+    morph::{Morph, PILL, RADIUS, WIDTH},
     services::{Backlight, Media},
-    shelf::{CachedFile, cache_dir, thumbnail},
+    shelf::{CachedFile, MAX_ITEMS, cache_dir, is_png, thumbnail},
     surface::rounded_region,
 };
 use gtk::{cairo, gdk, gio, glib, prelude::*};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::{
     cell::{Cell, RefCell},
+    path::PathBuf,
     rc::{Rc, Weak},
     time::Duration,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum State {
+pub(crate) enum State {
     Hidden,
     Peek,
     Shelf,
     Open,
 }
 
-pub struct Level {
+const FULL_HEIGHT: i32 = 820;
+const PILL_PAD: i32 = 12;
+const SETTLE_DELAY: Duration = Duration::from_secs(2);
+const ROOM_TIMEOUT_US: i64 = 100_000;
+const GEOMETRY_TIMEOUT_US: i64 = 200_000;
+const PASTE_LIMIT: usize = 64 << 20;
+const PASTE_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub(crate) fn window_height(state: State, settled: bool, top: i32, header: i32) -> i32 {
+    if state == State::Hidden && settled {
+        (top + header.max(PILL.1 as i32 + PILL_PAD)).min(FULL_HEIGHT)
+    } else {
+        FULL_HEIGHT
+    }
+}
+
+struct Level {
     pub row: gtk::Box,
+    icon: gtk::Image,
     pub scale: gtk::Scale,
     value: gtk::Label,
     syncing: Cell<bool>,
@@ -32,7 +50,8 @@ pub struct Level {
 impl Level {
     fn new(icon: &str, name: &str, min: f64) -> Self {
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-        row.append(&gtk::Image::from_icon_name(icon));
+        let icon = gtk::Image::from_icon_name(icon);
+        row.append(&icon);
         let scale = gtk::Scale::with_range(gtk::Orientation::Horizontal, min, 100.0, 1.0);
         scale.set_draw_value(false);
         scale.set_hexpand(true);
@@ -45,6 +64,7 @@ impl Level {
         row.append(&value);
         Self {
             row,
+            icon,
             scale,
             value,
             syncing: Cell::new(false),
@@ -61,24 +81,23 @@ impl Level {
     }
 }
 
-pub struct View {
+pub(crate) struct View {
     shared: Weak<Controller>,
     pub monitor: gdk::Monitor,
     pub window: gtk::ApplicationWindow,
     pub morph: Morph,
     pub surface: gtk::Box,
-    pub header: gtk::Button,
+    capsule: Capsule,
+    header: Header,
     pub body: gtk::Box,
-    pub search: gtk::Entry,
-    pub results: gtk::ListBox,
-    shelf: gtk::Box,
-    shelf_open: gtk::Button,
-    shelf_controls: gtk::Button,
-    shelf_message: gtk::Label,
-    shelf_all: gtk::Button,
-    shelf_clear: gtk::Button,
-    shelf_scroll: gtk::ScrolledWindow,
-    shelf_items: gtk::Box,
+    search: Search,
+    shelf: ShelfPanel,
+    flow: FlowCard,
+    weather: WeatherCard,
+    levels: Levels,
+    media: MediaCard,
+    timers: Timers,
+    message: gtk::Label,
     shelf_dirty: Cell<bool>,
     dragging_files: Cell<bool>,
     search_apps: RefCell<Vec<Option<gio::AppInfo>>>,
@@ -87,48 +106,11 @@ pub struct View {
     close_source: RefCell<Option<glib::SourceId>>,
     open_source: RefCell<Option<glib::SourceId>>,
     geometry_tick: RefCell<Option<gtk::TickCallbackId>>,
+    room_tick: RefCell<Option<gtk::TickCallbackId>>,
+    settle_source: RefCell<Option<glib::SourceId>>,
     applied_input: RefCell<Option<cairo::Region>>,
-    pub summary: gtk::Label,
-    compact: gtk::Label,
-    media_icon: gtk::Image,
-    header_wave: gtk::DrawingArea,
-    card_wave: gtk::DrawingArea,
     wave_tick: RefCell<Option<gtk::TickCallbackId>>,
-    media_card: gtk::Box,
-    pub title: gtk::Label,
-    artist: gtk::Label,
-    previous: gtk::Button,
-    pub play: gtk::Button,
-    next: gtk::Button,
-    phase: gtk::Label,
-    pub countdown: gtk::Label,
-    timer_button: gtk::Button,
-    ring: gtk::DrawingArea,
-    pub watch: gtk::Label,
-    watch_state: gtk::Label,
-    watch_button: gtk::Button,
-    watch_ring: gtk::DrawingArea,
-    weather_icon: gtk::Image,
-    weather_temp: gtk::Label,
-    forecast_icon: gtk::Image,
-    forecast_temp: gtk::Label,
-    forecast_condition: gtk::Label,
-    forecast_detail: gtk::Label,
-    forecast_place: gtk::Label,
-    pub flow: gtk::Revealer,
-    pub flow_button: gtk::Button,
-    flow_meter: gtk::DrawingArea,
-    flow_label: gtk::Label,
-    flow_card: gtk::Box,
-    flow_status: gtk::Label,
-    flow_toggle: gtk::Button,
-    flow_cancel: gtk::Button,
-    flow_copy: gtk::Button,
-    flow_show: gtk::Button,
-    pub flow_switch: gtk::Switch,
-    pub volume: Level,
-    pub brightness: Level,
-    message: gtk::Label,
+    animations_handler: RefCell<Option<(gtk::Settings, glib::SignalHandlerId)>>,
 }
 fn label(text: &str, class: &str) -> gtk::Label {
     let widget = gtk::Label::new(Some(text));
@@ -153,7 +135,9 @@ fn button(icon: &str, name: &str) -> gtk::Button {
     widget
 }
 fn set_button(widget: &gtk::Button, icon: &str, name: &str) {
-    widget.set_icon_name(icon);
+    if widget.icon_name().as_deref() != Some(icon) {
+        widget.set_icon_name(icon);
+    }
     widget.set_tooltip_text(Some(name));
     widget.update_property(&[gtk::accessible::Property::Label(name)]);
 }
@@ -245,41 +229,46 @@ fn timer_page(
     page.append(&row);
     (page, ring, value, state, start)
 }
-impl View {
-    pub fn new(shared: &Rc<Controller>, monitor: &gdk::Monitor) -> Rc<Self> {
-        let window = gtk::ApplicationWindow::builder()
-            .application(&shared.app)
-            .title("Niri Notch")
-            .decorated(false)
-            .resizable(false)
-            .default_width(400)
-            .default_height(820)
-            .build();
-        window.set_widget_name("niri-notch");
-        window.set_size_request(400, 820);
-        window.init_layer_shell();
-        window.set_namespace(Some("hype-notch"));
-        window.set_monitor(Some(monitor));
-        window.set_layer(Layer::Top);
-        window.set_anchor(Edge::Top, true);
-        // Ignore Waybar's exclusive zone; 48 logical pixels clears this repo's bar.
-        window.set_exclusive_zone(-1);
-        window.set_margin(Edge::Top, 48);
-        window.set_keyboard_mode(KeyboardMode::OnDemand);
-        let stage = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        stage.set_valign(gtk::Align::Start);
-        window.set_child(Some(&stage));
-        let flow = gtk::Revealer::new();
-        flow.set_transition_type(gtk::RevealerTransitionType::SlideDown);
-        flow.set_transition_duration(150);
-        flow.set_halign(gtk::Align::Center);
-        let flow_button = gtk::Button::new();
-        flow_button.set_focus_on_click(false);
-        flow_button.set_widget_name("notch-dictation");
-        flow_button.set_size_request(400, -1);
-        // Widget margins sit outside the allocation, so the blur region matches.
-        flow_button.set_margin_top(2);
-        flow_button.set_margin_bottom(8);
+fn layer_window(app: &gtk::Application, monitor: &gdk::Monitor) -> gtk::ApplicationWindow {
+    let window = gtk::ApplicationWindow::builder()
+        .application(app)
+        .title("Niri Notch")
+        .decorated(false)
+        .resizable(false)
+        .default_width(WIDTH)
+        .default_height(FULL_HEIGHT)
+        .build();
+    window.set_widget_name("niri-notch");
+    window.set_size_request(WIDTH, FULL_HEIGHT);
+    window.init_layer_shell();
+    window.set_namespace(Some("hype-notch"));
+    window.set_monitor(Some(monitor));
+    window.set_layer(Layer::Top);
+    window.set_anchor(Edge::Top, true);
+    // Ignore Waybar's exclusive zone; 48 logical pixels clears this repo's bar.
+    window.set_exclusive_zone(-1);
+    window.set_margin(Edge::Top, top_margin(State::Hidden));
+    window.set_keyboard_mode(KeyboardMode::OnDemand);
+    window
+}
+struct Capsule {
+    revealer: gtk::Revealer,
+    button: gtk::Button,
+    meter: gtk::DrawingArea,
+    caption: gtk::Label,
+}
+impl Capsule {
+    fn new() -> Self {
+        let revealer = gtk::Revealer::new();
+        revealer.set_transition_type(gtk::RevealerTransitionType::SlideDown);
+        revealer.set_transition_duration(150);
+        revealer.set_halign(gtk::Align::Center);
+        let button = gtk::Button::new();
+        button.set_focus_on_click(false);
+        button.set_widget_name("notch-dictation");
+        button.set_size_request(WIDTH, -1);
+        button.set_margin_top(2);
+        button.set_margin_bottom(8);
         let capsule = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         let voice = gtk::DrawingArea::new();
         voice.set_content_width(30);
@@ -297,29 +286,44 @@ impl View {
             }
             let _ = cr.stroke();
         });
-        let flow_label = label("", "");
-        flow_label.set_hexpand(true);
-        let flow_meter = gtk::DrawingArea::new();
-        flow_meter.set_content_width(40);
-        flow_meter.set_content_height(30);
-        flow_meter.set_hexpand(true);
+        let caption = label("", "");
+        caption.set_hexpand(true);
+        let meter = gtk::DrawingArea::new();
+        meter.set_content_width(40);
+        meter.set_content_height(30);
+        meter.set_hexpand(true);
         capsule.append(&voice);
-        capsule.append(&flow_label);
-        capsule.append(&flow_meter);
-        flow_button.set_child(Some(&capsule));
-        flow.set_child(Some(&flow_button));
-        stage.append(&flow);
-        let surface = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        surface.set_widget_name("notch-surface");
-        surface.set_focusable(true);
-        let header = gtk::Button::new();
-        header.set_widget_name("notch-header");
+        capsule.append(&caption);
+        capsule.append(&meter);
+        button.set_child(Some(&capsule));
+        revealer.set_child(Some(&button));
+        Self {
+            revealer,
+            button,
+            meter,
+            caption,
+        }
+    }
+}
+struct Header {
+    button: gtk::Button,
+    media_icon: gtk::Image,
+    wave: gtk::DrawingArea,
+    summary: gtk::Label,
+    compact: gtk::Label,
+    weather_icon: gtk::Image,
+    weather_temp: gtk::Label,
+}
+impl Header {
+    fn new() -> Self {
+        let button = gtk::Button::new();
+        button.set_widget_name("notch-header");
         // Mod+N and Escape cover it; as the first focusable widget it would
         // otherwise take initial focus and draw a ring once a key is pressed.
-        header.set_can_focus(false);
+        button.set_can_focus(false);
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let media_icon = gtk::Image::from_icon_name("audio-x-generic-symbolic");
-        let header_wave = wave();
+        let wave = wave();
         let summary = label("No media playing", "");
         summary.set_max_width_chars(25);
         summary.set_hexpand(true);
@@ -332,140 +336,243 @@ impl View {
         glance.append(&weather_icon);
         glance.append(&weather_temp);
         row.append(&media_icon);
-        row.append(&header_wave);
+        row.append(&wave);
         row.append(&summary);
         row.append(&compact);
         row.append(&glance);
-        header.set_child(Some(&row));
-        surface.append(&header);
-        let body = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        body.set_widget_name("notch-body");
-        surface.append(&body);
+        button.set_child(Some(&row));
+        Self {
+            button,
+            media_icon,
+            wave,
+            summary,
+            compact,
+            weather_icon,
+            weather_temp,
+        }
+    }
+}
+struct Search {
+    entry: gtk::Entry,
+    results: gtk::ListBox,
+    shelf_open: gtk::Button,
+}
+impl Search {
+    fn new(body: &gtk::Box) -> Self {
         let search_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        let search = gtk::Entry::new();
-        search.set_widget_name("notch-search");
-        search.set_placeholder_text(Some("Search apps or the web"));
-        search.set_icon_from_icon_name(
+        let entry = gtk::Entry::new();
+        entry.set_widget_name("notch-search");
+        entry.set_placeholder_text(Some("Search apps or the web"));
+        entry.set_icon_from_icon_name(
             gtk::EntryIconPosition::Primary,
             Some("system-search-symbolic"),
         );
-        search.update_property(&[gtk::accessible::Property::Label("Quick search")]);
+        entry.update_property(&[gtk::accessible::Property::Label("Quick search")]);
         let results = gtk::ListBox::new();
         results.set_widget_name("notch-results");
         results.set_visible(false);
-        let search_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        search.set_hexpand(true);
-        search_row.append(&search);
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        entry.set_hexpand(true);
+        row.append(&entry);
         let shelf_open = button("folder-symbolic", "Open file shelf");
         shelf_open.set_visible(false);
-        search_row.append(&shelf_open);
-        search_box.append(&search_row);
+        row.append(&shelf_open);
+        search_box.append(&row);
         search_box.append(&results);
         body.append(&search_box);
-        let shelf = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        shelf.set_widget_name("notch-shelf");
-        shelf.set_visible(false);
-        shelf.set_focusable(true);
-        let shelf_heading = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        shelf_heading.append(&gtk::Image::from_icon_name("folder-symbolic"));
-        let shelf_title = label("File shelf", "strong");
-        shelf_title.set_hexpand(true);
-        shelf_heading.append(&shelf_title);
-        let shelf_all = button(
+        Self {
+            entry,
+            results,
+            shelf_open,
+        }
+    }
+}
+struct ShelfPanel {
+    panel: gtk::Box,
+    controls: gtk::Button,
+    message: gtk::Label,
+    all: gtk::Button,
+    clear: gtk::Button,
+    scroll: gtk::ScrolledWindow,
+    items: gtk::Box,
+}
+impl ShelfPanel {
+    fn new(surface: &gtk::Box) -> Self {
+        let panel = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        panel.set_widget_name("notch-shelf");
+        panel.set_visible(false);
+        panel.set_focusable(true);
+        let heading = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        heading.append(&gtk::Image::from_icon_name("folder-symbolic"));
+        let title = label("File shelf", "strong");
+        title.set_hexpand(true);
+        heading.append(&title);
+        let all = button(
             "list-drag-handle-symbolic",
             "Drag all files out of the shelf",
         );
-        shelf_all.set_visible(false);
-        shelf_all.set_focusable(false);
-        shelf_heading.append(&shelf_all);
-        let shelf_clear = button("user-trash-symbolic", "Remove all files from the shelf");
-        shelf_clear.set_visible(false);
-        shelf_heading.append(&shelf_clear);
-        let shelf_controls = button("view-grid-symbolic", "Open notch controls");
-        shelf_heading.append(&shelf_controls);
-        shelf.append(&shelf_heading);
-        let shelf_message = label("Drop files or paste a screenshot", "muted");
-        shelf_message.add_css_class("shelf-drop-area");
-        shelf_message.set_xalign(0.5);
-        shelf.append(&shelf_message);
-        let shelf_items = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-        let shelf_scroll = gtk::ScrolledWindow::builder()
+        all.set_visible(false);
+        all.set_focusable(false);
+        heading.append(&all);
+        let clear = button("user-trash-symbolic", "Remove all files from the shelf");
+        clear.set_visible(false);
+        heading.append(&clear);
+        let controls = button("view-grid-symbolic", "Open notch controls");
+        heading.append(&controls);
+        panel.append(&heading);
+        let message = label("Drop files or paste a screenshot", "muted");
+        message.add_css_class("shelf-drop-area");
+        message.set_xalign(0.5);
+        panel.append(&message);
+        let items = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        let scroll = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Automatic)
             .vscrollbar_policy(gtk::PolicyType::Never)
             .propagate_natural_height(true)
-            .child(&shelf_items)
+            .child(&items)
             .visible(false)
             .build();
-        shelf.append(&shelf_scroll);
-        surface.append(&shelf);
-        let flow_card = card("notch-dictation-controls");
+        panel.append(&scroll);
+        surface.append(&panel);
+        Self {
+            panel,
+            controls,
+            message,
+            all,
+            clear,
+            scroll,
+            items,
+        }
+    }
+}
+struct FlowCard {
+    card: gtk::Box,
+    status: gtk::Label,
+    toggle: gtk::Button,
+    cancel: gtk::Button,
+    copy: gtk::Button,
+    show: gtk::Button,
+    switch: gtk::Switch,
+}
+impl FlowCard {
+    fn new(body: &gtk::Box) -> Self {
+        let card = card("notch-dictation-controls");
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        let flow_toggle = button("audio-input-microphone-symbolic", "Start dictation");
-        flow_toggle.add_css_class("primary");
-        let flow_cancel = button("process-stop-symbolic", "Cancel dictation");
-        let flow_copy = button("edit-copy-symbolic", "Copy last transcript");
-        let flow_show = button("preferences-system-symbolic", "Hype Flow settings");
+        let toggle = button("audio-input-microphone-symbolic", "Start dictation");
+        toggle.add_css_class("primary");
+        let cancel = button("process-stop-symbolic", "Cancel dictation");
+        let copy = button("edit-copy-symbolic", "Copy last transcript");
+        let show = button("preferences-system-symbolic", "Hype Flow settings");
         let text = gtk::Box::new(gtk::Orientation::Vertical, 0);
         text.set_valign(gtk::Align::Center);
         text.set_margin_start(4);
         text.set_hexpand(true);
         text.append(&label("Hype Flow", "strong"));
-        let flow_status = label("Open Hype Flow to start dictation", "muted");
-        text.append(&flow_status);
-        row.append(&flow_toggle);
+        let status = label("Open Hype Flow to start dictation", "muted");
+        text.append(&status);
+        row.append(&toggle);
         row.append(&text);
-        row.append(&flow_cancel);
-        row.append(&flow_copy);
-        row.append(&flow_show);
-        let flow_switch = gtk::Switch::new();
-        flow_switch.set_valign(gtk::Align::Center);
-        flow_switch.set_focus_on_click(false);
-        flow_switch.set_tooltip_text(Some("Run Hype Flow"));
-        flow_switch.update_property(&[gtk::accessible::Property::Label("Run Hype Flow")]);
-        row.append(&flow_switch);
-        flow_card.append(&row);
-        body.append(&flow_card);
-        let weather = card("notch-weather");
+        row.append(&cancel);
+        row.append(&copy);
+        row.append(&show);
+        let switch = gtk::Switch::new();
+        switch.set_valign(gtk::Align::Center);
+        switch.set_focus_on_click(false);
+        switch.set_tooltip_text(Some("Run Hype Flow"));
+        switch.update_property(&[gtk::accessible::Property::Label("Run Hype Flow")]);
+        row.append(&switch);
+        card.append(&row);
+        body.append(&card);
+        Self {
+            card,
+            status,
+            toggle,
+            cancel,
+            copy,
+            show,
+            switch,
+        }
+    }
+}
+struct WeatherCard {
+    icon: gtk::Image,
+    temp: gtk::Label,
+    condition: gtk::Label,
+    detail: gtk::Label,
+    place: gtk::Label,
+}
+impl WeatherCard {
+    fn new(body: &gtk::Box) -> Self {
+        let card = card("notch-weather");
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-        let forecast_icon = gtk::Image::from_icon_name("weather-overcast-symbolic");
-        forecast_icon.set_pixel_size(28);
-        let forecast_temp = label("--", "temp");
+        let icon = gtk::Image::from_icon_name("weather-overcast-symbolic");
+        icon.set_pixel_size(28);
+        let temp = label("--", "temp");
         let text = gtk::Box::new(gtk::Orientation::Vertical, 0);
         text.set_valign(gtk::Align::Center);
         let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        let forecast_condition = label("Loading weather", "strong");
-        forecast_condition.set_hexpand(true);
-        let forecast_place = label("", "muted");
-        forecast_place.set_xalign(1.0);
-        line.append(&forecast_condition);
-        line.append(&forecast_place);
-        let forecast_detail = label("", "muted");
+        let condition = label("Loading weather", "strong");
+        condition.set_hexpand(true);
+        let place = label("", "muted");
+        place.set_xalign(1.0);
+        line.append(&condition);
+        line.append(&place);
+        let detail = label("", "muted");
         text.append(&line);
-        text.append(&forecast_detail);
+        text.append(&detail);
         text.set_hexpand(true);
-        row.append(&forecast_icon);
-        row.append(&forecast_temp);
+        row.append(&icon);
+        row.append(&temp);
         row.append(&text);
-        weather.append(&row);
-        body.append(&weather);
-        let levels = card("notch-levels");
+        card.append(&row);
+        body.append(&card);
+        Self {
+            icon,
+            temp,
+            condition,
+            detail,
+            place,
+        }
+    }
+}
+struct Levels {
+    volume: Level,
+    brightness: Level,
+}
+impl Levels {
+    fn new(body: &gtk::Box) -> Self {
+        let card = card("notch-levels");
         let volume = Level::new("audio-volume-high-symbolic", "Volume", 0.0);
         let brightness = Level::new("display-brightness-symbolic", "Brightness", 1.0);
-        levels.append(&volume.row);
-        levels.append(&brightness.row);
-        body.append(&levels);
-        let media_card = card("notch-media");
+        card.append(&volume.row);
+        card.append(&brightness.row);
+        body.append(&card);
+        Self { volume, brightness }
+    }
+}
+struct MediaCard {
+    card: gtk::Box,
+    title: gtk::Label,
+    artist: gtk::Label,
+    wave: gtk::DrawingArea,
+    previous: gtk::Button,
+    play: gtk::Button,
+    next: gtk::Button,
+}
+impl MediaCard {
+    fn new(body: &gtk::Box) -> Self {
+        let card = card("notch-media");
         let title = label("Nothing playing", "track-title");
         title.set_max_width_chars(35);
         title.set_hexpand(true);
         let artist = label("Start a song or video in your media player", "muted");
         artist.set_max_width_chars(42);
         let heading = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-        let card_wave = wave();
+        let wave = wave();
         heading.append(&title);
-        heading.append(&card_wave);
-        media_card.append(&heading);
-        media_card.append(&artist);
+        heading.append(&wave);
+        card.append(&heading);
+        card.append(&artist);
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         row.set_halign(gtk::Align::Center);
         let previous = button("media-skip-backward-symbolic", "Previous track");
@@ -475,22 +582,48 @@ impl View {
         row.append(&previous);
         row.append(&play);
         row.append(&next);
-        media_card.append(&row);
-        body.append(&media_card);
-        let timers = card("notch-timers");
+        card.append(&row);
+        body.append(&card);
+        Self {
+            card,
+            title,
+            artist,
+            wave,
+            previous,
+            play,
+            next,
+        }
+    }
+}
+struct Timers {
+    phase: gtk::Label,
+    countdown: gtk::Label,
+    start: gtk::Button,
+    skip: gtk::Button,
+    reset: gtk::Button,
+    ring: gtk::DrawingArea,
+    watch: gtk::Label,
+    watch_state: gtk::Label,
+    watch_start: gtk::Button,
+    watch_reset: gtk::Button,
+    watch_ring: gtk::DrawingArea,
+}
+impl Timers {
+    fn new(body: &gtk::Box) -> Self {
+        let card = card("notch-timers");
         let stack = gtk::Stack::new();
         stack.set_transition_type(gtk::StackTransitionType::SlideLeftRight);
         stack.set_transition_duration(150);
         let skip = button("media-skip-forward-symbolic", "Skip to next phase");
         let reset = button("view-refresh-symbolic", "Reset focus timer");
-        let (page, ring, countdown, phase, timer_button) =
+        let (page, ring, countdown, phase, start) =
             timer_page("25:00", "Focus", "Start focus timer", &skip, &reset);
         stack.add_titled(&page, Some("pomodoro"), "Pomodoro");
         // Holds the left slot open so the stopwatch controls stay centred.
         let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         spacer.set_size_request(34, 34);
         let watch_reset = button("view-refresh-symbolic", "Reset stopwatch");
-        let (page, watch_ring, watch, watch_state, watch_button) = timer_page(
+        let (page, watch_ring, watch, watch_state, watch_start) = timer_page(
             "00:00.0",
             "Stopwatch",
             "Start stopwatch",
@@ -500,9 +633,47 @@ impl View {
         stack.add_titled(&page, Some("stopwatch"), "Stopwatch");
         let switcher = gtk::StackSwitcher::new();
         switcher.set_stack(Some(&stack));
-        timers.append(&switcher);
-        timers.append(&stack);
-        body.append(&timers);
+        card.append(&switcher);
+        card.append(&stack);
+        body.append(&card);
+        Self {
+            phase,
+            countdown,
+            start,
+            skip,
+            reset,
+            ring,
+            watch,
+            watch_state,
+            watch_start,
+            watch_reset,
+            watch_ring,
+        }
+    }
+}
+impl View {
+    pub(crate) fn new(shared: &Rc<Controller>, monitor: &gdk::Monitor) -> Rc<Self> {
+        let window = layer_window(&shared.app, monitor);
+        let stage = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        stage.set_valign(gtk::Align::Start);
+        window.set_child(Some(&stage));
+        let capsule = Capsule::new();
+        stage.append(&capsule.revealer);
+        let surface = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        surface.set_widget_name("notch-surface");
+        surface.set_focusable(true);
+        let header = Header::new();
+        surface.append(&header.button);
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        body.set_widget_name("notch-body");
+        surface.append(&body);
+        let search = Search::new(&body);
+        let shelf = ShelfPanel::new(&surface);
+        let flow = FlowCard::new(&body);
+        let weather = WeatherCard::new(&body);
+        let levels = Levels::new(&body);
+        let media = MediaCard::new(&body);
+        let timers = Timers::new(&body);
         let message = label("", "muted");
         message.set_wrap(true);
         message.set_ellipsize(gtk::pango::EllipsizeMode::None);
@@ -519,18 +690,17 @@ impl View {
             window,
             morph,
             surface,
+            capsule,
             header,
             body,
             search,
-            results,
             shelf,
-            shelf_open,
-            shelf_controls,
-            shelf_message,
-            shelf_all,
-            shelf_clear,
-            shelf_scroll,
-            shelf_items,
+            flow,
+            weather,
+            levels,
+            media,
+            timers,
+            message,
             shelf_dirty: Cell::new(false),
             dragging_files: Cell::new(false),
             search_apps: RefCell::new(Vec::new()),
@@ -539,77 +709,29 @@ impl View {
             close_source: RefCell::new(None),
             open_source: RefCell::new(None),
             geometry_tick: RefCell::new(None),
+            room_tick: RefCell::new(None),
+            settle_source: RefCell::new(None),
             applied_input: RefCell::new(None),
-            summary,
-            compact,
-            media_icon,
-            header_wave,
-            card_wave,
             wave_tick: RefCell::new(None),
-            media_card,
-            title,
-            artist,
-            previous,
-            play,
-            next,
-            phase,
-            countdown,
-            timer_button,
-            ring,
-            watch,
-            watch_state,
-            watch_button,
-            watch_ring,
-            weather_icon,
-            weather_temp,
-            forecast_icon,
-            forecast_temp,
-            forecast_condition,
-            forecast_detail,
-            forecast_place,
-            flow,
-            flow_button,
-            flow_meter,
-            flow_label,
-            flow_card,
-            flow_status,
-            flow_toggle,
-            flow_cancel,
-            flow_copy,
-            flow_show,
-            flow_switch,
-            volume,
-            brightness,
-            message,
+            animations_handler: RefCell::new(None),
         });
-        this.wire(&skip, &reset, &watch_reset);
+        this.wire_shelf();
+        this.wire_window();
+        this.wire_search();
+        this.wire_media();
+        this.wire_flow();
+        this.wire_timers();
+        this.wire_levels();
+        this.wire_layout();
         this.refresh_levels();
+        this.settle_later();
         this
     }
-    fn wire(self: &Rc<Self>, skip: &gtk::Button, reset: &gtk::Button, watch_reset: &gtk::Button) {
-        self.wire_shelf();
+    fn wire_window(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
-        self.header.connect_clicked(move |_| {
+        self.header.button.connect_clicked(move |_| {
             if let Some(this) = weak.upgrade() {
                 this.pin(false);
-            }
-        });
-        let weak = Rc::downgrade(self);
-        self.shelf_controls.connect_clicked(move |_| {
-            if let Some(this) = weak.upgrade() {
-                this.pin(true);
-            }
-        });
-        let shared = self.shared.clone();
-        self.shelf_clear.connect_clicked(move |_| {
-            if let Some(shared) = shared.upgrade() {
-                shared.clear_files();
-            }
-        });
-        let weak = Rc::downgrade(self);
-        self.shelf_open.connect_clicked(move |_| {
-            if let Some(this) = weak.upgrade() {
-                this.open_shelf();
             }
         });
         let weak = Rc::downgrade(self);
@@ -625,7 +747,7 @@ impl View {
             if !window.is_active()
                 && let Some(this) = weak.upgrade()
                 && !this.dragging_files.get()
-                && !this.shelf.has_css_class("drop-active")
+                && !this.shelf.panel.has_css_class("drop-active")
                 && (this.pinned.get() || window.keyboard_mode() == KeyboardMode::Exclusive)
             {
                 this.collapse();
@@ -672,32 +794,34 @@ impl View {
                 return glib::Propagation::Stop;
             }
             if key == gdk::Key::Escape {
-                if this.search.text().is_empty() {
+                if this.search.entry.text().is_empty() {
                     this.collapse();
                 } else {
-                    this.search.set_text("");
+                    this.search.entry.set_text("");
                 }
                 return glib::Propagation::Stop;
             }
             glib::Propagation::Proceed
         });
         self.window.add_controller(key);
+    }
+    fn wire_search(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
-        self.search.connect_changed(move |_| {
+        self.search.entry.connect_changed(move |_| {
             if let Some(this) = weak.upgrade() {
                 this.search_changed();
             }
         });
         let weak = Rc::downgrade(self);
-        self.search.connect_activate(move |_| {
+        self.search.entry.connect_activate(move |_| {
             if let Some(this) = weak.upgrade()
-                && let Some(row) = this.results.selected_row()
+                && let Some(row) = this.search.results.selected_row()
             {
                 this.launch_row(&row);
             }
         });
         let weak = Rc::downgrade(self);
-        self.results.connect_row_activated(move |_, row| {
+        self.search.results.connect_row_activated(move |_, row| {
             if let Some(this) = weak.upgrade() {
                 this.launch_row(row);
             }
@@ -716,22 +840,26 @@ impl View {
                 let count = this.search_apps.borrow().len() as i32;
                 if count > 0 {
                     let index = this
+                        .search
                         .results
                         .selected_row()
                         .map(|row| row.index() + step)
                         .unwrap_or(0)
                         .rem_euclid(count);
-                    this.results
-                        .select_row(this.results.row_at_index(index).as_ref());
+                    this.search
+                        .results
+                        .select_row(this.search.results.row_at_index(index).as_ref());
                 }
             }
             glib::Propagation::Stop
         });
-        self.search.add_controller(key);
+        self.search.entry.add_controller(key);
+    }
+    fn wire_media(self: &Rc<Self>) {
         for (button, action) in [
-            (&self.previous, "Previous"),
-            (&self.play, "PlayPause"),
-            (&self.next, "Next"),
+            (&self.media.previous, "Previous"),
+            (&self.media.play, "PlayPause"),
+            (&self.media.next, "Next"),
         ] {
             let shared = self.shared.clone();
             button.connect_clicked(move |_| {
@@ -740,11 +868,13 @@ impl View {
                 }
             });
         }
+    }
+    fn wire_flow(self: &Rc<Self>) {
         for (button, action) in [
-            (&self.flow_toggle, "toggle"),
-            (&self.flow_cancel, "cancel"),
-            (&self.flow_copy, "copy-last"),
-            (&self.flow_show, "show"),
+            (&self.flow.toggle, "toggle"),
+            (&self.flow.cancel, "cancel"),
+            (&self.flow.copy, "copy-last"),
+            (&self.flow.show, "show"),
         ] {
             let shared = self.shared.clone();
             button.connect_clicked(move |_| {
@@ -754,14 +884,14 @@ impl View {
             });
         }
         let shared = self.shared.clone();
-        self.flow_switch.connect_state_set(move |_, active| {
+        self.flow.switch.connect_state_set(move |_, active| {
             if let Some(shared) = shared.upgrade() {
                 shared.set_flow_enabled(active);
             }
             glib::Propagation::Proceed
         });
         let shared = self.shared.clone();
-        self.flow_button.connect_clicked(move |_| {
+        self.capsule.button.connect_clicked(move |_| {
             if let Some(shared) = shared.upgrade() {
                 let recording = shared.flow.borrow().recording();
                 shared.flow_action(if recording { "toggle" } else { "show" });
@@ -776,38 +906,42 @@ impl View {
                 shared.flow_action("cancel");
             }
         });
-        self.flow_button.add_controller(click);
+        self.capsule.button.add_controller(click);
         let shared = self.shared.clone();
-        self.flow_meter.set_draw_func(move |_, cr, width, height| {
-            let Some(shared) = shared.upgrade() else {
-                return;
-            };
-            let levels = shared.flow_levels.borrow();
-            let count = (width as usize / 5).min(64);
-            cr.set_source_rgb(1.0, 1.0, 1.0);
-            cr.set_line_width(2.5);
-            cr.set_line_cap(cairo::LineCap::Round);
-            for i in 0..count {
-                let bar = 3.0 + 16.5 * levels[64 - count + i];
-                let x = (width as f64 - count as f64 * 5.0) / 2.0 + i as f64 * 5.0 + 2.5;
-                cr.move_to(x, (f64::from(height) - bar) / 2.0);
-                cr.line_to(x, (f64::from(height) + bar) / 2.0);
-            }
-            let _ = cr.stroke();
-        });
+        self.capsule
+            .meter
+            .set_draw_func(move |_, cr, width, height| {
+                let Some(shared) = shared.upgrade() else {
+                    return;
+                };
+                let levels = shared.flow_levels.borrow();
+                let count = (width as usize / 5).min(64);
+                cr.set_source_rgb(1.0, 1.0, 1.0);
+                cr.set_line_width(2.5);
+                cr.set_line_cap(cairo::LineCap::Round);
+                for i in 0..count {
+                    let bar = 3.0 + 16.5 * levels[64 - count + i];
+                    let x = (width as f64 - count as f64 * 5.0) / 2.0 + i as f64 * 5.0 + 2.5;
+                    cr.move_to(x, (f64::from(height) - bar) / 2.0);
+                    cr.line_to(x, (f64::from(height) + bar) / 2.0);
+                }
+                let _ = cr.stroke();
+            });
+    }
+    fn wire_timers(self: &Rc<Self>) {
         for (button, operation) in [
-            (&self.timer_button, 0),
-            (skip, 1),
-            (reset, 2),
-            (&self.watch_button, 3),
-            (watch_reset, 4),
+            (&self.timers.start, 0),
+            (&self.timers.skip, 1),
+            (&self.timers.reset, 2),
+            (&self.timers.watch_start, 3),
+            (&self.timers.watch_reset, 4),
         ] {
             let shared = self.shared.clone();
             button.connect_clicked(move |_| {
                 let Some(shared) = shared.upgrade() else {
                     return;
                 };
-                let now = glib::monotonic_time();
+                let now = crate::model::now();
                 match operation {
                     0 => {
                         let completed = shared.timer.borrow_mut().toggle(now);
@@ -821,7 +955,7 @@ impl View {
                 shared.sync_clocks();
             });
         }
-        for (ring, focus) in [(&self.ring, true), (&self.watch_ring, false)] {
+        for (ring, focus) in [(&self.timers.ring, true), (&self.timers.watch_ring, false)] {
             let shared = self.shared.clone();
             ring.set_draw_func(move |ring, cr, width, height| {
                 let Some(shared) = shared.upgrade() else {
@@ -831,7 +965,7 @@ impl View {
                 let fraction = if focus {
                     f64::from(timer.remaining) / f64::from(timer.duration())
                 } else {
-                    (shared.stopwatch.borrow().elapsed(glib::monotonic_time()) % 60_000_000) as f64
+                    (shared.stopwatch.borrow().elapsed(crate::model::now()) % 60_000_000) as f64
                         / 60_000_000.0
                 };
                 let color = ring.color();
@@ -863,16 +997,21 @@ impl View {
                 }
             });
         }
-        for (scale, brightness) in [(&self.volume.scale, false), (&self.brightness.scale, true)] {
+    }
+    fn wire_levels(self: &Rc<Self>) {
+        for (scale, brightness) in [
+            (&self.levels.volume.scale, false),
+            (&self.levels.brightness.scale, true),
+        ] {
             let weak = Rc::downgrade(self);
             scale.connect_value_changed(move |scale| {
                 let Some(this) = weak.upgrade() else {
                     return;
                 };
                 let level = if brightness {
-                    &this.brightness
+                    &this.levels.brightness
                 } else {
-                    &this.volume
+                    &this.levels.volume
                 };
                 level.value.set_text(&format!("{}%", scale.value() as i32));
                 if level.syncing.get() {
@@ -883,25 +1022,47 @@ impl View {
                 }
             });
         }
+    }
+    fn wire_layout(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
-        self.flow.connect_child_revealed_notify(move |_| {
-            if let Some(this) = weak.upgrade() {
-                this.retarget();
-                this.sync_geometry();
-            }
-        });
-        let weak = Rc::downgrade(self);
-        self.window
-            .settings()
-            .connect_gtk_enable_animations_notify(move |_| {
+        self.capsule
+            .revealer
+            .connect_child_revealed_notify(move |_| {
                 if let Some(this) = weak.upgrade() {
-                    this.refresh_media_wave();
                     this.retarget();
                     this.sync_geometry();
                 }
             });
+        let weak = Rc::downgrade(self);
+        let settings = self.window.settings();
+        let handler = settings.connect_gtk_enable_animations_notify(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.refresh_media_wave();
+                this.retarget();
+                this.sync_geometry();
+            }
+        });
+        *self.animations_handler.borrow_mut() = Some((settings, handler));
     }
     fn wire_shelf(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        self.shelf.controls.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.pin(true);
+            }
+        });
+        let shared = self.shared.clone();
+        self.shelf.clear.connect_clicked(move |_| {
+            if let Some(shared) = shared.upgrade() {
+                shared.clear_files();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.search.shelf_open.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.open_shelf();
+            }
+        });
         let target = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
         // An outbound drag over another notch view is still a drag from this shelf.
         target.connect_accept(|target, drop| {
@@ -915,7 +1076,7 @@ impl View {
             let Some(this) = weak.upgrade() else {
                 return gdk::DragAction::empty();
             };
-            this.shelf.add_css_class("drop-active");
+            this.shelf.panel.add_css_class("drop-active");
             this.window.set_keyboard_mode(KeyboardMode::None);
             this.open_shelf();
             gdk::DragAction::COPY
@@ -923,7 +1084,7 @@ impl View {
         let weak = Rc::downgrade(self);
         target.connect_leave(move |_| {
             if let Some(this) = weak.upgrade() {
-                this.shelf.remove_css_class("drop-active");
+                this.shelf.panel.remove_css_class("drop-active");
                 this.leave();
             }
         });
@@ -942,77 +1103,119 @@ impl View {
                 this.show_shelf_message("Drop a local file");
                 return false;
             }
-            let weak = Rc::downgrade(&this);
-            let shared = this.shared.clone();
-            let root = cache_dir();
-            let count = files.len();
-            glib::spawn_future_local(async move {
-                let result = gio::spawn_blocking(move || {
-                    paths
-                        .into_iter()
-                        .filter_map(|path| CachedFile::copy(&root, path).ok())
-                        .collect::<Vec<_>>()
-                })
-                .await
-                .unwrap_or_default();
-                let failed = result.len() != count;
-                if let Some(shared) = shared.upgrade() {
-                    shared.store_files(result);
-                }
-                if failed && let Some(this) = weak.upgrade() {
-                    this.show_shelf_message("Some files could not be stored");
-                }
-            });
+            this.store_paths(paths, files.len());
             true
         });
         // Attach to the window so the collapsed pill can receive a file drag.
         self.window.add_controller(target);
         let shared = self.shared.clone();
-        self.wire_file_drag(&self.shelf_all, move || {
+        self.wire_file_drag(&self.shelf.all, move || {
             shared
                 .upgrade()
                 .map_or_else(Vec::new, |shared| shared.shelf_files())
         });
     }
+    fn store_paths(self: &Rc<Self>, mut paths: Vec<PathBuf>, count: usize) {
+        let room = self
+            .shared
+            .upgrade()
+            .map_or(0, |shared| shared.shelf_room());
+        let full = paths.len() > room;
+        paths.truncate(room);
+        let weak = Rc::downgrade(self);
+        let shared = self.shared.clone();
+        let root = cache_dir();
+        glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(move || {
+                paths
+                    .into_iter()
+                    .filter_map(|path| CachedFile::copy(&root, path).ok())
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .unwrap_or_default();
+            let failed = result.len() != count;
+            let stored = shared
+                .upgrade()
+                .is_none_or(|shared| shared.store_files(result));
+            if let Some(this) = weak.upgrade() {
+                if full || !stored {
+                    this.show_shelf_message(&shelf_full());
+                } else if failed {
+                    this.show_shelf_message("Some files could not be stored");
+                }
+            }
+            trim_heap();
+        });
+    }
     fn paste_to_shelf(self: &Rc<Self>) {
+        if self
+            .shared
+            .upgrade()
+            .is_some_and(|shared| shared.shelf_room() == 0)
+        {
+            self.open_shelf();
+            self.show_shelf_message(&shelf_full());
+            return;
+        }
         let clipboard = self.window.clipboard();
         let weak = Rc::downgrade(self);
         let shared = self.shared.clone();
         let root = cache_dir();
         glib::spawn_future_local(async move {
-            let Ok(Some(texture)) = clipboard.read_texture_future().await else {
+            let (png, texture) = match read_image(&clipboard).await {
+                Some(data) if is_png(&data) => (Some(data), None),
+                Some(data) => {
+                    let texture = gio::spawn_blocking(move || {
+                        gdk::Texture::from_bytes(&glib::Bytes::from_owned(data)).ok()
+                    });
+                    (None, texture.await.ok().flatten())
+                }
+                None => (None, None),
+            };
+            if png.is_none() && texture.is_none() {
                 if let Some(this) = weak.upgrade()
                     && this.state.get() == State::Shelf
                 {
                     this.show_shelf_message("Copy a screenshot first");
                 }
                 return;
-            };
+            }
             if let Some(this) = weak.upgrade()
                 && this.state.get() != State::Hidden
             {
                 this.open_shelf();
             }
-            let result = gio::spawn_blocking(move || CachedFile::screenshot(&root, texture)).await;
+            let result = gio::spawn_blocking(move || {
+                let png = png
+                    .map(glib::Bytes::from_owned)
+                    .or_else(|| texture.map(|texture| texture.save_to_png_bytes()));
+                CachedFile::screenshot(&root, png.as_deref().unwrap_or_default())
+            })
+            .await;
             if let Ok(Ok(file)) = result {
-                if let Some(shared) = shared.upgrade() {
-                    shared.store_files(vec![file]);
+                if let Some(shared) = shared.upgrade()
+                    && !shared.store_files(vec![file])
+                    && let Some(this) = weak.upgrade()
+                {
+                    this.show_shelf_message(&shelf_full());
                 }
             } else if let Some(this) = weak.upgrade() {
                 this.show_shelf_message("Could not store screenshot");
             }
+            trim_heap();
         });
     }
     fn open_shelf(self: &Rc<Self>) {
         self.pinned.set(false);
         self.set_state(State::Shelf);
         if self.window.keyboard_mode() == KeyboardMode::Exclusive {
-            self.shelf.grab_focus();
+            self.shelf.panel.grab_focus();
         }
     }
     fn show_shelf_message(self: &Rc<Self>, text: &str) {
-        self.shelf_message.set_text(text);
-        self.shelf_message.set_visible(true);
+        self.shelf.message.set_text(text);
+        self.shelf.message.set_visible(true);
         self.retarget();
         self.sync_geometry();
     }
@@ -1057,25 +1260,26 @@ impl View {
         widget.set_cursor_from_name(Some("grab"));
         widget.add_controller(source);
     }
-    pub fn refresh_shelf(self: &Rc<Self>, files: &[Rc<CachedFile>]) {
+    pub(crate) fn refresh_shelf(self: &Rc<Self>, files: &[Rc<CachedFile>]) {
         if self.dragging_files.get() {
             self.shelf_dirty.set(true);
             return;
         }
-        self.shelf_message
+        self.shelf
+            .message
             .set_text("Drop files or paste a screenshot");
-        self.shelf_message.set_visible(files.is_empty());
+        self.shelf.message.set_visible(files.is_empty());
         set_button(
-            &self.shelf_all,
+            &self.shelf.all,
             "list-drag-handle-symbolic",
             &format!("Drag all {} files out of the shelf", files.len()),
         );
-        self.shelf_all.set_visible(files.len() > 1);
-        self.shelf_clear.set_visible(files.len() > 1);
-        self.shelf_scroll.set_visible(!files.is_empty());
-        self.shelf_open.set_visible(!files.is_empty());
-        while let Some(child) = self.shelf_items.first_child() {
-            self.shelf_items.remove(&child);
+        self.shelf.all.set_visible(files.len() > 1);
+        self.shelf.clear.set_visible(!files.is_empty());
+        self.shelf.scroll.set_visible(!files.is_empty());
+        self.search.shelf_open.set_visible(!files.is_empty());
+        while let Some(child) = self.shelf.items.first_child() {
+            self.shelf.items.remove(&child);
         }
         for file in files {
             let name = file.path().file_name().unwrap_or_default();
@@ -1094,22 +1298,27 @@ impl View {
                 item.append(&image);
             }
             if content_type.starts_with("image/") && file.thumbnail.get().is_none() {
-                let path = gio::File::for_path(file.path());
-                let file = Rc::downgrade(file);
-                let image = image.downgrade();
-                glib::spawn_future_local(async move {
-                    let preview = thumbnail(path).await.map(|texture| texture.upcast());
-                    let Some(file) = file.upgrade() else {
-                        return;
-                    };
-                    if let Some(preview) = file.thumbnail.get_or_init(|| preview)
-                        && let Some(image) = image.upgrade()
-                        && let Some(item) = image.parent().and_downcast::<gtk::Box>()
-                    {
-                        item.prepend(&shelf_preview(preview));
-                        item.remove(&image);
-                    }
-                });
+                let mut waiting = file.waiting.borrow_mut();
+                waiting.push(image.downgrade().into());
+                if waiting.len() == 1 {
+                    let path = gio::File::for_path(file.path());
+                    let file = Rc::downgrade(file);
+                    glib::spawn_future_local(async move {
+                        let preview = thumbnail(path).await.map(|texture| texture.upcast());
+                        let Some(file) = file.upgrade() else {
+                            return;
+                        };
+                        let waiting = file.waiting.take();
+                        if let Some(preview) = file.thumbnail.get_or_init(|| preview) {
+                            for image in waiting.iter().filter_map(|image| image.upgrade()) {
+                                if let Some(item) = image.parent().and_downcast::<gtk::Box>() {
+                                    item.prepend(&shelf_preview(preview));
+                                    item.remove(&image);
+                                }
+                            }
+                        }
+                    });
+                }
             }
             let text = label(&stem.to_string_lossy(), "");
             text.set_xalign(0.5);
@@ -1135,18 +1344,18 @@ impl View {
             tile.add_overlay(&remove);
             let file = file.clone();
             self.wire_file_drag(&item, move || vec![file.clone()]);
-            self.shelf_items.append(&tile);
+            self.shelf.items.append(&tile);
         }
         self.retarget();
         self.sync_geometry();
     }
-    pub fn show_message(self: &Rc<Self>, text: &str) {
+    pub(crate) fn show_message(self: &Rc<Self>, text: &str) {
         self.message.set_text(text);
         self.message.set_visible(!text.is_empty());
         self.retarget();
         self.sync_geometry();
     }
-    pub fn pin(self: &Rc<Self>, focus: bool) {
+    pub(crate) fn pin(self: &Rc<Self>, focus: bool) {
         self.pinned.set(!self.pinned.get());
         self.set_state(if self.pinned.get() {
             State::Open
@@ -1155,14 +1364,14 @@ impl View {
         });
         if self.pinned.get() && focus {
             self.window.set_keyboard_mode(KeyboardMode::Exclusive);
-            self.search.grab_focus();
+            self.search.entry.grab_focus();
         }
     }
-    pub fn collapse(self: &Rc<Self>) {
+    fn collapse(self: &Rc<Self>) {
         self.pinned.set(false);
         self.set_state(State::Hidden);
     }
-    pub fn set_state(self: &Rc<Self>, state: State) {
+    fn set_state(self: &Rc<Self>, state: State) {
         if let Some(source) = self.close_source.take() {
             source.remove();
         }
@@ -1170,22 +1379,36 @@ impl View {
             source.remove();
         }
         let was_hidden = self.state.replace(state) == State::Hidden;
-        self.shelf.set_visible(state == State::Shelf);
-        self.header.set_visible(state != State::Shelf);
+        self.window.set_margin(Edge::Top, top_margin(state));
+        self.shelf.panel.set_visible(state == State::Shelf);
+        self.header.button.set_visible(state != State::Shelf);
         self.body.set_visible(state == State::Open);
         self.body.set_child_visible(state == State::Open);
         self.header
+            .button
             .update_property(&[gtk::accessible::Property::Label(if state == State::Open {
                 "Close notch controls"
             } else {
                 "Open notch controls"
             })]);
         self.header
+            .button
             .update_state(&[gtk::accessible::State::Expanded(Some(state == State::Open))]);
+        if state == State::Hidden {
+            self.message.set_visible(false);
+            if !was_hidden {
+                self.settle_later();
+            }
+        } else {
+            if let Some(source) = self.settle_source.take() {
+                source.remove();
+            }
+            self.fit_window(false);
+        }
         if state == State::Open {
             self.refresh_levels();
         } else {
-            self.search.set_text("");
+            self.search.entry.set_text("");
             if state == State::Hidden {
                 self.update_keyboard();
             }
@@ -1235,7 +1458,7 @@ impl View {
         }
         if self.window.keyboard_mode() != KeyboardMode::Exclusive
             && !self.dragging_files.get()
-            && !self.shelf.has_css_class("drop-active")
+            && !self.shelf.panel.has_css_class("drop-active")
         {
             self.window.set_keyboard_mode(KeyboardMode::Exclusive);
             self.surface.grab_focus();
@@ -1244,8 +1467,8 @@ impl View {
     fn leave(self: &Rc<Self>) {
         if self.pinned.get()
             || self.dragging_files.get()
-            || self.shelf.has_css_class("drop-active")
-            || !self.search.text().is_empty()
+            || self.shelf.panel.has_css_class("drop-active")
+            || !self.search.entry.text().is_empty()
         {
             return;
         }
@@ -1269,10 +1492,93 @@ impl View {
             },
         ));
     }
-    fn retarget(&self) {
+    fn settle_later(self: &Rc<Self>) {
+        if let Some(source) = self.settle_source.take() {
+            source.remove();
+        }
+        let weak = Rc::downgrade(self);
+        *self.settle_source.borrow_mut() =
+            Some(glib::timeout_add_local_once(SETTLE_DELAY, move || {
+                let Some(this) = weak.upgrade() else {
+                    return;
+                };
+                this.settle_source.take();
+                if this.morph.animating()
+                    || this.capsule.revealer.reveals_child()
+                        != this.capsule.revealer.is_child_revealed()
+                {
+                    this.settle_later();
+                } else {
+                    this.fit_window(true);
+                    trim_heap();
+                }
+            }));
+    }
+    fn morph_top(&self) -> f64 {
+        self.morph
+            .compute_bounds(&self.window)
+            .map_or(0.0, |bounds| f64::from(bounds.y()))
+    }
+    fn fit_window(&self, settled: bool) {
+        let height = if settled {
+            let top = self
+                .capsule
+                .button
+                .measure(gtk::Orientation::Vertical, WIDTH)
+                .1
+                + self.morph_top().round() as i32
+                - self.capsule.revealer.height();
+            let header = self
+                .header
+                .button
+                .measure(gtk::Orientation::Vertical, WIDTH)
+                .1;
+            window_height(self.state.get(), settled, top, header)
+        } else {
+            FULL_HEIGHT
+        };
+        if self.window.default_height() != height {
+            self.window.set_size_request(WIDTH, height);
+            self.window.set_default_size(WIDTH, height);
+        }
+    }
+    fn retarget(self: &Rc<Self>) {
+        let (width, height, header) = self.target();
+        let room = self.window.height();
+        if self.window.is_mapped()
+            && room < FULL_HEIGHT
+            && self.morph_top() + height > f64::from(room)
+        {
+            self.wait_for_room();
+        } else {
+            self.morph.retarget(width, height, header);
+        }
+    }
+    fn wait_for_room(self: &Rc<Self>) {
+        if self.room_tick.borrow().is_some() {
+            return;
+        }
+        let start = glib::monotonic_time();
+        let weak = Rc::downgrade(self);
+        *self.room_tick.borrow_mut() = Some(self.window.add_tick_callback(move |window, clock| {
+            let Some(this) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            if window.height() < FULL_HEIGHT && clock.frame_time() - start < ROOM_TIMEOUT_US {
+                return glib::ControlFlow::Continue;
+            }
+            this.room_tick.take();
+            let (width, height, header) = this.target();
+            this.morph.retarget(width, height, header);
+            this.sync_geometry();
+            glib::ControlFlow::Break
+        }));
+    }
+    fn target(&self) -> (f64, f64, i32) {
         let header = self
             .header
-            .measure(gtk::Orientation::Vertical, 400)
+            .button
+            .measure(gtk::Orientation::Vertical, WIDTH)
             .1
             .max(9);
         let flow_visible = self
@@ -1284,16 +1590,16 @@ impl View {
                 if flow_visible {
                     (0.0, 0.0)
                 } else {
-                    (76.0, 8.0)
+                    PILL
                 }
             }
-            State::Peek => (400.0, f64::from(header)),
+            State::Peek => (f64::from(WIDTH), f64::from(header)),
             State::Shelf | State::Open => (
-                400.0,
-                f64::from(self.surface.measure(gtk::Orientation::Vertical, 400).1),
+                f64::from(WIDTH),
+                f64::from(self.surface.measure(gtk::Orientation::Vertical, WIDTH).1),
             ),
         };
-        self.morph.retarget(width, height, header);
+        (width, height, header)
     }
     fn sync_geometry(self: &Rc<Self>) {
         self.update_regions();
@@ -1311,8 +1617,9 @@ impl View {
             frames.set(frames.get() + 1);
             let settled = frames.get() >= 2
                 && !this.morph.animating()
-                && this.flow.reveals_child() == this.flow.is_child_revealed();
-            if settled || clock.frame_time() - start >= 200_000 {
+                && this.capsule.revealer.reveals_child()
+                    == this.capsule.revealer.is_child_revealed();
+            if settled || clock.frame_time() - start >= GEOMETRY_TIMEOUT_US {
                 this.geometry_tick.take();
                 glib::ControlFlow::Break
             } else {
@@ -1344,17 +1651,21 @@ impl View {
             if w > 1 && h > 1 {
                 if self.state.get() == State::Hidden {
                     // Pad the thin pill so it is easy to hit.
-                    let _ =
-                        input.union_rectangle(&cairo::RectangleInt::new(x - 28, y, w + 56, h + 12));
+                    let _ = input.union_rectangle(&cairo::RectangleInt::new(
+                        x - 28,
+                        y,
+                        w + 56,
+                        h + PILL_PAD,
+                    ));
                 } else {
-                    let _ = input.union(&rounded_region(x, y, w, h, 22));
+                    let _ = input.union(&rounded_region(x, y, w, h, RADIUS));
                 }
             }
         }
-        if (self.flow.reveals_child() || self.flow.is_child_revealed())
+        if (self.capsule.revealer.reveals_child() || self.capsule.revealer.is_child_revealed())
             && let (Some(button), Some(clip)) = (
-                self.flow_button.compute_bounds(&self.window),
-                self.flow.compute_bounds(&self.window),
+                self.capsule.button.compute_bounds(&self.window),
+                self.capsule.revealer.compute_bounds(&self.window),
             )
         {
             let region = rounded_region(
@@ -1374,19 +1685,19 @@ impl View {
         }
         input
     }
-    pub fn refresh_clocks(&self) {
+    pub(crate) fn refresh_clocks(&self) {
         let Some(shared) = self.shared.upgrade() else {
             return;
         };
         let timer = shared.timer.borrow();
         let watch = shared.stopwatch.borrow();
-        let elapsed = watch.elapsed(glib::monotonic_time());
+        let elapsed = watch.elapsed(crate::model::now());
         let countdown = format!("{:02}:{:02}", timer.remaining / 60, timer.remaining % 60);
-        self.countdown.set_text(&countdown);
-        self.phase.set_text(timer.phase());
+        self.timers.countdown.set_text(&countdown);
+        self.timers.phase.set_text(timer.phase());
         for widget in [
-            self.phase.upcast_ref::<gtk::Widget>(),
-            self.ring.upcast_ref(),
+            self.timers.phase.upcast_ref::<gtk::Widget>(),
+            self.timers.ring.upcast_ref(),
         ] {
             if timer.on_break {
                 widget.add_css_class("break");
@@ -1395,7 +1706,7 @@ impl View {
             }
         }
         set_button(
-            &self.timer_button,
+            &self.timers.start,
             if timer.running() {
                 "media-playback-pause-symbolic"
             } else {
@@ -1407,8 +1718,8 @@ impl View {
                 timer.phase().to_lowercase()
             ),
         );
-        self.watch.set_text(&stopwatch_text(elapsed));
-        self.watch_state.set_text(if watch.running {
+        self.timers.watch.set_text(&stopwatch_text(elapsed));
+        self.timers.watch_state.set_text(if watch.running {
             "Running"
         } else if elapsed > 0 {
             "Paused"
@@ -1416,7 +1727,7 @@ impl View {
             "Stopwatch"
         });
         set_button(
-            &self.watch_button,
+            &self.timers.watch_start,
             if watch.running {
                 "media-playback-pause-symbolic"
             } else {
@@ -1430,67 +1741,73 @@ impl View {
         );
         let focus = timer.running() || timer.on_break || timer.remaining != 1500;
         let watch_text = stopwatch_text(elapsed);
-        self.compact
+        self.header
+            .compact
             .set_text(if focus { &countdown } else { &watch_text });
-        self.compact.set_visible(focus || elapsed > 0);
-        self.ring.queue_draw();
-        self.watch_ring.queue_draw();
+        self.header.compact.set_visible(focus || elapsed > 0);
+        self.timers.ring.queue_draw();
+        self.timers.watch_ring.queue_draw();
     }
-    pub fn refresh_weather(self: &Rc<Self>) {
+    pub(crate) fn refresh_weather(self: &Rc<Self>) {
         let Some(shared) = self.shared.upgrade() else {
             return;
         };
         if let Some(weather) = shared.weather.borrow().as_ref() {
-            self.weather_icon.set_icon_name(Some(weather.icon()));
-            self.forecast_icon.set_icon_name(Some(weather.icon()));
-            self.weather_temp.set_text(&weather.temperature);
-            self.forecast_temp.set_text(&weather.temperature);
-            self.forecast_condition.set_text(&weather.condition);
-            self.forecast_detail.set_text(&weather.detail);
-            self.forecast_place.set_text(&weather.place);
+            self.header.weather_icon.set_icon_name(Some(weather.icon()));
+            self.weather.icon.set_icon_name(Some(weather.icon()));
+            self.header.weather_temp.set_text(&weather.temperature);
+            self.weather.temp.set_text(&weather.temperature);
+            self.weather.condition.set_text(&weather.condition);
+            self.weather.detail.set_text(&weather.detail);
+            self.weather.place.set_text(&weather.place);
         } else if shared.weather_loaded.get() {
-            self.weather_icon
+            self.header
+                .weather_icon
                 .set_icon_name(Some("weather-overcast-symbolic"));
-            self.forecast_icon
+            self.weather
+                .icon
                 .set_icon_name(Some("weather-overcast-symbolic"));
-            self.weather_temp.set_text("--");
-            self.forecast_temp.set_text("--");
-            self.forecast_condition.set_text("Weather unavailable");
-            self.forecast_detail.set_text("Retrying in 30 minutes");
-            self.forecast_place.set_text("");
+            self.header.weather_temp.set_text("--");
+            self.weather.temp.set_text("--");
+            self.weather.condition.set_text("Weather unavailable");
+            self.weather.detail.set_text(&format!(
+                "Retrying in {} minutes",
+                crate::controller::WEATHER_RETRY / 60
+            ));
+            self.weather.place.set_text("");
         }
         self.retarget();
         self.sync_geometry();
     }
-    pub fn refresh_media(self: &Rc<Self>, media: &Media) {
-        self.title.set_text(if media.title.is_empty() {
+    pub(crate) fn refresh_media(self: &Rc<Self>, media: &Media) {
+        self.media.title.set_text(if media.title.is_empty() {
             "Nothing playing"
         } else {
             &media.title
         });
-        self.artist.set_text(if !media.artist.is_empty() {
+        self.media.artist.set_text(if !media.artist.is_empty() {
             &media.artist
         } else if !media.name.is_empty() {
             &media.name
         } else {
             "Start a song or video in your media player"
         });
-        self.summary.set_text(if media.active() {
+        self.header.summary.set_text(if media.active() {
             &media.title
         } else {
             "No media playing"
         });
         if media.active() {
-            self.summary.remove_css_class("muted");
+            self.header.summary.remove_css_class("muted");
         } else {
-            self.summary.add_css_class("muted");
+            self.header.summary.add_css_class("muted");
         }
-        self.media_card.set_visible(media.active());
-        self.media_icon.set_visible(!media.playing);
-        self.header_wave.set_visible(media.playing);
-        self.card_wave.set_visible(media.playing);
+        self.media.card.set_visible(media.active());
+        self.header.media_icon.set_visible(!media.playing);
+        self.header.wave.set_visible(media.playing);
+        self.media.wave.set_visible(media.playing);
         set_button(
-            &self.play,
+            &self.media.play,
             if media.playing {
                 "media-playback-pause-symbolic"
             } else {
@@ -1498,9 +1815,9 @@ impl View {
             },
             if media.playing { "Pause" } else { "Play" },
         );
-        self.previous.set_sensitive(media.can_previous);
-        self.next.set_sensitive(media.can_next);
-        self.play.set_sensitive(if media.playing {
+        self.media.previous.set_sensitive(media.can_previous);
+        self.media.next.set_sensitive(media.can_next);
+        self.media.play.set_sensitive(if media.playing {
             media.can_pause
         } else {
             media.can_play
@@ -1510,44 +1827,50 @@ impl View {
         self.sync_geometry();
     }
     fn refresh_media_wave(self: &Rc<Self>) {
-        let animate = self.state.get() != State::Hidden
-            && self.header_wave.is_visible()
+        let animate = matches!(self.state.get(), State::Peek | State::Open)
+            && self.header.wave.is_visible()
             && self.window.settings().is_gtk_enable_animations();
         if !animate {
             if let Some(tick) = self.wave_tick.take() {
                 tick.remove();
             }
-            self.header_wave.queue_draw();
-            self.card_wave.queue_draw();
+            self.header.wave.queue_draw();
+            self.media.wave.queue_draw();
             return;
         }
         if self.wave_tick.borrow().is_some() {
             return;
         }
         let weak = Rc::downgrade(self);
-        *self.wave_tick.borrow_mut() = Some(self.header_wave.add_tick_callback(move |_, _| {
+        *self.wave_tick.borrow_mut() = Some(self.header.wave.add_tick_callback(move |_, _| {
             if let Some(this) = weak.upgrade() {
-                this.header_wave.queue_draw();
-                this.card_wave.queue_draw();
+                this.header.wave.queue_draw();
+                this.media.wave.queue_draw();
                 glib::ControlFlow::Continue
             } else {
                 glib::ControlFlow::Break
             }
         }));
     }
-    pub fn refresh_flow(self: &Rc<Self>) {
+    pub(crate) fn refresh_flow_level(&self, visible: bool) {
+        self.capsule.meter.queue_draw();
+        if visible {
+            self.window.set_keyboard_mode(KeyboardMode::None);
+        }
+    }
+    pub(crate) fn refresh_flow(self: &Rc<Self>) {
         let Some(shared) = self.shared.upgrade() else {
             return;
         };
         let state = shared.flow.borrow();
         let available = shared.flow_actions.borrow().is_some() || flow_desktop().is_some();
-        self.flow_card.set_visible(available);
-        let was_visible = self.flow.reveals_child();
+        self.flow.card.set_visible(available);
+        let was_visible = self.capsule.revealer.reveals_child();
         let visible = state.visible;
-        self.flow.set_reveal_child(visible);
-        self.flow_meter.set_visible(state.recording());
-        self.flow_meter.queue_draw();
-        self.flow_label.set_visible(!state.recording());
+        self.capsule.revealer.set_reveal_child(visible);
+        self.capsule.meter.set_visible(state.recording());
+        self.capsule.meter.queue_draw();
+        self.capsule.caption.set_visible(!state.recording());
         let caption = match state.state.as_str() {
             "error" => "Needs attention",
             "done" => &state.message,
@@ -1555,21 +1878,22 @@ impl View {
             "delivering" => "Copying",
             _ => "Transcribing",
         };
-        self.flow_label.set_text(caption);
+        self.capsule.caption.set_text(caption);
         let enabled = shared.flow_enabled.get();
-        self.flow_switch.set_active(enabled);
+        self.flow.switch.set_active(enabled);
         for button in [
-            &self.flow_toggle,
-            &self.flow_cancel,
-            &self.flow_copy,
-            &self.flow_show,
+            &self.flow.toggle,
+            &self.flow.cancel,
+            &self.flow.copy,
+            &self.flow.show,
         ] {
             button.set_visible(enabled);
         }
-        self.flow_status
+        self.flow
+            .status
             .set_text(if enabled { &state.message } else { "Off" });
         set_button(
-            &self.flow_toggle,
+            &self.flow.toggle,
             if state.recording() {
                 "media-playback-stop-symbolic"
             } else {
@@ -1582,9 +1906,9 @@ impl View {
             },
         );
         let idle = matches!(state.state.as_str(), "idle" | "done" | "error");
-        self.flow_toggle.set_sensitive(idle || state.recording());
-        self.flow_cancel.set_sensitive(!idle);
-        self.flow_copy.set_sensitive(
+        self.flow.toggle.set_sensitive(idle || state.recording());
+        self.flow.cancel.set_sensitive(!idle);
+        self.flow.copy.set_sensitive(
             shared
                 .flow_actions
                 .borrow()
@@ -1596,8 +1920,9 @@ impl View {
         } else {
             &state.message
         };
-        self.flow_button.set_tooltip_text(Some(tip));
-        self.flow_button
+        self.capsule.button.set_tooltip_text(Some(tip));
+        self.capsule
+            .button
             .update_property(&[gtk::accessible::Property::Label(tip)]);
         drop(state);
         if visible || was_visible {
@@ -1630,13 +1955,13 @@ impl View {
         }
         match crate::services::read_backlight(std::path::Path::new("/sys/class/backlight")) {
             Ok(device) => {
-                self.brightness.sync(device.percent);
-                *self.brightness.device.borrow_mut() = Some(device);
+                self.levels.brightness.sync(device.percent);
+                *self.levels.brightness.device.borrow_mut() = Some(device);
             }
-            Err(_) => self.brightness.row.set_visible(false),
+            Err(_) => self.levels.brightness.row.set_visible(false),
         }
     }
-    fn volume_read_done(self: &Rc<Self>, revision: u64, result: Option<f64>) {
+    fn volume_read_done(self: &Rc<Self>, revision: u64, result: Option<(f64, bool)>) {
         let Some(shared) = self.shared.upgrade() else {
             return;
         };
@@ -1646,28 +1971,35 @@ impl View {
             return;
         }
         match result {
-            Some(value) => self.volume.sync(value),
-            None => self.volume.row.set_visible(false),
+            Some((value, muted)) => {
+                self.levels.volume.sync(value);
+                self.levels.volume.icon.set_icon_name(Some(if muted {
+                    "audio-volume-muted-symbolic"
+                } else {
+                    "audio-volume-high-symbolic"
+                }));
+            }
+            None => self.levels.volume.row.set_visible(false),
         }
         self.retarget();
         self.sync_geometry();
     }
-    pub fn sync_level(self: &Rc<Self>, brightness: bool, value: f64) {
+    pub(crate) fn sync_level(self: &Rc<Self>, brightness: bool, value: f64) {
         if brightness {
-            self.brightness.sync(value);
+            self.levels.brightness.sync(value);
         } else {
-            self.volume.sync(value);
+            self.levels.volume.sync(value);
         }
         self.retarget();
         self.sync_geometry();
     }
     fn search_changed(self: &Rc<Self>) {
-        while let Some(child) = self.results.first_child() {
-            self.results.remove(&child);
+        while let Some(child) = self.search.results.first_child() {
+            self.search.results.remove(&child);
         }
         self.search_apps.borrow_mut().clear();
-        let query = self.search.text();
-        self.results.set_visible(!query.is_empty());
+        let query = self.search.entry.text();
+        self.search.results.set_visible(!query.is_empty());
         if !query.is_empty() {
             for group in gio_unix::DesktopAppInfo::search(&query) {
                 for id in group {
@@ -1689,8 +2021,9 @@ impl View {
                 format!("Search the web for “{query}”")
             };
             self.add_result(None, &web, None);
-            self.results
-                .select_row(self.results.row_at_index(0).as_ref());
+            self.search
+                .results
+                .select_row(self.search.results.row_at_index(0).as_ref());
         }
         self.retarget();
         self.sync_geometry();
@@ -1705,7 +2038,7 @@ impl View {
         text.set_hexpand(true);
         row.append(&image);
         row.append(&text);
-        self.results.append(&row);
+        self.search.results.append(&row);
         self.search_apps.borrow_mut().push(app);
     }
     fn launch_row(self: &Rc<Self>, row: &gtk::ListBoxRow) {
@@ -1717,12 +2050,14 @@ impl View {
             .flatten();
         let context = gtk::prelude::WidgetExt::display(&self.window).app_launch_context();
         if let Some(app) = app {
+            let launches = hype_desktop::scope::track(context.upcast_ref());
             match app.launch(&[], Some(&context)) {
                 Ok(()) => self.collapse(),
                 Err(error) => self.show_message(&error.to_string()),
             }
+            glib::spawn_future_local(launches.adopt());
         } else {
-            let query = self.search.text();
+            let query = self.search.entry.text();
             let uri = if query.starts_with("https://") || query.starts_with("http://") {
                 query.to_string()
             } else {
@@ -1733,6 +2068,7 @@ impl View {
             };
             let weak = Rc::downgrade(self);
             glib::spawn_future_local(async move {
+                let launches = hype_desktop::scope::track(context.upcast_ref());
                 let result =
                     gio::AppInfo::launch_default_for_uri_future(&uri, Some(&context)).await;
                 if let Some(this) = weak.upgrade() {
@@ -1741,13 +2077,63 @@ impl View {
                         Err(error) => this.show_message(&error.to_string()),
                     }
                 }
+                launches.adopt().await;
             });
         }
     }
 }
-pub fn flow_desktop() -> Option<gio_unix::DesktopAppInfo> {
+async fn read_image(clipboard: &gdk::Clipboard) -> Option<Vec<u8>> {
+    let formats = gdk::ContentFormats::new(&["image/png"]).union(
+        &gdk::ContentFormats::for_type(gdk::Texture::static_type()).union_deserialize_mime_types(),
+    );
+    let types = formats.mime_types();
+    let types: Vec<_> = types.iter().map(|mime| mime.as_str()).collect();
+    let (stream, _) = clipboard
+        .read_future(&types, glib::Priority::DEFAULT)
+        .await
+        .ok()?;
+    read_limited(stream, PASTE_LIMIT, PASTE_TIMEOUT).await
+}
+async fn read_limited(
+    stream: gio::InputStream,
+    limit: usize,
+    timeout: Duration,
+) -> Option<Vec<u8>> {
+    let read = async move {
+        let mut data = Vec::new();
+        loop {
+            let chunk = stream
+                .read_bytes_future(1 << 16, glib::Priority::DEFAULT)
+                .await
+                .ok()?;
+            if chunk.is_empty() {
+                return Some(data);
+            }
+            if data.len() + chunk.len() > limit {
+                return None;
+            }
+            data.extend_from_slice(&chunk);
+        }
+    };
+    glib::future_with_timeout(timeout, read)
+        .await
+        .ok()
+        .flatten()
+}
+fn shelf_full() -> String {
+    format!("The shelf holds up to {MAX_ITEMS} files")
+}
+fn trim_heap() {
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+pub(crate) fn top_margin(state: State) -> i32 {
+    if state == State::Hidden { 47 } else { 48 }
+}
+pub(crate) fn flow_desktop() -> Option<gio_unix::DesktopAppInfo> {
     gio_unix::DesktopAppInfo::new("dev.hype.Flow.desktop")
-        .or_else(|| gio_unix::DesktopAppInfo::new("hype-flow.desktop"))
 }
 impl Drop for View {
     fn drop(&mut self) {
@@ -1757,11 +2143,20 @@ impl Drop for View {
         if let Some(source) = self.open_source.take() {
             source.remove();
         }
+        if let Some(source) = self.settle_source.take() {
+            source.remove();
+        }
         if let Some(tick) = self.geometry_tick.take() {
+            tick.remove();
+        }
+        if let Some(tick) = self.room_tick.take() {
             tick.remove();
         }
         if let Some(tick) = self.wave_tick.take() {
             tick.remove();
+        }
+        if let Some((settings, handler)) = self.animations_handler.take() {
+            settings.disconnect(handler);
         }
     }
 }

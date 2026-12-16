@@ -1,20 +1,13 @@
-#[path = "../../native/src/backlight.rs"]
-mod backlight;
 mod controller;
 mod model;
 mod morph;
-#[path = "../../native/src/mpris.rs"]
-mod mpris;
-#[allow(dead_code)]
-#[path = "../../native/src/pulse.rs"]
-mod pulse;
 mod services;
 mod shelf;
 mod surface;
 mod ui;
 
 use gtk::{gio, glib, prelude::*};
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, ffi::OsString, rc::Rc};
 
 fn load_style() -> Result<(), String> {
     let provider: gtk::CssProvider = glib::Object::new();
@@ -38,20 +31,31 @@ fn load_style() -> Result<(), String> {
     }
     Ok(())
 }
-fn main() -> glib::ExitCode {
-    let args: Vec<String> = std::env::args().collect();
-    if args.len() > 2
-        || args
+fn arguments(args: impl Iterator<Item = OsString>) -> Option<Vec<String>> {
+    let args: Vec<String> = args
+        .map(|arg| arg.into_string().ok())
+        .collect::<Option<_>>()?;
+    (args.len() <= 2
+        && args
             .get(1)
-            .is_some_and(|arg| !["--check", "--toggle", "--quit"].contains(&arg.as_str()))
-    {
+            .is_none_or(|arg| ["--check", "--toggle", "--quit"].contains(&arg.as_str())))
+    .then_some(args)
+}
+fn main() -> glib::ExitCode {
+    // Not MALLOC_ARENA_MAX or GLIBC_TUNABLES: apps launched from the notch would inherit them.
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024);
+    }
+    let Some(args) = arguments(std::env::args_os()) else {
         eprintln!("Usage: hype-notch [--toggle|--quit|--check]");
         return glib::ExitCode::from(2);
-    }
+    };
     if args.get(1).is_some_and(|arg| arg == "--check") {
         return match load_style() {
             Ok(()) => {
-                println!("Rust GTK4, layer-shell and embedded style ready");
+                println!("GTK4 and layer-shell libraries loaded; embedded style OK");
                 glib::ExitCode::SUCCESS
             }
             Err(error) => {
@@ -60,18 +64,25 @@ fn main() -> glib::ExitCode {
             }
         };
     }
-    if gtk::init().is_err() || !gtk4_layer_shell::is_supported() {
-        eprintln!("Niri Notch requires a Wayland session with layer-shell support.");
-        return glib::ExitCode::FAILURE;
-    }
-    if let Err(error) = load_style() {
-        eprintln!("Notch style: {error}");
-        return glib::ExitCode::FAILURE;
-    }
     let app = gtk::Application::new(
         Some("dev.hype_niri.Notch"),
         gio::ApplicationFlags::HANDLES_COMMAND_LINE,
     );
+    // Exit here: GApplication would still emit command-line.
+    app.connect_startup(|_| {
+        if !gtk4_layer_shell::is_supported() {
+            eprintln!("Niri Notch requires a Wayland session with layer-shell support.");
+            std::process::exit(1);
+        }
+        if let Err(error) = load_style() {
+            eprintln!("Notch style: {error}");
+            std::process::exit(1);
+        }
+        glib::spawn_future_local(hype_desktop::scope::adopt_self(
+            "notch",
+            hype_desktop::scope::Slice::Session,
+        ));
+    });
     let state: Rc<RefCell<Option<Rc<controller::Controller>>>> = Rc::new(RefCell::new(None));
     let active = state.clone();
     app.connect_activate(move |app| {
@@ -99,25 +110,50 @@ fn main() -> glib::ExitCode {
             _ => glib::ExitCode::from(2),
         }
     });
+    let signals = quit_on_signals(&app, state.clone());
     app.connect_shutdown(move |_| {
         state.take();
     });
-    let weak = app.downgrade();
-    let term = glib_unix::unix_signal_add_local(15, move || {
-        if let Some(app) = weak.upgrade() {
-            app.quit();
-        }
-        glib::ControlFlow::Continue
-    });
-    let weak = app.downgrade();
-    let interrupt = glib_unix::unix_signal_add_local(2, move || {
-        if let Some(app) = weak.upgrade() {
-            app.quit();
-        }
-        glib::ControlFlow::Continue
-    });
     let result = app.run_with_args(&args);
-    term.remove();
-    interrupt.remove();
+    for signal in signals {
+        signal.remove();
+    }
     result
+}
+fn quit_on_signals(
+    app: &gtk::Application,
+    state: Rc<RefCell<Option<Rc<controller::Controller>>>>,
+) -> [glib::SourceId; 3] {
+    [libc::SIGTERM, libc::SIGINT, libc::SIGUSR1].map(|signal| {
+        let app = app.downgrade();
+        let state = state.clone();
+        glib_unix::unix_signal_add_local(signal, move || {
+            if signal == libc::SIGUSR1
+                && let Some(controller) = state.borrow().as_ref()
+            {
+                controller.keep_state();
+            }
+            if let Some(app) = app.upgrade() {
+                app.quit();
+            }
+            glib::ControlFlow::Continue
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::ffi::OsStringExt;
+
+    #[test]
+    fn arguments_accept_one_known_flag_and_reject_invalid_text() {
+        let parse =
+            |args: &[&[u8]]| arguments(args.iter().map(|arg| OsString::from_vec(arg.to_vec())));
+        assert_eq!(parse(&[b"hype-notch"]), Some(vec!["hype-notch".into()]));
+        assert!(parse(&[b"hype-notch", b"--toggle"]).is_some());
+        assert!(parse(&[b"hype-notch", b"--open"]).is_none());
+        assert!(parse(&[b"hype-notch", b"--quit", b"--check"]).is_none());
+        assert!(parse(&[b"hype-notch", b"--\xff"]).is_none());
+    }
 }

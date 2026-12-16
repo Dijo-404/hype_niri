@@ -1,17 +1,19 @@
-use crate::{Installer, Result, error, terminal_color};
+use crate::{
+    Installer, NvidiaNotice, Result,
+    config::{TRAY_ICONS, path_arg},
+    effective_uid, error, terminal_color,
+};
 use std::os::unix::fs::DirBuilderExt;
 use std::{
     fs,
     io::{self, IsTerminal},
-    os::unix::{
-        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
-        io::AsRawFd,
-    },
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     time::Duration,
 };
 
 pub const CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
+const MIRROR_MARKER: &str = "# Ranked by Hype Niri\n";
 
 pub type Phase = fn(&mut Installer) -> Result<()>;
 pub const PACKAGE_PHASES: &[(&str, Phase)] = &[
@@ -26,8 +28,10 @@ pub const PHASES: &[(&str, Phase)] = &[
     PACKAGE_PHASES[0],
     PACKAGE_PHASES[1],
     ("Install packages", Installer::install_packages),
+    ("Set up NVIDIA driver", Installer::setup_nvidia),
     ("Back up your configs", Installer::backup_configs),
     ("Copy desktop configs", Installer::copy_configs),
+    ("Set up user folders", Installer::setup_user_dirs),
     ("Set up LazyVim", Installer::setup_lazyvim),
     ("Set up Zsh", Installer::setup_shell),
     ("Apply GTK theme", Installer::setup_gtk),
@@ -39,6 +43,15 @@ pub const PHASES: &[(&str, Phase)] = &[
     ("Set up Stealth routing", Installer::setup_stealth),
     ("Check the install", Installer::validate),
 ];
+
+pub fn completion_hint(nvidia: Option<&NvidiaNotice>) -> String {
+    let reboot = "Reboot when ready, then select niri-session.";
+    match nvidia {
+        None => reboot.to_owned(),
+        Some(notice) if notice.reboot_unsafe => notice.message.clone(),
+        Some(notice) => format!("{}\n{reboot}", notice.message),
+    }
+}
 
 fn heading(title: &str, phase: Option<(usize, usize)>) {
     let (accent, reset) = if terminal_color(io::stdout().is_terminal()) {
@@ -59,11 +72,12 @@ pub struct InstallLock {
 impl InstallLock {
     pub fn acquire(directory: &Path) -> Result<Self> {
         let meta = fs::symlink_metadata(directory)?;
-        if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } {
+        if !meta.is_dir() || meta.uid() != effective_uid() {
             return Err(error(
                 "Installer runtime directory is not an owned real directory",
             ));
         }
+        let path = directory.join("hype-niri-install.lock");
         let file = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -71,12 +85,16 @@ impl InstallLock {
             .write(true)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(directory.join("hype-niri-install.lock"))?;
+            .open(&path)?;
         let meta = file.metadata()?;
-        if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } {
+        if !meta.is_file() || meta.uid() != effective_uid() {
             return Err(error("Installer lock is not an owned regular file"));
         }
-        Self::lock(file, "Another Hype Niri installation is already running")
+        Self::lock(
+            file,
+            &path,
+            "Another Hype Niri installation is already running",
+        )
     }
 
     pub(crate) fn lock_source(directory: &Path) -> Result<Self> {
@@ -86,19 +104,23 @@ impl InstallLock {
             .open(directory)?;
         Self::lock(
             file,
+            directory,
             "Another Hype Niri operation is using the downloaded checkout",
         )
     }
 
-    fn lock(file: fs::File, busy: &str) -> Result<Self> {
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(error(busy));
+    fn lock(file: fs::File, path: &Path, busy: &str) -> Result<Self> {
+        match file.try_lock() {
+            Ok(()) => Ok(Self { _file: file }),
+            Err(fs::TryLockError::WouldBlock) => Err(error(busy)),
+            Err(fs::TryLockError::Error(cause)) => {
+                Err(error(format!("Could not lock {}: {cause}", path.display())))
+            }
         }
-        Ok(Self { _file: file })
     }
 }
 pub fn runtime_directory() -> Result<PathBuf> {
-    let uid = unsafe { libc::geteuid() };
+    let uid = effective_uid();
     let hint = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(format!("/run/user/{uid}")));
@@ -159,7 +181,6 @@ impl Installer {
             "system/systemd/user/hype-auto-power-profile.service",
             "system/systemd/user/hype-sleep-watch.service",
             "system/systemd/user/hype-clipboard-watch.service",
-            "system/systemd/user@.service.d/60-hype-niri-oomd.conf",
             "config/wireplumber/wireplumber.conf.d/60-hype-niri-audio.conf",
             "system/polkit/49-udisks2.rules",
             "system/polkit/50-network-manager.rules",
@@ -167,70 +188,66 @@ impl Installer {
             "crates/notch/Cargo.toml",
             "crates/notch/style.css",
             "crates/installer/Cargo.toml",
-        ] {
+        ]
+        .into_iter()
+        .chain(
+            crate::system::OOM_FILES
+                .iter()
+                .chain(crate::system::MEMORY_FILES)
+                .chain(&crate::nvidia::FILES)
+                .chain(&[crate::system::LID_POLICY, crate::system::WARP_LOG_FILTER])
+                .map(|(source, _)| *source),
+        ) {
             fs::File::open(self.source.join(file))
                 .map_err(|e| error(format!("Required source file {file}: {e}")))?;
         }
-        for icon in [
-            "blueman-tray",
-            "blueman-disabled",
-            "blueman-active",
-            "nm-signal-00",
-            "nm-signal-25",
-            "nm-signal-50",
-            "nm-signal-75",
-            "nm-signal-100",
-            "nm-no-connection",
-        ] {
+        for icon in TRAY_ICONS {
             let asset = format!("config/waybar/icons/16x16/panel/{icon}.svg");
             fs::File::open(self.source.join(&asset))
                 .map_err(|cause| error(format!("Required source asset {asset}: {cause}")))?;
         }
-        if self.runner.available("curl") {
-            if !self
-                .output(
-                    "curl",
-                    &[
-                        "--connect-timeout",
-                        "5",
-                        "--max-time",
-                        "15",
-                        "-fsS",
-                        "https://archlinux.org",
-                    ],
-                )?
-                .success()
-            {
-                return Err(error("Network preflight failed"));
-            }
-        } else if self.runner.available("wget") {
-            if !self
-                .output(
-                    "wget",
-                    &["--timeout=5", "--spider", "-q", "https://archlinux.org"],
-                )?
-                .success()
-            {
-                return Err(error("Network preflight failed"));
-            }
-        } else {
+        if !self
+            .output(
+                "curl",
+                &[
+                    "--connect-timeout",
+                    "5",
+                    "--max-time",
+                    "15",
+                    "-fsS",
+                    "-o",
+                    "/dev/null",
+                    "https://archlinux.org",
+                ],
+            )
+            .is_ok_and(|reply| reply.success())
+        {
             self.warn(format_args!(
-                "Network preflight unavailable; package operations will report network failures"
+                "Could not reach archlinux.org. A mirror refresh may fail; package downloads use your mirrors."
             ));
         }
         Ok(())
     }
     pub fn refresh_mirrors(&mut self) -> Result<()> {
-        if !self.confirm("Refresh Arch mirrors before installing packages?")? {
+        const MIRROR_BACKUP: &str = "/etc/pacman.d/mirrorlist.hype-niri.bak";
+        const MIRROR_REFRESH_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+        let destination = self.system("/etc/pacman.d/mirrorlist");
+        let fresh = fs::read_to_string(&destination).is_ok_and(|mirrors| {
+            mirrors.starts_with(MIRROR_MARKER)
+                || mirrors.contains("Arch Linux mirrorlist generated by Reflector")
+        }) && fs::metadata(&destination)
+            .and_then(|mirrors| mirrors.modified())
+            .is_ok_and(|ranked| ranked.elapsed().is_ok_and(|age| age < MIRROR_REFRESH_AGE));
+        let keep = if fresh {
+            self.confirm("Keep the Arch mirrors ranked in the last 7 days?")?
+        } else {
+            !self.confirm("Refresh Arch mirrors before installing packages?")?
+        };
+        if keep {
             return Ok(());
         }
-        let destination = self.system("/etc/pacman.d/mirrorlist");
-        if destination.exists() {
-            self.write_system(
-                "/etc/pacman.d/mirrorlist.hype-niri.bak",
-                &fs::read(&destination)?,
-                0o644,
-            )?;
+        if destination.exists() && !self.system(MIRROR_BACKUP).exists() {
+            self.write_system(MIRROR_BACKUP, &fs::read(&destination)?, 0o644)?;
         }
         let stage = tempfile::NamedTempFile::new()?;
         let mut content = String::new();
@@ -246,10 +263,7 @@ impl Installer {
                         "--sort",
                         "rate",
                         "--save",
-                        stage
-                            .path()
-                            .to_str()
-                            .ok_or_else(|| error("Invalid temporary mirror path"))?,
+                        path_arg(stage.path())?,
                     ],
                 )
                 .is_ok()
@@ -264,27 +278,20 @@ impl Installer {
         }
         if content.is_empty() {
             let url = "https://archlinux.org/mirrorlist/?country=all&protocol=https&ip_version=4&use_mirror_status=on";
-            let reply = if self.runner.available("curl") {
-                self.output(
-                    "curl",
-                    &["--connect-timeout", "10", "--max-time", "60", "-fsSL", url],
-                )?
-            } else {
-                self.output("wget", &["--timeout=10", "-qO-", url])?
-            };
-            if !reply.success() {
-                return Err(error(
-                    "Mirror download failed; existing mirrorlist retained",
-                ));
-            }
-            if !reply
-                .stdout
-                .lines()
-                .any(|line| line.starts_with("#Server = https://"))
+            let reply = self.output(
+                "curl",
+                &["--connect-timeout", "10", "--max-time", "60", "-fsSL", url],
+            )?;
+            if !reply.success()
+                || !reply
+                    .stdout
+                    .lines()
+                    .any(|line| line.starts_with("#Server = https://"))
             {
-                return Err(error(
-                    "Downloaded mirrorlist contains no HTTPS servers; existing mirrors retained",
+                self.warn(format_args!(
+                    "Could not download a new mirrorlist; existing mirrors retained"
                 ));
+                return Ok(());
             }
             content = reply
                 .stdout
@@ -298,7 +305,11 @@ impl Installer {
                 .join("\n");
             content.push('\n');
         }
-        self.write_system("/etc/pacman.d/mirrorlist", content.as_bytes(), 0o644)
+        self.write_system(
+            "/etc/pacman.d/mirrorlist",
+            format!("{MIRROR_MARKER}{content}").as_bytes(),
+            0o644,
+        )
     }
     fn update_system_packages(&mut self) -> Result<()> {
         if !self.runner.available("pacman") {
@@ -337,7 +348,7 @@ impl Installer {
         Ok(())
     }
     pub fn run_all(&mut self) -> Result<()> {
-        self.run_plain("Installation", false)
+        self.run_plain("Installation")
     }
 
     pub fn run_phase(&mut self, name: &str) -> Result<()> {
@@ -363,16 +374,17 @@ impl Installer {
             "firewall" => self.setup_firewall(),
             "warp" => self.setup_cloudflare(),
             "stealth" => self.setup_stealth(),
+            "nvidia" => self.setup_nvidia(),
             "validate" => self.validate(),
             _ => Err(error(format!("Unknown phase: {name}"))),
         }
     }
 
     pub fn run_plain_update(&mut self) -> Result<()> {
-        self.run_plain("Update", true)
+        self.run_plain("Update")
     }
 
-    fn run_plain(&mut self, operation: &str, refresh_cli: bool) -> Result<()> {
+    fn run_plain(&mut self, operation: &str) -> Result<()> {
         heading("Hype Niri · Arch Linux desktop setup", None);
         println!("  Upgrade Arch and AUR packages, then apply the desktop and selected extras.");
         println!("  Install yay from the AUR if it is missing.");
@@ -381,20 +393,28 @@ impl Installer {
             println!("{operation} cancelled");
             return Ok(());
         }
-        self.run_plain_phases(PHASES)?;
-        if refresh_cli {
-            self.refresh_cli()?;
+        if let Err(cause) = self.run_plain_phases(PHASES) {
+            if let Some(notice) = &self.nvidia {
+                eprintln!("{}", notice.message);
+            }
+            if let Some(backup) = &self.backup {
+                eprintln!("Configuration backup: {}", backup.display());
+            }
+            return Err(cause);
+        }
+        if let Err(cause) = self.refresh_cli() {
+            self.warn(format_args!("{cause}"));
         }
         heading(&format!("{operation} complete"), None);
         if let Some(backup) = &self.backup {
             println!("  Configuration backup: {}", backup.display());
         }
-        println!("  Reboot, then select niri-session.");
+        println!("  {}", completion_hint(self.nvidia.as_ref()));
         println!("  Super+A opens the launcher. Super+T opens a terminal.");
         if self.selected("hype-flow") {
             println!("  Alt+Space starts or finishes dictation with the default shortcut.");
         }
-        Ok(())
+        self.nvidia_outcome()
     }
 
     pub fn run_plain_package_update(&mut self) -> Result<()> {
@@ -432,74 +452,136 @@ impl Installer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CommandOutput, Runner};
+    use crate::test_support::{Calls, Fake, installer};
     use std::{cell::RefCell, rc::Rc};
-    struct Fake {
-        yes: bool,
-        calls: Rc<RefCell<Vec<String>>>,
-    }
-    impl Runner for Fake {
-        fn output(&self, p: &str, a: &[&str]) -> Result<CommandOutput> {
-            self.calls.borrow_mut().push(format!("{p} {}", a.join(" ")));
-            Ok(CommandOutput {
-                code: 1,
-                stdout: "invalid mirrors".into(),
-                stderr: String::new(),
-            })
-        }
-        fn run(&self, p: &str, a: &[&str]) -> Result<()> {
-            self.calls.borrow_mut().push(format!("{p} {}", a.join(" ")));
-            Ok(())
-        }
-        fn confirm(&self, _: &str) -> Result<bool> {
-            Ok(self.yes)
-        }
-        fn input(&self, _: &str) -> Result<String> {
-            Ok(String::new())
-        }
-        fn available(&self, p: &str) -> bool {
-            p != "reflector"
-        }
-    }
-    fn fixture(yes: bool) -> (tempfile::TempDir, Installer, Rc<RefCell<Vec<String>>>) {
+    const MIRRORS: &str = "curl --connect-timeout 10 --max-time 60 -fsSL https://archlinux.org/mirrorlist/?country=all&protocol=https&ip_version=4&use_mirror_status=on";
+    fn fixture(yes: bool) -> (tempfile::TempDir, Installer, Rc<RefCell<Calls>>) {
         let root = tempfile::tempdir().unwrap();
-        let calls = Rc::new(RefCell::new(Vec::new()));
+        let calls = Rc::new(RefCell::new(Calls {
+            decline: !yes,
+            unavailable: vec!["reflector".into()],
+            ..Calls::default()
+        }));
         let installer = Installer {
             source: root.path().join("source"),
             home: root.path().join("home"),
             root: root.path().join("system"),
-            backup: None,
-            build_dir: None,
-            optional_groups: None,
-            runner: Box::new(Fake {
-                yes,
+            ..installer(Fake {
                 calls: calls.clone(),
-            }),
+                fixture: root.path().into(),
+            })
         };
         (root, installer, calls)
+    }
+    #[test]
+    fn nvidia_phase_follows_package_install() {
+        let names: Vec<_> = PHASES.iter().map(|(name, _)| *name).collect();
+        let packages = names.iter().position(|n| *n == "Install packages").unwrap();
+        assert_eq!(names[packages + 1], "Set up NVIDIA driver");
+    }
+    #[test]
+    fn unsafe_driver_state_never_suggests_reboot() {
+        let notice = crate::NvidiaNotice {
+            message: "do not reboot: fix".into(),
+            reboot_unsafe: true,
+        };
+        let hint = completion_hint(Some(&notice));
+        assert!(hint.contains("do not reboot: fix"));
+        assert!(!hint.contains("Reboot, then") && !hint.contains("Reboot when ready"));
+    }
+    #[test]
+    fn safe_outcome_keeps_the_reboot_hint() {
+        assert!(completion_hint(None).contains("Reboot when ready, then select niri-session."));
+        let notice = crate::NvidiaNotice {
+            message: "kept nouveau".into(),
+            reboot_unsafe: false,
+        };
+        let hint = completion_hint(Some(&notice));
+        assert!(hint.contains("kept nouveau") && hint.contains("Reboot when ready"));
     }
     #[test]
     fn declined_upgrade_never_syncs_package_databases() {
         let (_root, mut i, calls) = fixture(false);
         i.run_plain_package_update().unwrap();
-        assert!(calls.borrow().is_empty());
+        assert!(calls.borrow().log.is_empty());
     }
     #[test]
     fn declined_mirror_refresh_leaves_files_and_commands_alone() {
         let (_root, mut i, calls) = fixture(false);
         i.refresh_mirrors().unwrap();
-        assert!(calls.borrow().is_empty());
+        assert!(calls.borrow().log.is_empty());
     }
     #[test]
-    fn invalid_mirror_download_preserves_original() {
+    fn failed_mirror_download_keeps_the_original_and_continues() {
         let (_root, mut i, _) = fixture(true);
         i.write_system("/etc/pacman.d/mirrorlist", b"original\n", 0o644)
             .unwrap();
-        assert!(i.refresh_mirrors().is_err());
+        i.refresh_mirrors().unwrap();
+        i.write_system("/etc/pacman.d/mirrorlist", b"second\n", 0o644)
+            .unwrap();
+        i.refresh_mirrors().unwrap();
         assert_eq!(
             fs::read(i.system("/etc/pacman.d/mirrorlist")).unwrap(),
+            b"second\n"
+        );
+        assert_eq!(
+            fs::read(i.system("/etc/pacman.d/mirrorlist.hype-niri.bak")).unwrap(),
             b"original\n"
         );
+    }
+    #[test]
+    fn hype_ranked_mirrors_are_marked_and_kept_on_the_next_run() {
+        let (_root, mut i, calls) = fixture(true);
+        calls.borrow_mut().overrides.insert(
+            MIRRORS.into(),
+            [(0, "#Server = https://a/\n".into())].into(),
+        );
+        i.refresh_mirrors().unwrap();
+        let ranked = fs::read_to_string(i.system("/etc/pacman.d/mirrorlist")).unwrap();
+        assert!(ranked.starts_with(MIRROR_MARKER) && ranked.contains("\nServer = https://a/\n"));
+        calls.borrow_mut().log.clear();
+        i.refresh_mirrors().unwrap();
+        assert!(calls.borrow().log.is_empty());
+    }
+    #[test]
+    fn recently_ranked_mirrors_are_kept_unless_declined() {
+        let ranked = format!("{MIRROR_MARKER}Server = https://mirror/\n");
+        let (_root, mut i, calls) = fixture(false);
+        i.write_system("/etc/pacman.d/mirrorlist", ranked.as_bytes(), 0o644)
+            .unwrap();
+        i.refresh_mirrors().unwrap();
+        assert!(!calls.borrow().log.is_empty());
+        let (_root, mut i, calls) = fixture(true);
+        i.write_system(
+            "/etc/pacman.d/mirrorlist",
+            b"Server = https://other/\n",
+            0o644,
+        )
+        .unwrap();
+        i.refresh_mirrors().unwrap();
+        assert!(!calls.borrow().log.is_empty(), "an unranked list is stale");
+        calls.borrow_mut().log.clear();
+        i.write_system(
+            "/etc/pacman.d/mirrorlist",
+            b"# Arch Linux mirrorlist generated by Reflector #\nServer = https://user/\n",
+            0o644,
+        )
+        .unwrap();
+        i.refresh_mirrors().unwrap();
+        assert!(calls.borrow().log.is_empty(), "a reflector list is fresh");
+        i.write_system("/etc/pacman.d/mirrorlist", ranked.as_bytes(), 0o644)
+            .unwrap();
+        i.refresh_mirrors().unwrap();
+        assert!(calls.borrow().log.is_empty());
+        let week_old = std::time::SystemTime::now() - Duration::from_secs(8 * 24 * 60 * 60);
+        fs::File::options()
+            .write(true)
+            .open(i.system("/etc/pacman.d/mirrorlist"))
+            .unwrap()
+            .set_modified(week_old)
+            .unwrap();
+        i.refresh_mirrors().unwrap();
+        assert!(!calls.borrow().log.is_empty());
     }
     #[test]
     fn concurrent_installer_is_rejected_until_holder_exits() {
@@ -522,7 +604,7 @@ mod tests {
     fn missing_source_stops_before_network_requests() {
         let (_root, mut i, calls) = fixture(true);
         assert!(i.preflight().is_err());
-        assert!(calls.borrow().is_empty());
+        assert!(calls.borrow().log.is_empty());
     }
 
     #[test]
@@ -554,21 +636,15 @@ mod tests {
             )
             .unwrap();
         }
-        for name in [
-            "blueman-tray",
-            "blueman-disabled",
-            "blueman-active",
-            "nm-signal-00",
-            "nm-signal-25",
-            "nm-signal-50",
-            "nm-signal-75",
-            "nm-no-connection",
-        ] {
+        for name in TRAY_ICONS.iter().filter(|name| **name != "nm-signal-100") {
             fs::write(panel.join(format!("{name}.svg")), b"fixture").unwrap();
         }
         let failure = installer.preflight().unwrap_err().to_string();
         assert!(failure.contains("nm-signal-100.svg"), "{failure}");
-        assert!(calls.borrow().is_empty());
+        assert!(calls.borrow().log.is_empty());
+        fs::write(panel.join("nm-signal-100.svg"), b"fixture").unwrap();
+        installer.preflight().unwrap();
+        assert!(calls.borrow().log[0].starts_with("curl "));
     }
     #[test]
     fn failed_phase_stops_before_package_or_reboot_commands() {
@@ -579,6 +655,6 @@ mod tests {
                 .to_string()
                 .contains("Check setup files")
         );
-        assert!(calls.borrow().is_empty());
+        assert!(calls.borrow().log.is_empty());
     }
 }

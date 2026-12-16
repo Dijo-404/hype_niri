@@ -28,14 +28,28 @@ pub fn find(root: &Path) -> Option<Backlight> {
                 .trim()
                 .parse::<u32>()
                 .ok()?;
-            (maximum > 0 && current <= maximum).then(|| Backlight {
-                name: entry.file_name().to_string_lossy().into_owned(),
-                path,
-                current,
-                maximum,
+            let rank = match fs::read_to_string(path.join("type"))
+                .unwrap_or_default()
+                .trim()
+            {
+                "firmware" => 2,
+                "platform" => 1,
+                _ => 0,
+            };
+            (maximum > 0 && current <= maximum).then(|| {
+                (
+                    rank,
+                    Backlight {
+                        name: entry.file_name().to_string_lossy().into_owned(),
+                        path,
+                        current,
+                        maximum,
+                    },
+                )
             })
         })
-        .max_by_key(|light| light.maximum)
+        .max_by_key(|(rank, light)| (*rank, light.maximum))
+        .map(|(_, light)| light)
 }
 
 pub async fn write(light: &Backlight, value: u32) -> Result<(), gtk::glib::Error> {
@@ -64,14 +78,16 @@ mod tests {
     #[test]
     fn find_ignores_zero_broken_and_out_of_range_devices() {
         let root = tempfile::tempdir().unwrap();
-        for (name, maximum, current) in [
-            ("zero", "0", "0"),
-            ("broken", "x", "3"),
-            ("panel", "400", "208"),
-            ("invalid", "1000", "2000"),
+        for (name, kind, maximum, current) in [
+            ("zero", "firmware", "0", "0"),
+            ("broken", "firmware", "x", "3"),
+            ("raw", "raw", "1000", "500"),
+            ("panel", "platform", "400", "208"),
+            ("invalid", "firmware", "1000", "2000"),
         ] {
             let dir = root.path().join(name);
             fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("type"), kind).unwrap();
             fs::write(dir.join("max_brightness"), maximum).unwrap();
             fs::write(dir.join("brightness"), current).unwrap();
         }

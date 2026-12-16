@@ -1,4 +1,4 @@
-use crate::{Result, dialog, err, ipc, keyboard, runtime};
+use crate::{Context, Result, dialog, err, ipc, keyboard, runtime};
 use gtk::{gdk, prelude::*};
 use serde_json::json;
 use std::{
@@ -9,6 +9,7 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
+    process::{Command, Stdio},
     time::{Duration, Instant},
 };
 
@@ -59,18 +60,21 @@ fn read_text(path: &Path, max_bytes: u64, tail: bool) -> Result<String> {
     let mut file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
-        .open(path)?;
-    let info = file.metadata()?;
+        .open(path)
+        .context(path.display())?;
+    let info = file.metadata().context(path.display())?;
     if !info.is_file() {
         return Err(err("Expected a regular emoji list or history file"));
     }
     let skip = tail && info.len() > max_bytes;
     if skip {
-        file.seek(SeekFrom::End(-(max_bytes as i64)))?;
+        file.seek(SeekFrom::End(-(max_bytes as i64)))
+            .context(path.display())?;
     }
     let mut bytes = Vec::new();
     file.take(max_bytes + u64::from(!tail))
-        .read_to_end(&mut bytes)?;
+        .read_to_end(&mut bytes)
+        .context(path.display())?;
     if !tail && bytes.len() as u64 > max_bytes {
         return Err(err("Emoji list exceeds size limit"));
     }
@@ -99,35 +103,52 @@ fn recent_choices(text: &str, limit: usize) -> Vec<Choice> {
         .map(|(symbol, (_, _, label))| (symbol, label))
         .collect()
 }
+fn remote_choices(url: &str) -> Result<Vec<Choice>> {
+    // -q skips ~/.curlrc, which could add -L or -k; without -L no redirect is followed.
+    let output = Command::new("curl")
+        .args([
+            "-q",
+            "-g",
+            "-fsS",
+            "--proto",
+            "=https",
+            "--max-time",
+            "2",
+            "--max-filesize",
+        ])
+        .arg(MAX_LIST_BYTES.to_string())
+        .arg(url)
+        .stdin(Stdio::null())
+        .output()
+        .context("curl")?;
+    if !output.status.success() {
+        return Err(err(String::from_utf8_lossy(&output.stderr)
+            .trim()
+            .to_owned()));
+    }
+    if output.stdout.len() as u64 > MAX_LIST_BYTES {
+        return Err(err("Emoji list exceeds size limit"));
+    }
+    Ok(parse_choices(&String::from_utf8_lossy(&output.stdout)))
+}
 fn custom_choices() -> Result<Vec<Choice>> {
     if let Some(path) = option_path("BEMOJI_CUSTOM_LIST") {
         if let Some(url) = path
             .to_str()
             .filter(|value| value.starts_with("https://") || value.starts_with("http://"))
         {
-            let response = reqwest::blocking::Client::builder()
-                .timeout(Duration::from_secs(2))
-                .build()?
-                .get(url)
-                .send()?
-                .error_for_status()?;
-            let mut bytes = Vec::new();
-            response.take(MAX_LIST_BYTES + 1).read_to_end(&mut bytes)?;
-            if bytes.len() as u64 > MAX_LIST_BYTES {
-                return Err(err("Emoji list exceeds size limit"));
-            }
-            return Ok(parse_choices(&String::from_utf8_lossy(&bytes)));
+            return remote_choices(url);
         }
         return Ok(parse_choices(&read_text(&path, MAX_LIST_BYTES, false)?));
     }
     let directory = option_path("BEMOJI_DB_LOCATION")
         .unwrap_or_else(|| gtk::glib::user_data_dir().join("bemoji"));
-    let mut paths = match fs::read_dir(directory) {
+    let mut paths = match fs::read_dir(&directory) {
         Ok(entries) => entries
             .filter_map(|entry| entry.ok().map(|entry| entry.path()))
             .collect::<Vec<_>>(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error.into()),
+        Err(error) => Err(error).context(directory.display())?,
     };
     paths.sort();
     let mut rows = Vec::new();
@@ -195,34 +216,44 @@ fn picker_choices(history: &Path) -> Vec<Choice> {
     recent
 }
 fn remember(path: &Path, label: &str) -> Result<()> {
-    fs::create_dir_all(
-        path.parent()
-            .ok_or_else(|| err("Missing emoji history directory"))?,
-    )?;
+    let directory = path
+        .parent()
+        .ok_or_else(|| err("Missing emoji history directory"))?;
+    fs::create_dir_all(directory).context(directory.display())?;
     let mut history = OpenOptions::new()
         .create(true)
         .read(true)
         .append(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    let metadata = history.metadata()?;
+        .open(path)
+        .context(path.display())?;
+    let metadata = history.metadata().context(path.display())?;
     if !metadata.is_file() || metadata.uid() != runtime::uid() || metadata.nlink() != 1 {
         return Err(err("Unsafe emoji history file"));
     }
     if metadata.mode() & 0o077 != 0 {
-        history.set_permissions(fs::Permissions::from_mode(0o600))?;
+        history
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .context(path.display())?;
     }
     let mut separator = "";
     if metadata.len() > 0 {
-        history.seek(SeekFrom::End(-1))?;
         let mut last = [0];
-        history.read_exact(&mut last)?;
+        history
+            .seek(SeekFrom::End(-1))
+            .and_then(|_| history.read_exact(&mut last))
+            .context(path.display())?;
         if last[0] != b'\n' {
             separator = "\n";
         }
     }
-    history.write_all(format!("{separator}{label}\n").as_bytes())?;
+    history
+        .write_all(format!("{separator}{label}\n").as_bytes())
+        .context(path.display())?;
+    if metadata.len() > 2 * MAX_HISTORY_BYTES {
+        runtime::atomic_write(path, read_text(path, MAX_HISTORY_BYTES, true)?.as_bytes())?;
+    }
     Ok(())
 }
 fn focused_window() -> Result<Option<u64>> {
@@ -236,8 +267,11 @@ pub async fn run(args: &[String]) -> Result<()> {
     if !args.is_empty() {
         return Err(err("Usage: hype-control emoji"));
     }
+    if !dialog::claim()? {
+        return Ok(());
+    }
     let target = if std::env::var_os("NIRI_SOCKET").is_some() {
-        Some(focused_window()?)
+        Some(focused_window()?.ok_or_else(|| err("No focused application to receive the emoji"))?)
     } else {
         None
     };
@@ -255,7 +289,6 @@ pub async fn run(args: &[String]) -> Result<()> {
         display.sync();
     }
     if let Some(target) = target {
-        let target = target.ok_or_else(|| err("No focused application to receive the emoji"))?;
         let deadline = Instant::now() + Duration::from_secs(1);
         while focused_window()? != Some(target) {
             if Instant::now() >= deadline {
@@ -306,12 +339,29 @@ mod tests {
         assert_eq!(custom[2], ("👩🏽‍💻".into(), "👩🏽‍💻 Woman technologist".into()));
     }
     #[test]
+    fn custom_lists_are_fetched_only_over_https() {
+        let error = remote_choices("http://127.0.0.1:9/list.txt")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Protocol \"http\""), "{error}");
+        let error = remote_choices("https://127.0.0.1:9/[1-3].txt")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error.lines().count(), 1, "{error}");
+    }
+    #[test]
     fn bounded_history_reads_only_complete_recent_lines() {
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("history");
         fs::write(&file, "old old\nα Alpha\n").unwrap();
         assert_eq!(read_text(&file, 12, true).unwrap(), "α Alpha\n");
         assert!(read_text(&file, 12, false).is_err());
+        let missing = directory.path().join("missing");
+        let error = read_text(&missing, 12, true).unwrap_err().to_string();
+        assert!(
+            error.starts_with(&format!("{}: ", missing.display())),
+            "{error}"
+        );
     }
     #[test]
     fn appending_to_bemoji_history_preserves_previous_entries_and_privacy() {
@@ -324,6 +374,16 @@ mod tests {
             fs::read_to_string(&history).unwrap(),
             "🦊 Fox\n🥑 Avocado\n"
         );
-        assert_eq!(fs::metadata(history).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(fs::metadata(&history).unwrap().mode() & 0o777, 0o600);
+        let line = "🦊 Fox\n";
+        fs::write(
+            &history,
+            line.repeat(2 * MAX_HISTORY_BYTES as usize / line.len() + 1),
+        )
+        .unwrap();
+        remember(&history, "🥑 Avocado").unwrap();
+        let text = fs::read_to_string(&history).unwrap();
+        assert!(text.len() as u64 <= MAX_HISTORY_BYTES);
+        assert!(text.starts_with("🦊 Fox\n") && text.ends_with("\n🥑 Avocado\n"));
     }
 }

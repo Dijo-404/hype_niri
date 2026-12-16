@@ -29,6 +29,7 @@ const FIRST_ACTION_RESPONSE: c_int = 100;
 const RESPONSE_DELETE_EVENT: c_int = -4;
 const NOTIFICATION_TIMER: &CStr = c"hype-blueman-notification-timer";
 const NOTIFICATION_ESCAPE: &CStr = c"hype-blueman-notification-escape";
+const MANAGER_ESCAPE: &CStr = c"hype-blueman-escape";
 
 #[link(name = "gtk-3")]
 unsafe extern "C" {
@@ -139,8 +140,7 @@ unsafe extern "C" fn window_added(
             let id = g_application_get_application_id(application);
             if !id.is_null() && CStr::from_ptr(id) == c"org.blueman.Manager" {
                 let window = g_value_get_object(values.add(1));
-                let marker = c"hype-blueman-escape".as_ptr();
-                if g_object_get_data(window, marker).is_null() {
+                if g_object_get_data(window, MANAGER_ESCAPE.as_ptr()).is_null() {
                     g_signal_connect_data(
                         window,
                         c"key-press-event".as_ptr(),
@@ -149,7 +149,7 @@ unsafe extern "C" fn window_added(
                         None,
                         0,
                     );
-                    g_object_set_data(window, marker, window);
+                    g_object_set_data(window, MANAGER_ESCAPE.as_ptr(), window);
                 }
             }
         }
@@ -184,7 +184,7 @@ unsafe extern "C" fn widget_mapped(
                 g_object_set_data(dialog, NOTIFICATION_ESCAPE.as_ptr(), dialog);
             }
             if gtk_dialog_get_widget_for_response(dialog, FIRST_ACTION_RESPONSE).is_null()
-                && !is_pairing_code(dialog)
+                && !is_persistent_bluetooth_notice(dialog)
             {
                 let pending = g_object_get_data(dialog, NOTIFICATION_TIMER.as_ptr()) as usize;
                 if pending != 0 {
@@ -208,7 +208,7 @@ unsafe extern "C" fn widget_mapped(
     1
 }
 
-unsafe fn is_pairing_code(dialog: *mut c_void) -> bool {
+unsafe fn is_persistent_bluetooth_notice(dialog: *mut c_void) -> bool {
     unsafe {
         let title = gtk_window_get_title(dialog);
         !title.is_null() && CStr::from_ptr(title) == c"Bluetooth"
@@ -266,4 +266,114 @@ unsafe extern "C" fn key_pressed(
         g_action_group_activate_action(application, c"Quit".as_ptr(), ptr::null_mut());
     }
     1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const G_TYPE_OBJECT: usize = 20 << 2;
+    const GDK_KEY_PRESS: c_int = 8;
+    const GDK_CONTROL_MASK: c_uint = 1 << 2;
+
+    #[repr(C)]
+    struct KeyEvent {
+        _kind: c_int,
+        _window: *mut c_void,
+        _send_event: i8,
+        _time: u32,
+        state: c_uint,
+        keyval: c_uint,
+    }
+
+    #[link(name = "gobject-2.0")]
+    unsafe extern "C" {
+        fn g_object_new_with_properties(
+            object_type: usize,
+            count: c_uint,
+            names: *const *const c_char,
+            values: *const GValue,
+        ) -> *mut c_void;
+        fn g_value_init(value: *mut GValue, g_type: usize) -> *mut GValue;
+        fn g_value_set_object(value: *mut GValue, object: *mut c_void);
+        fn g_value_unset(value: *mut GValue);
+    }
+
+    #[link(name = "gio-2.0")]
+    unsafe extern "C" {
+        fn g_application_new(id: *const c_char, flags: c_uint) -> *mut c_void;
+    }
+
+    #[link(name = "gdk-3")]
+    unsafe extern "C" {
+        fn gdk_event_new(kind: c_int) -> *mut c_void;
+        fn gdk_event_free(event: *mut c_void);
+    }
+
+    unsafe fn emit(hook: EmissionHook, objects: &[*mut c_void], marker: &CStr) -> Vec<*mut c_void> {
+        unsafe {
+            let mut values: Vec<GValue> = objects.iter().map(|_| std::mem::zeroed()).collect();
+            for (value, object) in values.iter_mut().zip(objects) {
+                g_value_init(value, G_TYPE_OBJECT);
+                g_value_set_object(value, *object);
+            }
+            assert_eq!(
+                hook(
+                    ptr::null_mut(),
+                    objects.len() as c_uint,
+                    values.as_ptr(),
+                    ptr::null_mut()
+                ),
+                1
+            );
+            values.iter_mut().for_each(|value| g_value_unset(value));
+            objects
+                .iter()
+                .map(|object| g_object_get_data(*object, marker.as_ptr()))
+                .collect()
+        }
+    }
+
+    #[test]
+    fn hooks_leave_other_applications_and_plain_widgets_alone() {
+        unsafe {
+            let application = g_application_new(c"org.example.Other".as_ptr(), 0);
+            let window = g_object_new_with_properties(G_TYPE_OBJECT, 0, ptr::null(), ptr::null());
+            let marks = emit(window_added, &[application, window], MANAGER_ESCAPE);
+            assert!(marks.iter().all(|mark| mark.is_null()));
+            let marks = emit(widget_mapped, &[window], NOTIFICATION_ESCAPE);
+            assert!(marks[0].is_null());
+            assert!(g_object_get_data(window, NOTIFICATION_TIMER.as_ptr()).is_null());
+            assert_eq!(
+                window_added(ptr::null_mut(), 1, ptr::null(), ptr::null_mut()),
+                1
+            );
+            assert_eq!(
+                widget_mapped(ptr::null_mut(), 0, ptr::null(), ptr::null_mut()),
+                1
+            );
+            g_object_unref(window);
+            g_object_unref(application);
+        }
+    }
+
+    #[test]
+    fn only_a_plain_escape_closes() {
+        let escape = unsafe { gdk_keyval_from_name(c"Escape".as_ptr()) };
+        let enter = unsafe { gdk_keyval_from_name(c"Return".as_ptr()) };
+        for (keyval, state, closes) in [
+            (escape, 0, true),
+            (escape, GDK_CONTROL_MASK, false),
+            (enter, 0, false),
+        ] {
+            unsafe {
+                let event = gdk_event_new(GDK_KEY_PRESS);
+                let key = event.cast::<KeyEvent>();
+                (*key).keyval = keyval;
+                (*key).state = state;
+                assert_eq!(is_plain_escape(event), closes, "{keyval} {state}");
+                gdk_event_free(event);
+            }
+        }
+    }
 }

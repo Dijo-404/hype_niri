@@ -17,7 +17,13 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-BINARY = REPO / "target/debug/hype-install"
+BINARY = Path(
+    os.environ.get(
+        "HYPE_INSTALL_BINARY",
+        Path(os.environ.get("CARGO_TARGET_DIR", REPO / "target"))
+        / "debug/hype-install",
+    )
+)
 ROWS, COLUMNS = 27, 100
 TERMINAL_TOKEN = re.compile(r"\x1b\[([0-?]*)([ -/]*)([@-~])|([\s\S])")
 
@@ -133,6 +139,7 @@ exit 78
             "TERM": "xterm-256color",
             "NO_COLOR": "1",
             "XDG_RUNTIME_DIR": str(self.root / "runtime"),
+            "XDG_CONFIG_HOME": str(self.home / ".config"),
             "TMPDIR": str(self.root),
             "HYPE_NIRI_BOOTSTRAP_SOURCE": "checkout",
             "HYPE_TEST_CALLS": str(self.calls),
@@ -166,10 +173,11 @@ exit 78
     def send(self, keys):
         os.write(self.master, keys)
 
-    def expect(self, text):
+    def expect(self, text, *alternatives):
+        texts = (text, *alternatives)
         deadline = time.monotonic() + 12
         screen = screen_text(self.output.decode(errors="ignore"))
-        while text not in screen and time.monotonic() < deadline:
+        while not any(text in screen for text in texts) and time.monotonic() < deadline:
             if select.select([self.master], [], [], 0.1)[0]:
                 try:
                     self.output.extend(os.read(self.master, 65536))
@@ -178,7 +186,9 @@ exit 78
                         raise
                     break
                 screen = screen_text(self.output.decode(errors="ignore"))
-        self.assertIn(text, screen)
+        found = [text for text in texts if text in screen]
+        self.assertTrue(found, f"{texts} not in:\n{screen}")
+        return found[0]
 
     def test_update_fetches_source_and_restores_saved_extras(self):
         saved = self.home / ".config/hype-niri/optional-groups"
@@ -263,11 +273,13 @@ exit 78
         self.close_master()
         self.assertEqual(process.wait(timeout=5), 1)
 
+    def decline_mirror_refresh(self):
+        prompt = self.expect("Refresh Arch mirrors", "Keep the Arch mirrors")
+        self.send(b"n" if prompt == "Refresh Arch mirrors" else b"y")
+
     def privileged_calls(self):
         return [
-            call
-            for call in self.calls.read_text().splitlines()
-            if call != "sudo -n -v"
+            call for call in self.calls.read_text().splitlines() if call != "sudo -n -v"
         ]
 
     def test_sudo_password_popup_keeps_package_output_in_the_window(self):
@@ -278,6 +290,8 @@ case "$*" in
     "-n -v")
         [[ -e $ticket ]] || exit 1 ;;
     "-S -p [hype-niri password] -v")
+        printf 'Place your finger on the reader\\n'
+        /usr/bin/sleep 1
         for attempt in 1 2 3; do
             printf '[hype-niri password]' >&2
             IFS= read -r password || exit 1
@@ -305,12 +319,12 @@ esac
         self.expect("Review install")
         self.assertFalse(self.calls.exists())
         self.send(b"\r")
+        self.expect("Place your finger on the reader")
         self.expect("sudo needs your password.")
         self.send(b"wrong\r")
         self.expect("Sorry, try again.")
         self.send(b"secret\r")
-        self.expect("Refresh Arch mirrors")
-        self.send(b"n")
+        self.decline_mirror_refresh()
         self.expect("pacman output line")
         self.expect("Install failed")
         self.assertNotEqual(termios.tcgetattr(slave), original)
@@ -340,14 +354,17 @@ esac
         self.assertGreaterEqual(time.monotonic() - start, 4.5)
         self.send(b"q")
         self.assertEqual(process.wait(timeout=5), 0)
-        self.assertIn("sudo -n -v", self.calls.read_text().splitlines())
+        self.assertEqual(self.calls.read_text().splitlines().count("sudo -n -v"), 1)
         self.assertEqual(
             self.privileged_calls(),
             [
                 "sudo -n pacman -Sy --needed --noconfirm archlinux-keyring",
                 "sudo -n pacman -Syu --noconfirm",
-                "yay -Syu --sudoflags -n --aur --noconfirm --answerclean None"
-                " --answerdiff None --answeredit None",
+                "yay -Y --cleanafter --save",
+                (
+                    "yay -Syu --sudoflags -n --aur --noconfirm --answerclean None"
+                    " --answerdiff None --answeredit None"
+                ),
             ],
         )
 
@@ -361,6 +378,54 @@ esac
         self.send(b"q")
         self.assertEqual(process.wait(timeout=5), 1)
         self.assertFalse(self.calls.exists())
+
+    def test_flow_update_builds_without_asking_for_sudo(self):
+        flow = self.home / ".local/bin/hype-flow"
+        flow.parent.mkdir(parents=True)
+        flow.touch()
+        self.tool(
+            "sudo",
+            'printf "sudo %s\\n" "$*" >> "$HYPE_TEST_CALLS"\n[[ $* != "-n -v" ]]',
+        )
+        for name in ["env", "niri"]:
+            self.tool(name, f'printf "{name} %s\\n" "$*" >> "$HYPE_TEST_CALLS"')
+        process, _, _ = self.start("update", source=None)
+        self.expect("Update Hype Flow only")
+        self.send(b"\x1b[A\r")
+        self.expect("Review Hype Flow update")
+        self.send(b"\r")
+        found = self.expect(
+            "Hype Flow update complete",
+            "Hype Flow update failed",
+            "sudo needs your password",
+        )
+        self.assertEqual(found, "Hype Flow update complete")
+        self.send(b"q")
+        self.assertEqual(process.wait(timeout=5), 0)
+        calls = self.calls.read_text()
+        self.assertIn("/tools/install.sh", calls)
+        self.assertNotIn("sudo", calls)
+
+    def hold_install_lock(self):
+        lock = os.open(
+            self.root / "runtime/hype-niri-install.lock", os.O_CREAT | os.O_RDWR, 0o600
+        )
+        self.addCleanup(os.close, lock)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+
+    def test_running_installation_stops_before_the_menu(self):
+        self.hold_install_lock()
+        process, _, _ = self.start()
+        self.expect("Another Hype Niri installation is already running")
+        self.assertEqual(process.wait(timeout=5), 1)
+        self.assertNotIn("Install Hype Niri", self.output.decode(errors="ignore"))
+
+    def test_running_installation_stops_plain_update_before_its_first_question(self):
+        self.hold_install_lock()
+        process, _, _ = self.start("update", "--plain", source=None)
+        self.expect("Another Hype Niri installation is already running")
+        self.assertEqual(process.wait(timeout=5), 1)
+        self.assertNotIn("Also refresh", self.output.decode(errors="ignore"))
 
     def test_plain_package_update_defaults_to_yes(self):
         self.tool("sudo", 'printf "sudo %s\\n" "$*" >> "$HYPE_TEST_CALLS"')
@@ -397,20 +462,20 @@ printf '%s (uid %s)\\n' "$*" "$EUID" >> "$HYPE_TEST_CALLS"
         self.send(b"n\r")
         self.expect("Start installation")
         self.send(b"\r")
-        self.expect("Refresh Arch mirrors")
-        self.send(b"n")
+        self.decline_mirror_refresh()
         self.expect("Install failed")
         self.send(b"q")
         self.assertEqual(process.wait(timeout=5), 1)
         calls = self.privileged_calls()
-        self.assertEqual(calls[-5], "sudo -n pacman -Syu --noconfirm")
+        self.assertEqual(calls[-6], "sudo -n pacman -Syu --noconfirm")
         self.assertEqual(
-            calls[-4], "sudo -n pacman -S --needed --noconfirm git base-devel"
+            calls[-5], "sudo -n pacman -S --needed --noconfirm git base-devel"
         )
-        self.assertIn("https://aur.archlinux.org/yay-bin.git", calls[-3])
+        self.assertIn("https://aur.archlinux.org/yay-bin.git", calls[-4])
         self.assertEqual(
-            calls[-2], f"makepkg -si --needed --noconfirm (uid {os.geteuid()})"
+            calls[-3], f"makepkg -si --needed --noconfirm (uid {os.geteuid()})"
         )
+        self.assertEqual(calls[-2], "yay -Y --cleanafter --save")
         self.assertEqual(
             calls[-1],
             "yay -Syu --sudoflags -n --aur --noconfirm --answerclean None"

@@ -6,7 +6,7 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::{Arc, Mutex},
+    sync::{Arc, OnceLock},
 };
 
 thread_local! {
@@ -56,14 +56,17 @@ const STYLE: &str = r#"
     #hype-native-dialog button { margin: 8px; }
 "#;
 
-fn window(title: &str, width: i32, height: i32) -> Result<Option<gtk::ApplicationWindow>> {
+fn application() -> Result<Option<gtk::Application>> {
     gtk::init().map_err(|e| err(format!("Cannot open desktop dialog: {e}")))?;
     let application = APPLICATION.with(|slot| -> Result<gtk::Application> {
         if let Some(application) = slot.borrow().as_ref() {
             return Ok(application.clone());
         }
+        let command = std::env::args_os()
+            .nth(1)
+            .and_then(|command| command.into_string().ok());
         let application = gtk::Application::new(
-            Some("dev.hype_niri.Control"),
+            Some(&application_id(command)),
             gio::ApplicationFlags::FLAGS_NONE,
         );
         application.register(None::<&gio::Cancellable>)?;
@@ -82,6 +85,24 @@ fn window(title: &str, width: i32, height: i32) -> Result<Option<gtk::Applicatio
         }
         return Ok(None);
     }
+    Ok(Some(application))
+}
+
+fn application_id(command: Option<String>) -> String {
+    command
+        .map(|command| format!("dev.hype_niri.Control.{}", command.replace('-', "_")))
+        .filter(|id| gio::Application::id_is_valid(id))
+        .unwrap_or_else(|| "dev.hype_niri.Control".into())
+}
+
+pub fn claim() -> Result<bool> {
+    Ok(application()?.is_some())
+}
+
+fn window(title: &str, width: i32, height: i32) -> Result<Option<gtk::ApplicationWindow>> {
+    let Some(application) = application()? else {
+        return Ok(None);
+    };
     let window = gtk::ApplicationWindow::builder()
         .application(&application)
         .title(title)
@@ -90,13 +111,16 @@ fn window(title: &str, width: i32, height: i32) -> Result<Option<gtk::Applicatio
         .resizable(false)
         .build();
     window.set_widget_name("hype-native-dialog");
-    let style = gtk::CssProvider::new();
-    style.load_from_string(STYLE);
-    gtk::style_context_add_provider_for_display(
-        &gtk::prelude::WidgetExt::display(&window),
-        &style,
-        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-    );
+    static STYLED: std::sync::Once = std::sync::Once::new();
+    STYLED.call_once(|| {
+        let style = gtk::CssProvider::new();
+        style.load_from_string(STYLE);
+        gtk::style_context_add_provider_for_display(
+            &gtk::prelude::WidgetExt::display(&window),
+            &style,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    });
     let key = gtk::EventControllerKey::new();
     let weak = window.downgrade();
     key.connect_key_pressed(move |_, key, _, _| {
@@ -127,6 +151,15 @@ async fn show(window: &gtk::ApplicationWindow, focus: &impl IsA<gtk::Widget>) {
     focus.grab_focus();
     let _ = closed.await;
     window.destroy();
+    if let Some(application) = APPLICATION.with(|slot| slot.borrow_mut().take()) {
+        let (done, released) = oneshot::channel();
+        // run iterates the main loop, which aborts the process if done inside this polled future.
+        glib::idle_add_local_once(move || {
+            application.run_with_args::<&str>(&[]);
+            let _ = done.send(());
+        });
+        let _ = released.await;
+    }
 }
 
 pub async fn choose(title: &str, choices: &[String]) -> Result<Option<usize>> {
@@ -192,7 +225,7 @@ pub async fn choose_apps(title: &str, apps: &[gio::AppInfo]) -> Result<Option<us
     .await
 }
 
-type Thumbnail = dyn Fn(&Path) -> Option<PathBuf> + Send;
+type Thumbnail = dyn Fn(&Path) -> Option<PathBuf> + Send + Sync;
 
 #[derive(Default)]
 struct PickerOptions {
@@ -210,7 +243,7 @@ enum Artwork {
 pub async fn images_lazy(
     title: &str,
     choices: &[(String, PathBuf)],
-    thumbnail: impl Fn(&Path) -> Option<PathBuf> + Send + 'static,
+    thumbnail: impl Fn(&Path) -> Option<PathBuf> + Send + Sync + 'static,
 ) -> Result<Option<usize>> {
     pick(
         title,
@@ -334,6 +367,7 @@ async fn pick(
     search.set_hexpand(true);
     search.set_placeholder_text(Some(title));
     search_row.append(&search);
+    search_row.set_visible(shortcuts.is_empty());
     content.append(&search_row);
 
     let model = gio::ListStore::new::<glib::BoxedAnyObject>();
@@ -357,7 +391,7 @@ async fn pick(
         row.append(&label);
         item.set_child(Some(&row));
     });
-    let thumbnail = thumbnail.map(|load| Arc::new(Mutex::new(load)));
+    let thumbnail: Option<Arc<Thumbnail>> = thumbnail.map(Arc::from);
     let pending = Rc::new(RefCell::new(
         HashMap::<gtk::ListItem, gio::Cancellable>::new(),
     ));
@@ -377,28 +411,32 @@ async fn pick(
             match (artwork, &thumbnail) {
                 (Artwork::Icon(icon), _) => image.set_from_gicon(icon),
                 (Artwork::Preview(path), Some(load)) => {
-                    let load = load.clone();
-                    let path = path.clone();
+                    // Cap concurrent decoding of full-sized source images.
+                    static DECODER: OnceLock<Option<glib::ThreadPool>> = OnceLock::new();
                     image.clear();
-                    let image = image.downgrade();
                     let cancel = gio::Cancellable::new();
-                    pending.borrow_mut().insert(item.clone(), cancel.clone());
-                    glib::spawn_future_local(async move {
-                        let cancelled = cancel.clone();
-                        let result = gio::spawn_blocking(move || {
-                            // Cap concurrent decoding of full-sized source images.
-                            let load = load.lock().ok()?;
-                            if cancelled.is_cancelled() {
-                                None
-                            } else {
-                                load(&path)
-                            }
+                    let (load, path, cancelled) = (load.clone(), path.clone(), cancel.clone());
+                    let Some(Ok(texture)) = DECODER
+                        .get_or_init(|| glib::ThreadPool::exclusive(1).ok())
+                        .as_ref()
+                        .map(|pool| {
+                            pool.push_future(move || {
+                                if cancelled.is_cancelled() {
+                                    return None;
+                                }
+                                gtk::gdk::Texture::from_filename(load(&path)?).ok()
+                            })
                         })
-                        .await;
-                        if !cancel.is_cancelled()
-                            && let (Some(image), Ok(Some(path))) = (image.upgrade(), result)
+                    else {
+                        return;
+                    };
+                    pending.borrow_mut().insert(item.clone(), cancel.clone());
+                    let image = image.downgrade();
+                    glib::spawn_future_local(async move {
+                        if let (Ok(Some(texture)), false, Some(image)) =
+                            (texture.await, cancel.is_cancelled(), image.upgrade())
                         {
-                            image.set_from_file(Some(path));
+                            image.set_paintable(Some(&texture));
                         }
                     });
                 }
@@ -416,6 +454,7 @@ async fn pick(
     list.set_single_click_activate(true);
     let scroll = gtk::ScrolledWindow::builder()
         .vexpand(true)
+        .margin_top(if shortcuts.is_empty() { 0 } else { 19 })
         .hscrollbar_policy(gtk::PolicyType::Never)
         .vscrollbar_policy(gtk::PolicyType::External)
         .child(&list)
@@ -473,6 +512,16 @@ async fn pick(
         }
         items.set_selected(0);
     });
+    let focus: gtk::Widget = if shortcuts.is_empty() {
+        search.clone().upcast()
+    } else {
+        list.clone().upcast()
+    };
+    let scroll_flags = if shortcuts.is_empty() {
+        gtk::ListScrollFlags::NONE
+    } else {
+        gtk::ListScrollFlags::FOCUS
+    };
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     let shortcut_result = selected.clone();
@@ -536,12 +585,12 @@ async fn pick(
         };
         if next < count {
             selection.set_selected(next);
-            list.scroll_to(next, gtk::ListScrollFlags::NONE, None);
+            list.scroll_to(next, scroll_flags, None);
         }
         glib::Propagation::Stop
     });
     window.add_controller(keys);
-    show(&window, &search).await;
+    show(&window, &focus).await;
     let result = *selected.borrow();
     Ok(result)
 }
@@ -554,29 +603,30 @@ pub async fn prompt(title: &str, secret: bool) -> Result<Option<String>> {
     let label = gtk::Label::new(Some(title));
     label.set_wrap(true);
     content.append(&label);
-    let entry = gtk::Entry::new();
-    entry.set_visibility(!secret);
-    entry.set_input_purpose(if secret {
-        gtk::InputPurpose::Password
+    let entry: gtk::Widget = if secret {
+        gtk::PasswordEntry::builder()
+            .show_peek_icon(true)
+            .build()
+            .upcast()
     } else {
-        gtk::InputPurpose::FreeForm
-    });
+        gtk::Entry::new().upcast()
+    };
     content.append(&entry);
     let accept = gtk::Button::with_label("Continue");
     content.append(&accept);
     window.set_child(Some(&content));
     let result = value.clone();
     let close = window.downgrade();
-    entry.connect_activate(move |entry| {
+    entry.connect_local("activate", false, move |values| {
+        let entry = values[0].get::<gtk::Editable>().ok()?;
         *result.borrow_mut() = Some(entry.text().to_string());
         if let Some(window) = close.upgrade() {
             window.close();
         }
+        None
     });
     let text = entry.clone();
-    accept.connect_clicked(move |_| {
-        text.emit_activate();
-    });
+    accept.connect_clicked(move |_| text.emit_by_name::<()>("activate", &[]));
     show(&window, &entry).await;
     let result = value.borrow_mut().take();
     Ok(result)
@@ -691,7 +741,31 @@ mod tests {
         glib::MainContext::default().block_on(search_password_qr_and_remote_toggle());
     }
 
+    fn name_owned(name: &str) -> bool {
+        let bus = gio::bus_get_sync(gio::BusType::Session, None::<&gio::Cancellable>).unwrap();
+        bus.call_sync(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "NameHasOwner",
+            Some(&(name,).to_variant()),
+            Some(glib::VariantTy::new("(b)").unwrap()),
+            gio::DBusCallFlags::NONE,
+            -1,
+            None::<&gio::Cancellable>,
+        )
+        .unwrap()
+        .get::<(bool,)>()
+        .unwrap()
+        .0
+    }
+
     async fn search_password_qr_and_remote_toggle() {
+        assert!(claim().unwrap());
+        let name = APPLICATION
+            .with_borrow(|slot| slot.as_ref().unwrap().application_id())
+            .unwrap();
+        assert!(name_owned(&name));
         interact(|window| {
             let children = widgets(window.upcast_ref());
             let search = children
@@ -719,6 +793,7 @@ mod tests {
                 .unwrap(),
             Some(1)
         );
+        assert!(!name_owned(&name));
         interact(|window| {
             use gtk::gdk::{Key, ModifierType};
             for key in [Key::n, Key::p, Key::n, Key::y] {
@@ -732,7 +807,22 @@ mod tests {
             Some(1)
         );
         interact(|window| {
-            press_picker_key(&window, gtk::gdk::Key::r, gtk::gdk::ModifierType::empty());
+            use gtk::gdk::{Key, ModifierType};
+            let search = widgets(window.upcast_ref())
+                .into_iter()
+                .find_map(|widget| widget.downcast::<gtk::Entry>().ok())
+                .unwrap();
+            assert!(!search.parent().unwrap().is_visible());
+            let focused_row = |window: &gtk::ApplicationWindow| {
+                widgets(&gtk::prelude::RootExt::focus(window).unwrap())
+                    .into_iter()
+                    .find_map(|widget| Some(widget.downcast::<gtk::Label>().ok()?.label()))
+                    .unwrap()
+            };
+            assert!(focused_row(&window).starts_with("Lock"));
+            press_picker_key(&window, Key::Down, ModifierType::empty());
+            assert!(focused_row(&window).starts_with("Reboot"));
+            press_picker_key(&window, Key::r, ModifierType::empty());
         });
         assert_eq!(
             choose_with_keys("Power", &["Lock".into(), "Reboot".into()], &['l', 'r'])
@@ -783,9 +873,9 @@ mod tests {
         interact(|window| {
             let entry = widgets(window.upcast_ref())
                 .into_iter()
-                .find_map(|widget| widget.downcast::<gtk::Entry>().ok())
+                .find_map(|widget| widget.downcast::<gtk::PasswordEntry>().ok())
                 .unwrap();
-            assert!(!gtk::prelude::EntryExt::is_visible(&entry));
+            assert!(entry.shows_peek_icon());
             entry.set_text("private fixture password");
             entry.emit_activate();
         });
@@ -824,8 +914,13 @@ mod tests {
     #[ignore = "requires an isolated session bus and Wayland compositor"]
     fn gtk4_wallpaper_preview_loads_inside_the_control_event_loop() {
         let fixture = tempfile::tempdir().unwrap();
-        let image = fixture.path().join("preview.png");
-        image::RgbImage::new(2, 2).save(&image).unwrap();
+        let choices: Vec<(String, PathBuf)> = (0..12)
+            .map(|index| {
+                let image = fixture.path().join(format!("{index}.png"));
+                image::RgbImage::new(64, 64).save(&image).unwrap();
+                (format!("Wallpaper {index}"), image)
+            })
+            .collect();
         interact(|window| {
             let children = widgets(window.upcast_ref());
             let search = children
@@ -844,13 +939,30 @@ mod tests {
             }
             glib::timeout_add_local_once(std::time::Duration::from_secs(5), move || window.close());
         });
-        let choices = [("Wallpaper fixture".into(), image)];
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let peak = Arc::new(AtomicUsize::new(0));
+        let (busy, most) = (AtomicUsize::new(0), peak.clone());
         let result = glib::MainContext::default()
-            .block_on(images_lazy("Wallpaper", &choices, |image| {
+            .block_on(images_lazy("Wallpaper", &choices, move |image| {
+                most.fetch_max(busy.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                busy.fetch_sub(1, Ordering::SeqCst);
                 Some(image.to_owned())
             }))
             .unwrap();
         assert_eq!(result, Some(0));
+        assert_eq!(peak.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn each_command_toggles_only_its_own_dialog() {
+        assert_eq!(
+            application_id(Some("power-menu".into())),
+            "dev.hype_niri.Control.power_menu"
+        );
+        for command in [None, Some("dialog::tests".into()), Some(String::new())] {
+            assert_eq!(application_id(command), "dev.hype_niri.Control");
+        }
     }
     #[test]
     fn app_search_ranks_names_and_matches_desktop_metadata() {

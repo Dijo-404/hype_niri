@@ -1,9 +1,11 @@
 use hype_install::{
     Installer, ProcessRunner, Result,
     core::{InstallLock, runtime_directory},
-    error,
+    effective_uid, error,
 };
 use std::{io::Write, os::fd::AsRawFd, path::PathBuf};
+#[cfg(test)]
+mod test_support;
 mod tui;
 
 #[derive(Debug, PartialEq)]
@@ -97,6 +99,7 @@ fn parse(args: &[String]) -> Result<Options> {
                         | "firewall"
                         | "warp"
                         | "stealth"
+                        | "nvidia"
                         | "validate"
                 ) {
                     return Err(error(format!("Unknown phase: {name}")));
@@ -122,6 +125,14 @@ fn relaunches(launched_as_hype: bool, options: &Options) -> bool {
         && !options.source_seen
         && matches!(options.mode, Mode::Menu | Mode::Install | Mode::Update)
 }
+fn wrong_user(mode: &Mode, root: bool) -> Option<&'static str> {
+    let stealth = matches!(mode, Mode::Stealth(_));
+    (stealth != root).then_some(if stealth {
+        "Stealth installation requires sudo"
+    } else {
+        "Run as your regular user; this installer uses sudo when required"
+    })
+}
 fn entry() -> Result<()> {
     let mut args = std::env::args();
     let launched_as_hype = args
@@ -131,22 +142,12 @@ fn entry() -> Result<()> {
     let options = parse(&args)?;
     if options.mode == Mode::Help {
         println!(
-            "Usage: hype install [--source REPOSITORY] [--plain]\n       hype update [--plain]\n       hype-install [--source REPOSITORY] [--phase NAME] [--plain]\n       hype-install --setup-cli\n       hype-install --setup-oomd REPOSITORY\n       sudo hype-install --install-stealth PAYLOAD\n\ninstall    Open the installer checklist\nupdate     Upgrade Arch and AUR packages with an optional desktop refresh\n--plain    Use line prompts\n\nPhases: packages user-dirs desktop-integrations lazyvim tray-icons docker-socket backup configs gtk shell system logind firewall warp stealth validate\nRun interactively as a regular Arch Linux user with sudo. The installer sets up yay when it is missing."
+            "Usage: hype install [--source REPOSITORY] [--plain]\n       hype update [--plain]\n       hype-install [--source REPOSITORY] [--phase NAME] [--plain]\n       hype-install --setup-cli\n       hype-install --setup-oomd REPOSITORY\n       sudo hype-install --install-stealth PAYLOAD\n\ninstall    Open the installer checklist\nupdate     Upgrade Arch and AUR packages with an optional desktop refresh\n--plain    Use line prompts\n\nPhases: packages user-dirs desktop-integrations lazyvim tray-icons docker-socket backup configs gtk shell system logind firewall warp stealth nvidia validate\nRun interactively as a regular Arch Linux user with sudo. The installer sets up yay when it is missing."
         );
         return Ok(());
     }
-    let uid = unsafe { libc::geteuid() };
-    if matches!(
-        options.mode,
-        Mode::Menu | Mode::Install | Mode::Update | Mode::SetupCli | Mode::Phase(_)
-    ) && uid == 0
-    {
-        return Err(error(
-            "Run as your regular user; this installer uses sudo when required",
-        ));
-    }
-    if matches!(options.mode, Mode::Stealth(_)) && uid != 0 {
-        return Err(error("Stealth installation requires sudo"));
+    if let Some(message) = wrong_user(&options.mode, effective_uid() == 0) {
+        return Err(error(message));
     }
     unsafe {
         libc::umask(0o077);
@@ -173,6 +174,7 @@ fn entry() -> Result<()> {
         root: PathBuf::from("/"),
         backup: None,
         build_dir: None,
+        nvidia: None,
         optional_groups: None,
         runner: Box::new(ProcessRunner),
     };
@@ -203,6 +205,7 @@ fn entry() -> Result<()> {
             if !options.plain && tui::available() {
                 return tui::run(installer, direct, local_source, fetched);
             }
+            let _lock = InstallLock::acquire(&runtime_directory()?)?;
             let action = if direct == Some(tui::Action::Update)
                 && !installer.confirm("Also refresh Hype Niri desktop files?")?
             {
@@ -215,7 +218,6 @@ fn entry() -> Result<()> {
             } else {
                 None
             };
-            let _lock = InstallLock::acquire(&runtime_directory()?)?;
             if action == tui::Action::Packages {
                 installer.run_plain_package_update()
             } else if action == tui::Action::Update {
@@ -232,7 +234,10 @@ fn entry() -> Result<()> {
             println!("Installed {}", launcher.display());
             Ok(())
         }
-        Mode::Oomd => installer.setup_oomd(),
+        Mode::Oomd => {
+            let _lock = InstallLock::acquire(&runtime_directory()?)?;
+            installer.setup_oomd()
+        }
         Mode::Stealth(payload) => installer.install_stealth(&payload),
         Mode::Phase(name) => {
             let _lock = InstallLock::acquire(&runtime_directory()?)?;
@@ -243,11 +248,13 @@ fn entry() -> Result<()> {
                     "warp" => groups.push("warp".into()),
                     "stealth" => groups.push("stealth".into()),
                     "firewall" => groups.push("firewall".into()),
+                    "nvidia" => groups.push("hardware-nvidia".into()),
                     _ => {}
                 }
                 installer.optional_groups = Some(groups);
             }
-            installer.run_phase(&name)
+            installer.run_phase(&name)?;
+            installer.nvidia_outcome()
         }
         Mode::Help => unreachable!(),
     }
@@ -297,6 +304,7 @@ mod tests {
     #[test]
     fn manual_phase_interface_accepts_only_named_operations() {
         assert!(parse(&arguments(&["--phase", "user-dirs"])).is_ok());
+        assert!(parse(&arguments(&["--phase", "nvidia"])).is_ok());
         assert!(parse(&arguments(&["--phase", "arbitrary-command"])).is_err());
     }
 
@@ -313,6 +321,24 @@ mod tests {
         assert_eq!(parse(&arguments(&["install"])).unwrap().mode, Mode::Install);
         assert_eq!(parse(&arguments(&["update"])).unwrap().mode, Mode::Update);
         assert!(parse(&arguments(&["install", "update"])).is_err());
+    }
+
+    #[test]
+    fn only_stealth_installation_runs_as_root() {
+        for mode in [
+            Mode::Menu,
+            Mode::Install,
+            Mode::Update,
+            Mode::SetupCli,
+            Mode::Oomd,
+            Mode::Phase("system".into()),
+        ] {
+            assert!(wrong_user(&mode, true).is_some(), "{mode:?}");
+            assert!(wrong_user(&mode, false).is_none(), "{mode:?}");
+        }
+        let stealth = Mode::Stealth(PathBuf::from("/tmp/payload"));
+        assert!(wrong_user(&stealth, false).is_some());
+        assert!(wrong_user(&stealth, true).is_none());
     }
 
     #[test]

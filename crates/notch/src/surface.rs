@@ -1,6 +1,12 @@
 use gtk::cairo;
 
-pub fn rounded_region(x: i32, y: i32, width: i32, height: i32, radius: i32) -> cairo::Region {
+pub(crate) fn rounded_region(
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    radius: i32,
+) -> cairo::Region {
     let region = cairo::Region::create();
     if width <= 1 || height <= 1 {
         return region;
@@ -38,7 +44,7 @@ pub fn rounded_region(x: i32, y: i32, width: i32, height: i32, radius: i32) -> c
 mod tests {
     use super::*;
     #[test]
-    fn blur_rounds_corners_and_keeps_centre() {
+    fn input_region_rounds_corners_and_keeps_centre() {
         let region = rounded_region(10, 20, 400, 200, 22);
         assert!(!region.contains_point(10, 20));
         assert!(region.contains_point(32, 21));

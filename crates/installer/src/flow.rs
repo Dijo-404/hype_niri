@@ -1,4 +1,8 @@
-use crate::{Installer, Result, config::path_arg, error};
+use crate::{
+    Installer, Result,
+    config::{cargo_jobs_arg, path_arg},
+    error,
+};
 use std::{os::unix::fs::symlink, path::Path};
 
 const REPOSITORY: &str = "https://github.com/Dijo-404/hype_flow.git";
@@ -9,8 +13,21 @@ impl Installer {
         if !self.selected("hype-flow") {
             return Ok(());
         }
-        self.install_hype_flow(REVISION)
-            .map_err(|cause| error(format!("Hype Flow installation failed: {cause}")))
+        let installed = if self.user(".local/bin/hype-flow").is_file() {
+            self.hype_flow_shortcuts()
+        } else {
+            self.install_hype_flow(REVISION)
+        };
+        installed.map_err(|cause| error(format!("Hype Flow installation failed: {cause}")))
+    }
+
+    fn hype_flow_shortcuts(&self) -> Result<()> {
+        let niri_config = format!(
+            "NIRI_CONFIG={}",
+            path_arg(&self.user(".config/niri/config.kdl"))?
+        );
+        let flow = self.user(".local/bin/hype-flow");
+        self.command("env", &[&niri_config, path_arg(&flow)?, "--setup"])
     }
 
     pub(crate) fn update_hype_flow(&mut self) -> Result<()> {
@@ -29,7 +46,7 @@ impl Installer {
         ));
         let staging = tempfile::Builder::new().prefix("hype-flow-").tempdir()?;
         let checkout = staging.path().join("source");
-        let target = staging.path().join("target");
+        let (target, _lease) = self.cargo_cache(".cache/hype-niri/flow-target")?;
         let host = self.cargo_host()?;
         let repo = path_arg(&checkout)?;
         self.command("git", &["init", "--quiet", repo])?;
@@ -47,22 +64,20 @@ impl Installer {
             ],
         )?;
         self.command("git", &["-C", repo, "checkout", "--detach", "FETCH_HEAD"])?;
-        self.command(
-            "cargo",
-            &[
-                "build",
-                "--release",
-                "--locked",
-                "--jobs=2",
-                "--workspace",
-                "--target",
-                &host,
-                "--manifest-path",
-                path_arg(&checkout.join("Cargo.toml"))?,
-                "--target-dir",
-                path_arg(&target)?,
-            ],
-        )?;
+        let jobs = cargo_jobs_arg();
+        let manifest = checkout.join("Cargo.toml");
+        let mut args = vec!["build", "--release", "--locked"];
+        args.extend(jobs.as_deref());
+        args.extend([
+            "--workspace",
+            "--target",
+            &host,
+            "--manifest-path",
+            path_arg(&manifest)?,
+            "--target-dir",
+            path_arg(&target)?,
+        ]);
+        self.command("cargo", &args)?;
         // Hype Flow's install script reads the host release from source/target/release.
         symlink(target.join(host), checkout.join("target"))?;
         let prefix = format!("HYPE_FLOW_PREFIX={}", path_arg(&self.user(".local"))?);
@@ -70,13 +85,8 @@ impl Installer {
             "env",
             &[&prefix, "sh", path_arg(&checkout.join("tools/install.sh"))?],
         )?;
+        self.hype_flow_shortcuts()?;
         let flow = self.user(".local/bin/hype-flow");
-        let niri_config = format!(
-            "NIRI_CONFIG={}",
-            path_arg(&self.user(".config/niri/config.kdl"))?
-        );
-        self.command("env", &[&niri_config, path_arg(&flow)?, "--setup"])?;
-
         if std::env::var_os("NIRI_SOCKET").is_some_and(|socket| Path::new(&socket).exists())
             && let Err(cause) = self.command(
                 "niri",
@@ -95,5 +105,42 @@ impl Installer {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{Fake, installer};
+    use std::rc::Rc;
+
+    #[test]
+    fn installed_hype_flow_only_restores_its_niri_shortcuts() {
+        let home = tempfile::tempdir().unwrap();
+        let flow = home.path().join(".local/bin/hype-flow");
+        std::fs::create_dir_all(flow.parent().unwrap()).unwrap();
+        std::fs::write(&flow, "").unwrap();
+        let calls = Rc::default();
+        let installer = Installer {
+            source: home.path().into(),
+            home: home.path().into(),
+            root: home.path().into(),
+            optional_groups: Some(vec!["hype-flow".into()]),
+            ..installer(Fake {
+                calls: Rc::clone(&calls),
+                fixture: home.path().into(),
+            })
+        };
+        installer.setup_hype_flow().unwrap();
+        let config = home.path().join(".config/niri/config.kdl");
+        assert!(calls.borrow().prompts.is_empty());
+        assert_eq!(
+            calls.borrow().log,
+            [format!(
+                "env NIRI_CONFIG={} {} --setup",
+                config.display(),
+                flow.display()
+            )]
+        );
     }
 }

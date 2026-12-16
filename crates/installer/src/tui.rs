@@ -6,7 +6,8 @@ use crossterm::{
 use hype_install::{
     CommandOutput, Installer, ProcessRunner, Result, Runner,
     core::{
-        CONFIRM_TIMEOUT, FLOW_PHASES, InstallLock, PACKAGE_PHASES, PHASES, Phase, runtime_directory,
+        CONFIRM_TIMEOUT, FLOW_PHASES, InstallLock, PACKAGE_PHASES, PHASES, Phase, completion_hint,
+        runtime_directory,
     },
     error,
 };
@@ -30,12 +31,13 @@ use std::{
 mod view;
 
 const POLL: Duration = Duration::from_millis(100);
-const SUDO_REFRESH: Duration = Duration::from_secs(60);
+const FIRST_POLL: Duration = Duration::from_millis(5);
+const SUDO_REUSE: Duration = Duration::from_secs(1);
 const PROMPT: &str = "[hype-niri password]";
 const MAX_PASSWORD: usize = 256;
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Action {
+pub(crate) enum Action {
     Install,
     Update,
     Packages,
@@ -43,7 +45,7 @@ pub enum Action {
 }
 
 impl Action {
-    pub fn uses_managed_source(self, local_source: bool, fetched: bool) -> bool {
+    pub(crate) fn uses_managed_source(self, local_source: bool, fetched: bool) -> bool {
         matches!(self, Self::Install | Self::Update)
             && (fetched || !local_source || self == Self::Update)
     }
@@ -75,7 +77,7 @@ impl Action {
     }
 }
 
-pub fn available() -> bool {
+pub(crate) fn available() -> bool {
     let term = std::env::var_os("TERM");
     io::stdin().is_terminal()
         && io::stdout().is_terminal()
@@ -83,7 +85,7 @@ pub fn available() -> bool {
         && term.is_some_and(|term| !term.is_empty() && term != "dumb")
 }
 
-pub fn update_defaults(
+pub(crate) fn update_defaults(
     installer: &Installer,
     groups: &[(String, Vec<String>)],
 ) -> Result<Vec<String>> {
@@ -95,7 +97,7 @@ pub fn update_defaults(
         .collect())
 }
 
-pub fn run(
+pub(crate) fn run(
     mut installer: Installer,
     direct: Option<Action>,
     local_source: bool,
@@ -121,6 +123,7 @@ pub fn run(
     } else {
         Action::Install
     };
+    let _lock = InstallLock::acquire(&runtime_directory()?)?;
     let ui = Rc::new(RefCell::new(Ui::new()?));
     installer.runner = Box::new(TuiRunner(ui.clone()));
 
@@ -179,41 +182,36 @@ pub fn run(
         }
     }
 
-    let lock = runtime_directory().and_then(|directory| InstallLock::acquire(&directory));
-    let result = match &lock {
-        Ok(_) => {
-            let ready = ui
-                .borrow_mut()
-                .working(action.label(), "Checking sudo access");
-            ready
-                .and_then(|()| {
-                    if action == Action::Flow {
-                        Ok(())
-                    } else {
-                        TuiRunner(ui.clone()).authorize()
-                    }
-                })
-                .and_then(|()| {
-                    installer.run_phases(action.phases(), |index, name| {
-                        let mut ui = ui.borrow_mut();
-                        ui.phase = Some(index);
-                        ui.working(action.label(), name)
-                    })
-                })
-                .and_then(|()| {
-                    if action == Action::Update {
-                        ui.borrow_mut()
-                            .working(action.label(), "Refreshing the Hype CLI")?;
-                        installer.refresh_cli()?;
-                    }
-                    Ok(())
-                })
+    let mut cli = Ok(());
+    let result = if action == Action::Flow {
+        Ok(())
+    } else {
+        let ready = ui
+            .borrow_mut()
+            .working(action.label(), "Checking sudo access");
+        ready.and_then(|()| TuiRunner(ui.clone()).authorize())
+    }
+    .and_then(|()| {
+        installer.run_phases(action.phases(), |index, name| {
+            let mut ui = ui.borrow_mut();
+            ui.phase = Some(index);
+            ui.working(action.label(), name)
+        })
+    })
+    .and_then(|()| {
+        if matches!(action, Action::Install | Action::Update) {
+            ui.borrow_mut()
+                .working(action.label(), "Refreshing the Hype CLI")?;
+            cli = installer.refresh_cli();
         }
-        Err(cause) => Err(error(cause.to_string())),
-    };
+        Ok(())
+    });
     ui.borrow_mut().keep_alive = None;
     if let Err(cause) = result {
         let mut ui = ui.borrow_mut();
+        if let Some(notice) = &installer.nvidia {
+            ui.log(&notice.message, true);
+        }
         if let Some(backup) = &installer.backup {
             ui.log(
                 &format!("Configuration backup: {}", backup.display()),
@@ -226,17 +224,24 @@ pub fn run(
             true,
         )?;
         ui.screen.leave()?;
+        if let Some(notice) = &installer.nvidia {
+            eprintln!("{}", notice.message);
+        }
         if let Some(backup) = &installer.backup {
             eprintln!("Configuration backup: {}", backup.display());
         }
         return Err(cause);
     }
 
-    let mut summary = String::from(match action {
-        Action::Packages => "Restart when ready if system components were upgraded.",
-        Action::Flow => "Log out and back in if Hype Flow was already running.",
-        Action::Install | Action::Update => "Reboot when ready, then select niri-session.",
-    });
+    let mut summary = match action {
+        Action::Packages => "Restart when ready if system components were upgraded.".to_owned(),
+        Action::Flow => "Log out and back in if Hype Flow was already running.".to_owned(),
+        Action::Install | Action::Update => completion_hint(installer.nvidia.as_ref()),
+    };
+    let reboot_unsafe = installer.nvidia.as_ref().is_some_and(|n| n.reboot_unsafe);
+    if let Err(cause) = cli {
+        summary.push_str(&format!("\n{cause}"));
+    }
     if let Some(backup) = &installer.backup {
         summary.push_str(&format!("\nConfiguration backup: {}", backup.display()));
     }
@@ -246,14 +251,18 @@ pub fn run(
     let reboot = {
         let mut ui = ui.borrow_mut();
         ui.phase = Some(action.phases().len());
-        ui.finish(&format!("{} complete", action.title()), &summary, false)?
+        ui.finish(
+            &format!("{} complete", action.title()),
+            &summary,
+            reboot_unsafe,
+        )?
     };
     ui.borrow_mut().screen.leave()?;
     println!("{} complete. {summary}", action.title());
     if reboot {
         ProcessRunner.run("systemctl", &["reboot"])?;
     }
-    Ok(())
+    installer.nvidia_outcome()
 }
 
 struct TerminalOutput(Option<io::Stdout>);
@@ -337,6 +346,9 @@ impl Screen {
     }
 
     fn check_interrupt(&self) -> Result<()> {
+        if hype_install::shielded() {
+            return Ok(());
+        }
         if self.interrupted.load(Ordering::Relaxed) {
             return Err(error("Installation interrupted"));
         }
@@ -366,17 +378,17 @@ impl Screen {
             .div_ceil(1000) as u64)
     }
 
-    fn key(&self, wait: bool) -> Result<Option<KeyCode>> {
-        Ok(self.press(wait)?.map(|(code, _)| code))
+    fn key(&self, timeout: Option<Duration>) -> Result<Option<KeyCode>> {
+        Ok(self.press(timeout)?.map(|(code, _)| code))
     }
 
-    fn press(&self, wait: bool) -> Result<Option<(KeyCode, KeyModifiers)>> {
+    fn press(&self, timeout: Option<Duration>) -> Result<Option<(KeyCode, KeyModifiers)>> {
         let event = loop {
             self.check_interrupt()?;
-            if event::poll(POLL)? {
+            if event::poll(timeout.unwrap_or(POLL))? {
                 break event::read()?;
             }
-            if !wait {
+            if timeout.is_some() {
                 return Ok(None);
             }
         };
@@ -427,7 +439,8 @@ struct Ui {
     step_started: Instant,
     activity: String,
     replace_last: bool,
-    keep_alive: Option<KeepAlive>,
+    keep_alive: Option<hype_install::KeepAlive>,
+    sudo_valid_at: Option<Instant>,
 }
 
 impl Ui {
@@ -447,6 +460,7 @@ impl Ui {
             activity: String::new(),
             replace_last: false,
             keep_alive: None,
+            sudo_valid_at: None,
         })
     }
 
@@ -479,8 +493,10 @@ impl Ui {
         }
     }
 
-    fn keep_sudo_alive(&mut self) {
-        self.keep_alive.get_or_insert_with(KeepAlive::start);
+    fn sudo_valid(&mut self) {
+        self.sudo_valid_at = Some(Instant::now());
+        self.keep_alive
+            .get_or_insert_with(hype_install::KeepAlive::start);
     }
 
     fn working(&mut self, title: &str, message: &str) -> Result<()> {
@@ -502,7 +518,7 @@ impl Ui {
             if let Err(cause) = self.draw(page) {
                 break Err(cause);
             }
-            match self.screen.press(true) {
+            match self.screen.press(None) {
                 Ok(Some((KeyCode::Enter, _))) if !answer.is_empty() => return Ok(answer),
                 Ok(Some((KeyCode::Esc, _))) => {
                     break Err(error("Installation stopped without a sudo password"));
@@ -536,7 +552,7 @@ impl Ui {
             .unwrap_or(0);
         loop {
             self.draw(view::Page::Actions { choices, selected })?;
-            match self.screen.key(true)? {
+            match self.screen.key(None)? {
                 Some(KeyCode::Tab | KeyCode::Down | KeyCode::Char('j')) => {
                     selected = (selected + 1) % choices.len();
                 }
@@ -562,7 +578,7 @@ impl Ui {
                 checked: &checked,
                 cursor,
             })?;
-            match self.screen.key(true)? {
+            match self.screen.key(None)? {
                 Some(KeyCode::Enter | KeyCode::Tab) => {
                     let selected = groups
                         .iter()
@@ -595,7 +611,7 @@ impl Ui {
                 return Ok(true);
             }
             self.draw(view::Page::Review { extras, seconds })?;
-            match self.screen.key(false)? {
+            match self.screen.key(Some(POLL))? {
                 Some(KeyCode::Enter | KeyCode::Char('y' | 'Y')) => return Ok(true),
                 Some(KeyCode::Esc | KeyCode::BackTab | KeyCode::Char('q' | 'n' | 'N')) => {
                     return Ok(false);
@@ -629,7 +645,7 @@ impl Ui {
             self.draw(view::Page::Progress(view::Prompt::Confirm(
                 question, yes, seconds,
             )))?;
-            match self.screen.key(false)? {
+            match self.screen.key(Some(POLL))? {
                 Some(KeyCode::Enter) => return Ok(yes),
                 Some(KeyCode::Char('y' | 'Y')) => return Ok(true),
                 Some(KeyCode::Esc | KeyCode::Char('n' | 'N')) => return Ok(false),
@@ -648,7 +664,7 @@ impl Ui {
         self.scroll = 0;
         loop {
             self.draw(view::Page::Progress(view::Prompt::Input(question, &answer)))?;
-            match self.screen.key(true)? {
+            match self.screen.key(None)? {
                 Some(KeyCode::Enter) => return Ok(answer),
                 Some(KeyCode::Esc) => return Err(error("Installation interrupted")),
                 Some(KeyCode::Char(c)) if answer.len() < 128 => answer.push(c),
@@ -668,7 +684,7 @@ impl Ui {
         self.scroll = 0;
         loop {
             self.draw(view::Page::Progress(view::Prompt::Finished(failed)))?;
-            match self.screen.key(true)? {
+            match self.screen.key(None)? {
                 Some(KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q')) => return Ok(false),
                 Some(KeyCode::Char('r')) if !failed => {
                     if self.confirm("Restart the system now?", false)? {
@@ -682,47 +698,6 @@ impl Ui {
     }
 }
 
-struct KeepAlive {
-    stop: Arc<AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-impl KeepAlive {
-    fn start() -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
-        let flag = stop.clone();
-        let thread = std::thread::spawn(move || {
-            let mut waited = Duration::ZERO;
-            while !flag.load(Ordering::Relaxed) {
-                std::thread::sleep(POLL);
-                waited += POLL;
-                if waited >= SUDO_REFRESH {
-                    waited = Duration::ZERO;
-                    let _ = Command::new("sudo")
-                        .args(["-n", "-v"])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
-                }
-            }
-        });
-        Self {
-            stop,
-            thread: Some(thread),
-        }
-    }
-}
-
-impl Drop for KeepAlive {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
 fn wipe(text: &mut String) {
     let bytes = unsafe { text.as_mut_vec() };
     bytes.clear();
@@ -731,43 +706,38 @@ fn wipe(text: &mut String) {
 }
 
 fn command(program: &str, args: &[&str]) -> Command {
-    let mut command = Command::new(program);
-    command
-        .args(args)
-        .stdin(Stdio::piped())
-        .env("GIT_TERMINAL_PROMPT", "0");
+    let mut command = hype_install::spawn_command(program, args);
+    command.stdin(Stdio::null()).env("GIT_TERMINAL_PROMPT", "0");
     command
 }
 
-fn start(command: &mut Command) -> io::Result<Child> {
-    let mut child = command.spawn()?;
-    drop(child.stdin.take());
-    Ok(child)
-}
-
-fn last_line(text: &str) -> String {
-    text.lines()
-        .map(str::trim)
-        .rfind(|line| !line.is_empty())
-        .unwrap_or("sudo did not accept the password")
-        .to_owned()
+fn last_line(text: &str) -> Option<&str> {
+    text.lines().map(str::trim).rfind(|line| !line.is_empty())
 }
 
 struct TuiRunner(Rc<RefCell<Ui>>);
 
 impl TuiRunner {
     fn authorize(&self) -> Result<()> {
+        if self
+            .0
+            .borrow()
+            .sudo_valid_at
+            .is_some_and(|at| at.elapsed() < SUDO_REUSE)
+        {
+            return Ok(());
+        }
         if self.captured("sudo", &["-n", "-v"])?.success() {
-            self.0.borrow_mut().keep_sudo_alive();
+            self.0.borrow_mut().sudo_valid();
             return Ok(());
         }
         let errors = tempfile::NamedTempFile::new()?;
         let mut reader = errors.reopen()?;
         let mut child = command("sudo", &["-S", "-p", PROMPT, "-v"])
-            .stdout(Stdio::null())
+            .stdin(Stdio::piped())
+            .stdout(errors.as_file().try_clone()?)
             .stderr(errors.as_file().try_clone()?)
             .spawn()?;
-        self.0.borrow_mut().activity = "Checking the password".into();
         let result = self.answer(&mut child, &mut reader);
         self.0.borrow_mut().activity.clear();
         if result.is_err() && child.try_wait().ok().flatten().is_none() {
@@ -785,7 +755,7 @@ impl TuiRunner {
         }
         let mut ui = self.0.borrow_mut();
         ui.log("Password accepted", false);
-        ui.keep_sudo_alive();
+        ui.sudo_valid();
         Ok(())
     }
 
@@ -793,6 +763,7 @@ impl TuiRunner {
         let mut input = child.stdin.take();
         let mut bytes = Vec::new();
         let mut asked = 0;
+        let mut delay = FIRST_POLL;
         loop {
             reader.read_to_end(&mut bytes)?;
             let text = String::from_utf8_lossy(&bytes);
@@ -800,7 +771,11 @@ impl TuiRunner {
             if prompts > asked {
                 asked = prompts;
                 let before = text[..text.rfind(PROMPT).unwrap_or(0)].replace(PROMPT, "");
-                let problem = (asked > 1).then(|| last_line(&before));
+                let problem = (asked > 1).then(|| {
+                    last_line(&before)
+                        .unwrap_or("sudo did not accept the password")
+                        .to_owned()
+                });
                 let mut password = self.0.borrow_mut().password(problem.as_deref())?;
                 if let Some(pipe) = input.as_mut() {
                     let _ = pipe
@@ -808,6 +783,7 @@ impl TuiRunner {
                         .and(pipe.write_all(b"\n"));
                 }
                 wipe(&mut password);
+                delay = FIRST_POLL;
                 continue;
             }
             if let Some(status) = child.try_wait()? {
@@ -817,31 +793,31 @@ impl TuiRunner {
                     Err(error(format!(
                         "sudo did not accept the password: {}",
                         last_line(&text.replace(PROMPT, ""))
+                            .unwrap_or("sudo did not accept the password")
                     )))
                 };
             }
-            self.0
-                .borrow_mut()
-                .draw(view::Page::Progress(view::Prompt::Working))?;
-            self.0.borrow().screen.key(false)?;
+            let mut ui = self.0.borrow_mut();
+            text.rsplit(PROMPT)
+                .next()
+                .and_then(last_line)
+                .unwrap_or("Checking the password")
+                .clone_into(&mut ui.activity);
+            ui.draw(view::Page::Progress(view::Prompt::Working))?;
+            drop(ui);
+            self.0.borrow().screen.key(Some(delay))?;
+            delay = (delay * 2).min(POLL);
         }
     }
 
     fn privileged<'a>(&self, program: &str, args: &[&'a str]) -> Result<Vec<&'a str>> {
-        let mut args = args.to_vec();
-        match program {
-            "sudo" => {
-                self.authorize()?;
-                args.insert(0, "-n");
-            }
-            "yay" => {
-                self.authorize()?;
-                args.splice(1.min(args.len())..1.min(args.len()), ["--sudoflags", "-n"]);
-            }
-            "env" => self.authorize()?,
-            _ => {}
+        if matches!(program, "sudo" | "yay") || (program == "env" && args.contains(&"makepkg")) {
+            self.authorize()?;
         }
-        Ok(args)
+        if program == "sudo" {
+            self.0.borrow_mut().sudo_valid_at = Some(Instant::now());
+        }
+        Ok(hype_install::no_prompt(program, args))
     }
 
     fn wait(
@@ -850,13 +826,18 @@ impl TuiRunner {
         mut read: impl FnMut(&mut Ui, bool) -> io::Result<()>,
     ) -> Result<ExitStatus> {
         let mut stopping = false;
+        let mut delay = FIRST_POLL;
         let result = (|| {
             loop {
                 let status = child.try_wait()?;
                 {
                     let mut ui = self.0.borrow_mut();
-                    read(&mut ui, status.is_some())?;
-                    ui.draw(view::Page::Progress(view::Prompt::Working))?;
+                    let shown = read(&mut ui, status.is_some())
+                        .map_err(Into::into)
+                        .and_then(|()| ui.draw(view::Page::Progress(view::Prompt::Working)));
+                    if !hype_install::shielded() {
+                        shown?;
+                    }
                 }
                 if let Some(status) = status {
                     return if stopping {
@@ -869,17 +850,19 @@ impl TuiRunner {
                     std::thread::sleep(POLL);
                     continue;
                 }
-                let key = self.0.borrow().screen.key(false);
+                let key = self.0.borrow().screen.key(Some(delay));
+                delay = (delay * 2).min(POLL);
                 match key {
                     Ok(Some(key)) => self.0.borrow_mut().navigate_log(key),
                     Ok(None) => {}
-                    Err(_) => {
+                    Err(_) if !hype_install::shielded() => {
                         unsafe { libc::kill(0, libc::SIGINT) };
                         self.0
                             .borrow_mut()
                             .log("Stopping after the current command exits", true);
                         stopping = true;
                     }
+                    Err(_) => std::thread::sleep(POLL),
                 }
             }
         })();
@@ -895,11 +878,10 @@ impl TuiRunner {
     fn captured(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
         let mut stdout = tempfile::tempfile()?;
         let mut stderr = tempfile::tempfile()?;
-        let mut child = start(
-            command(program, args)
-                .stdout(stdout.try_clone()?)
-                .stderr(stderr.try_clone()?),
-        )?;
+        let mut child = command(program, args)
+            .stdout(stdout.try_clone()?)
+            .stderr(stderr.try_clone()?)
+            .spawn()?;
         self.0.borrow_mut().activity = command_line(program, args);
         let status = self.wait(&mut child, |_, _| Ok(()));
         self.0.borrow_mut().activity.clear();
@@ -930,11 +912,10 @@ impl TuiRunner {
                 (file.as_file().try_clone()?, file.reopen()?)
             }
         };
-        let mut child = start(
-            command(program, args)
-                .stdout(sink.try_clone()?)
-                .stderr(sink),
-        )?;
+        let mut child = command(program, args)
+            .stdout(sink.try_clone()?)
+            .stderr(sink)
+            .spawn()?;
         self.0.borrow_mut().activity = command_line(program, args);
         let mut pending = Vec::new();
         let status = self.wait(&mut child, |ui, finished| {
@@ -1058,6 +1039,11 @@ impl Runner for TuiRunner {
         self.0.borrow_mut().confirm(prompt, false)
     }
 
+    fn shield(&self, active: bool) -> Result<()> {
+        hype_install::set_shielded(active);
+        Ok(())
+    }
+
     fn confirm_explicit(&self, prompt: &str) -> Result<bool> {
         self.0.borrow_mut().confirm(prompt, true)
     }
@@ -1082,23 +1068,49 @@ impl Runner for TuiRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{Calls, Fake, installer};
+
+    #[test]
+    fn shielded_install_ignores_interrupts() {
+        let screen = Screen {
+            terminal: Terminal::with_options(
+                CrosstermBackend::new(TerminalOutput(None)),
+                ratatui::TerminalOptions {
+                    viewport: ratatui::Viewport::Fixed(Rect::default()),
+                },
+            )
+            .unwrap(),
+            active: false,
+            interrupted: Arc::new(AtomicBool::new(true)),
+            signals: Vec::new(),
+        };
+        {
+            let _shield = hype_install::ShieldTest::lock();
+            hype_install::set_shielded(true);
+            assert!(screen.check_interrupt().is_ok());
+        }
+        assert!(screen.check_interrupt().is_err());
+    }
 
     #[test]
     fn update_preselects_saved_groups_still_in_the_manifest() {
         let home = tempfile::tempdir().unwrap();
+        let calls = std::rc::Rc::default();
         let mut installer = Installer {
             source: home.path().into(),
             home: home.path().into(),
             root: home.path().into(),
-            backup: None,
-            runner: Box::new(ProcessRunner),
-            optional_groups: None,
-            build_dir: None,
+            ..installer(Fake {
+                calls: std::rc::Rc::clone(&calls),
+                fixture: home.path().into(),
+            })
         };
         let groups = vec![("firefox".into(), vec![]), ("docker".into(), vec![])];
         assert!(update_defaults(&installer, &groups).unwrap().is_empty());
         installer.optional_groups = Some(vec!["retired".into(), "docker".into()]);
         installer.save_optional_groups().unwrap();
         assert_eq!(update_defaults(&installer, &groups).unwrap(), ["docker"]);
+        let calls: std::cell::Ref<Calls> = calls.borrow();
+        assert!(calls.log.is_empty() && calls.prompts.is_empty());
     }
 }

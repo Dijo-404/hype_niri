@@ -84,6 +84,8 @@ impl Pulse {
             }
         }
         if operation.get_state() != OperationState::Done {
+            // libpulse-binding frees an uncalled callback only in cancel(), not on drop.
+            operation.cancel();
             return Err(io::Error::other("Audio request cancelled"));
         }
         Ok(())

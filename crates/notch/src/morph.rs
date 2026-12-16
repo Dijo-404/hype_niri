@@ -1,6 +1,12 @@
 use gtk::{glib, graphene, gsk, prelude::*, subclass::prelude::*};
 use std::cell::{Cell, OnceCell, RefCell};
 
+pub(crate) const WIDTH: i32 = 400;
+// Matches the border-radius of #notch-morph in style.css.
+pub(crate) const RADIUS: i32 = 22;
+pub(crate) const PILL: (f64, f64) = (76.0, 8.0);
+const MORPH_US: f64 = 150_000.0;
+
 mod imp {
     use super::*;
     #[derive(Default)]
@@ -45,16 +51,17 @@ mod imp {
         }
         fn size_allocate(&self, width: i32, _: i32, _: i32) {
             if let Some(child) = self.child.get() {
-                let height = child.measure(gtk::Orientation::Vertical, 400).1;
+                let height = child.measure(gtk::Orientation::Vertical, WIDTH).1;
                 let header = self.header.get().max(9);
                 // Below peek height the content rides the bottom edge, so the pill stays
                 // empty and the header slides down as the shape grows.
-                let shown = ((self.size.get().1 - 8.0) / f64::from(header - 8)).clamp(0.0, 1.0);
+                let shown =
+                    ((self.size.get().1 - PILL.1) / (f64::from(header) - PILL.1)).clamp(0.0, 1.0);
                 let transform = gsk::Transform::new().translate(&graphene::Point::new(
-                    (width - 400) as f32 / 2.0,
+                    (width - WIDTH) as f32 / 2.0,
                     -((1.0 - shown) * f64::from(header)).round() as f32,
                 ));
-                child.allocate(400, height, -1, Some(transform));
+                child.allocate(WIDTH, height, -1, Some(transform));
             }
         }
         #[allow(deprecated)] // Named colors preserve the existing GTK stylesheet.
@@ -65,7 +72,7 @@ mod imp {
             if width <= 1.0 || height <= 1.0 {
                 return;
             }
-            let radius = 22.0_f32.min(width / 2.0).min(height / 2.0);
+            let radius = (RADIUS as f32).min(width / 2.0).min(height / 2.0);
             let bounds = graphene::Rect::new(0.0, 0.0, width, height);
             let rounded = gsk::RoundedRect::from_rect(bounds, radius);
             let style = obj.style_context();
@@ -95,8 +102,8 @@ impl Morph {
         let obj: Self = glib::Object::new();
         obj.set_widget_name("notch-morph");
         obj.set_halign(gtk::Align::Center);
-        obj.imp().size.set((76.0, 8.0));
-        obj.imp().target.set((76.0, 8.0));
+        obj.imp().size.set(PILL);
+        obj.imp().target.set(PILL);
         child.set_parent(&obj);
         obj.imp().child.set(child.as_ref().clone()).unwrap();
         obj
@@ -125,7 +132,7 @@ impl Morph {
                     return glib::ControlFlow::Break;
                 };
                 let imp = obj.imp();
-                let t = (clock.frame_time() - imp.start.get()) as f64 / 150_000.0;
+                let t = (clock.frame_time() - imp.start.get()) as f64 / MORPH_US;
                 let p = crate::model::ease(t);
                 let (x, y) = imp.from.get();
                 let (width, height) = imp.target.get();

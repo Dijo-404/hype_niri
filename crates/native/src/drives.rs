@@ -1,4 +1,8 @@
-use crate::{Result, bus, dialog, err, notify, runtime};
+use crate::{
+    Context, Result,
+    bus::{self, Properties},
+    dialog, err, notify, runtime,
+};
 use gtk::{gio, glib, prelude::*};
 use std::{
     collections::{HashMap, HashSet},
@@ -13,7 +17,6 @@ const ROOT: &str = "/org/freedesktop/UDisks2";
 const BLOCK: &str = "org.freedesktop.UDisks2.Block";
 const FILESYSTEM: &str = "org.freedesktop.UDisks2.Filesystem";
 const ENCRYPTED: &str = "org.freedesktop.UDisks2.Encrypted";
-type Properties = HashMap<String, glib::Variant>;
 type Interfaces = HashMap<String, Properties>;
 type Objects = HashMap<glib::variant::ObjectPath, Interfaces>;
 async fn objects(conn: &gio::DBusConnection) -> Result<Objects> {
@@ -34,12 +37,17 @@ async fn objects(conn: &gio::DBusConnection) -> Result<Objects> {
 fn text<'a>(properties: &'a Properties, key: &str) -> Option<&'a str> {
     properties.get(key)?.str()
 }
-fn bytes_path(value: &glib::Variant) -> Option<PathBuf> {
-    let mut bytes = value.get::<Vec<u8>>()?;
+fn ignored(block: &Properties) -> bool {
+    block
+        .get("HintIgnore")
+        .and_then(|v| v.get::<bool>())
+        .unwrap_or(false)
+}
+fn trim_nul(mut bytes: Vec<u8>) -> PathBuf {
     while bytes.last() == Some(&0) {
         bytes.pop();
     }
-    Some(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
+    PathBuf::from(OsString::from_vec(bytes))
 }
 fn mounts(interfaces: &Interfaces) -> Vec<PathBuf> {
     interfaces
@@ -48,12 +56,7 @@ fn mounts(interfaces: &Interfaces) -> Vec<PathBuf> {
         .and_then(|v| v.get::<Vec<Vec<u8>>>())
         .unwrap_or_default()
         .into_iter()
-        .map(|mut bytes| {
-            while bytes.last() == Some(&0) {
-                bytes.pop();
-            }
-            PathBuf::from(std::ffi::OsString::from_vec(bytes))
-        })
+        .map(trim_nul)
         .filter(|p| !p.as_os_str().is_empty())
         .collect()
 }
@@ -64,11 +67,11 @@ fn supported(fstype: &str) -> bool {
     )
 }
 fn sanitize_name(name: &str) -> String {
-    let value = name
+    let mut value = name
         .replace(['/', '\\'], "-")
-        .replace(['\n', '\r', '\t'], " ")
-        .trim()
-        .to_owned();
+        .replace(['\n', '\r', '\t'], " ");
+    value.truncate(value.floor_char_boundary(200));
+    let value = value.trim().to_owned();
     if value.is_empty() || value == "." || value == ".." {
         "Drive".into()
     } else {
@@ -105,11 +108,21 @@ fn mountinfo_paths(contents: &[u8]) -> Vec<PathBuf> {
     mounts.dedup();
     mounts
 }
+fn replace_link(root: &Path, target: &Path, destination: &Path) -> std::io::Result<()> {
+    let path = tempfile::Builder::new()
+        .prefix(".drive-link-")
+        .tempfile_in(root)
+        .context(root.display())?
+        .into_temp_path();
+    fs::remove_file(&path).context(path.display())?;
+    symlink(target, &path).context(path.display())?;
+    fs::rename(&path, destination).context(destination.display())
+}
 fn links(root: &Path, media: &Path, devices: &Objects, kernel_mounts: &[PathBuf]) -> Result<()> {
-    fs::create_dir_all(root)?;
-    for entry in fs::read_dir(root)?.flatten() {
-        if entry.file_type()?.is_symlink() && !entry.path().exists() {
-            fs::remove_file(entry.path())?;
+    for entry in fs::read_dir(root).context(root.display())?.flatten() {
+        let path = entry.path();
+        if entry.file_type().context(path.display())?.is_symlink() && !path.exists() {
+            fs::remove_file(&path).context(path.display())?;
         }
     }
     let mut entries: Vec<_> = devices.iter().collect();
@@ -133,6 +146,7 @@ fn links(root: &Path, media: &Path, devices: &Objects, kernel_mounts: &[PathBuf]
 
     let mut linked = HashSet::new();
     let mut used = HashSet::new();
+    let mut failed = None;
     for (mount, label) in &candidates {
         if !mount.starts_with(media) || mount == media || !linked.insert(mount) {
             continue;
@@ -148,16 +162,11 @@ fn links(root: &Path, media: &Path, devices: &Objects, kernel_mounts: &[PathBuf]
             suffix += 1;
         }
         used.insert(name.clone());
-        let destination = root.join(name);
-        let temporary = tempfile::Builder::new()
-            .prefix(".drive-link-")
-            .tempfile_in(root)?;
-        let path = temporary.into_temp_path();
-        fs::remove_file(&path)?;
-        symlink(mount, &path)?;
-        fs::rename(&path, destination)?;
+        if let Err(error) = replace_link(root, mount, &root.join(name)) {
+            failed.get_or_insert(error);
+        }
     }
-    Ok(())
+    failed.map_or(Ok(()), |error| Err(error.into()))
 }
 async fn mount(conn: &gio::DBusConnection, path: &str, fstype: &str) -> Result<()> {
     let options = Properties::new();
@@ -209,7 +218,7 @@ async fn unlock(conn: &gio::DBusConnection, devices: &Objects) -> Result<()> {
         let Some(block) = interfaces.get(BLOCK) else {
             continue;
         };
-        if text(block, "IdType") != Some("crypto_LUKS") {
+        if text(block, "IdType") != Some("crypto_LUKS") || ignored(block) {
             continue;
         }
         let name = interfaces
@@ -221,7 +230,8 @@ async fn unlock(conn: &gio::DBusConnection, devices: &Objects) -> Result<()> {
             .unwrap_or_else(|| {
                 block
                     .get("PreferredDevice")
-                    .and_then(bytes_path)
+                    .and_then(|v| v.get::<Vec<u8>>())
+                    .map(trim_nul)
                     .unwrap_or_default()
                     .display()
                     .to_string()
@@ -257,15 +267,15 @@ async fn unlock(conn: &gio::DBusConnection, devices: &Objects) -> Result<()> {
     }
     Ok(())
 }
-pub async fn run(_command: &str, args: &[String]) -> Result<()> {
+pub async fn run(args: &[String]) -> Result<()> {
     if !args.is_empty() {
         return Err(err("Usage: hype-control open-drives"));
     }
-    let Some(_lock) = runtime::lock("hype-open-drives.lock", Duration::ZERO)? else {
+    let Some(lock) = runtime::lock("hype-open-drives.lock", Duration::ZERO)? else {
         return Ok(());
     };
-    let root = runtime::home()?.join("drives");
-    fs::create_dir_all(&root)?;
+    let root = glib::home_dir().join("drives");
+    fs::create_dir_all(&root).context(root.display())?;
     let mut snapshot = Objects::new();
     let mounting: Result<()> = async {
         let manager = bus::system().await;
@@ -284,12 +294,8 @@ pub async fn run(_command: &str, args: &[String]) -> Result<()> {
                                     continue;
                                 };
                                 let fstype = text(block, "IdType").unwrap_or_default();
-                                let ignored = block
-                                    .get("HintIgnore")
-                                    .and_then(|v| v.get::<bool>())
-                                    .unwrap_or(false);
                                 if supported(fstype)
-                                    && !ignored
+                                    && !ignored(block)
                                     && interfaces.contains_key(FILESYSTEM)
                                     && mounts(interfaces).is_empty()
                                     && tried.insert(path.clone())
@@ -341,8 +347,7 @@ pub async fn run(_command: &str, args: &[String]) -> Result<()> {
         Ok(())
     }
     .await;
-    let media = PathBuf::from("/run/media")
-        .join(std::env::var_os("USER").unwrap_or_else(|| runtime::uid().to_string().into()));
+    let media = PathBuf::from("/run/media").join(glib::user_name());
     let kernel_mounts = fs::read("/proc/self/mountinfo").map(|contents| mountinfo_paths(&contents));
     let aliases = links(
         &root,
@@ -353,7 +358,7 @@ pub async fn run(_command: &str, args: &[String]) -> Result<()> {
     let mounting = mounting
         .and(aliases)
         .and(kernel_mounts.map(drop).map_err(Into::into));
-    drop(_lock);
+    drop(lock);
     let uri = gio::File::for_path(root).uri();
     let launched =
         gio::AppInfo::launch_default_for_uri_future(&uri, None::<&gio::AppLaunchContext>).await;
@@ -378,6 +383,9 @@ mod tests {
         assert_eq!(sanitize_name(" ../a\\b\n "), "..-a-b");
         assert_eq!(sanitize_name(".."), "Drive");
         assert_eq!(sanitize_name("\n\t"), "Drive");
+        let long = sanitize_name(&"é".repeat(300));
+        assert_eq!(long.len(), 200);
+        assert!(long.chars().all(|c| c == 'é'));
     }
     #[test]
     fn mount_links_keep_real_files_and_deduplicate() {

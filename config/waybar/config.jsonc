@@ -37,15 +37,17 @@
   },
 
   "custom/caffeine": {
-    "exec": "~/.config/scripts/hype-control caffeine",
+    "exec": "~/.config/scripts/hype-status caffeine",
+    "exec-on-event": false,
     "return-type": "json",
     "interval": "once",
     "format": "{}",
-    "on-click": "~/.config/scripts/hype-control caffeine toggle",
+    "on-click": "~/.config/scripts/hype-status caffeine toggle",
     "signal": 15
   },
   "custom/power-profile": {
-    "exec": "~/.config/scripts/hype-control power-profile",
+    "exec": "~/.config/scripts/hype-status power-profile",
+    "exec-on-event": false,
     "return-type": "json",
     "interval": "once",
     "format": "{icon}",
@@ -55,19 +57,19 @@
   },
 
   "clock": {
-    "interval": 30,
+    "interval": 60,
     "format": "<span line_height='0.8'>{:%H:%M<span size='1pt'>\n</span><span size='8.4pt' color='#aaaaaa'>%A, %d/%m</span>}</span>",
     "tooltip-format": "<big>{:%A, %B %d}</big>\n<tt><small>{calendar}</small></tt>"
   },
 
   "group/cpu-group": {
     "orientation": "inherit",
-    "modules": ["cpu", "custom/cpu-label"]
+    "modules": ["cpu_usage", "custom/cpu-label"]
   },
   "custom/cpu-label": {
     "format": "cpu"
   },
-  "cpu": {
+  "cpu_usage": {
     "interval": 3,
     "states": { "single-digit": 0, "multi-digit": 10 },
     "format": "{usage}%",
@@ -134,8 +136,8 @@
     "on-click-right": "~/.config/scripts/hype-control hotspot menu"
   },
   "image#stealth": {
-    "exec": "~/.config/scripts/hype-control stealth-indicator",
-    "interval": 30,
+    "exec": "~/.config/scripts/hype-status stealth-indicator",
+    "interval": 300,
     "signal": 18,
     "size": 15
   },
@@ -155,16 +157,16 @@
     },
     "tooltip": true,
     "tooltip-format": "Volume: {volume}%",
-    "on-click": "~/.config/scripts/hype-control volume mute",
+    "on-click": "~/.config/scripts/hype-status volume mute",
     "on-click-right": "~/.config/scripts/hype-control launch-default audio",
-    "on-scroll-up": "~/.config/scripts/hype-control volume up",
-    "on-scroll-down": "~/.config/scripts/hype-control volume down"
+    "on-scroll-up": "~/.config/scripts/hype-status volume up",
+    "on-scroll-down": "~/.config/scripts/hype-status volume down"
   },
   "pulseaudio#microphone": {
     "format": "{format_source}",
     "format-source": "󰍬",
     "format-source-muted": "󰍭",
-    "on-click": "~/.config/scripts/hype-control mic mute",
+    "on-click": "~/.config/scripts/hype-status mic mute",
     "tooltip": true,
     "tooltip-format": "{source_desc} | Volume: {source_volume}%"
   },

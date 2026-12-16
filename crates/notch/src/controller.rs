@@ -1,7 +1,7 @@
 use crate::{
     model::{FocusTimer, Stopwatch, Weather, WriteQueue},
     services::{Audio, Backlight, Media},
-    shelf::{CachedFile, Shelf},
+    shelf::{CachedFile, MAX_ITEMS, Shelf},
     ui::{State, View},
 };
 use gtk::{gio, glib, prelude::*};
@@ -11,11 +11,11 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     rc::Rc,
-    time::{Duration, Instant},
+    time::{Duration, SystemTime},
 };
 
 #[derive(Clone, Debug)]
-pub struct FlowState {
+pub(crate) struct FlowState {
     pub state: String,
     pub message: String,
     pub level: f64,
@@ -32,10 +32,13 @@ impl Default for FlowState {
     }
 }
 impl FlowState {
-    pub fn recording(&self) -> bool {
+    pub(crate) fn recording(&self) -> bool {
         matches!(self.state.as_str(), "recording" | "starting")
     }
-    pub fn parse(value: &glib::Variant) -> Option<Self> {
+    fn same_but_level(&self, next: &Self) -> bool {
+        self.state == next.state && self.message == next.message && self.visible == next.visible
+    }
+    fn parse(value: &glib::Variant) -> Option<Self> {
         let (state, message, level, _elapsed, visible) =
             value.get::<(String, String, f64, f64, bool)>()?;
         Some(Self {
@@ -51,9 +54,9 @@ impl FlowState {
     }
 }
 
-pub type LevelRequest = (f64, Option<Backlight>);
+type LevelRequest = (f64, Option<Backlight>);
 
-pub struct Controller {
+pub(crate) struct Controller {
     pub audio: Audio,
     pub volume_writes: RefCell<WriteQueue<LevelRequest>>,
     pub brightness_writes: RefCell<WriteQueue<LevelRequest>>,
@@ -69,7 +72,8 @@ pub struct Controller {
     pub flow_enabled: Cell<bool>,
     pub media: RefCell<BTreeMap<String, gio::DBusProxy>>,
     pub selected: RefCell<Option<gio::DBusProxy>>,
-    clock: RefCell<Option<(glib::SourceId, Duration)>>,
+    last_media: RefCell<Media>,
+    clock: RefCell<Option<glib::SourceId>>,
     shelf: RefCell<Shelf>,
     shelf_source: RefCell<Option<glib::SourceId>>,
     weather_source: RefCell<Option<glib::SourceId>>,
@@ -77,19 +81,21 @@ pub struct Controller {
     flow_watch: RefCell<Option<gio::WatcherId>>,
     bus_signal: RefCell<Option<gio::SignalSubscription>>,
     bluetooth_signal: RefCell<Option<gio::SignalSubscription>>,
+    sleep_signal: RefCell<Option<gio::SignalSubscription>>,
     weather_busy: Cell<bool>,
     hold: RefCell<Option<gio::ApplicationHoldGuard>>,
 }
 impl Controller {
-    pub fn new(app: &gtk::Application) -> Rc<Self> {
+    pub(crate) fn new(app: &gtk::Application) -> Rc<Self> {
+        let (timer, stopwatch) = restore_clocks().unwrap_or_default();
         let this = Rc::new(Self {
             app: app.clone(),
             audio: Audio::default(),
             volume_writes: RefCell::new(WriteQueue::default()),
             brightness_writes: RefCell::new(WriteQueue::default()),
             views: RefCell::new(Vec::new()),
-            timer: RefCell::new(FocusTimer::default()),
-            stopwatch: RefCell::new(Stopwatch::default()),
+            timer: RefCell::new(timer),
+            stopwatch: RefCell::new(stopwatch),
             weather: RefCell::new(None),
             weather_loaded: Cell::new(false),
             flow: RefCell::new(FlowState::default()),
@@ -98,6 +104,7 @@ impl Controller {
             flow_enabled: Cell::new(!flow_off().exists()),
             media: RefCell::new(BTreeMap::new()),
             selected: RefCell::new(None),
+            last_media: RefCell::new(Media::default()),
             clock: RefCell::new(None),
             shelf: RefCell::new(Shelf::default()),
             shelf_source: RefCell::new(None),
@@ -106,6 +113,7 @@ impl Controller {
             flow_watch: RefCell::new(None),
             bus_signal: RefCell::new(None),
             bluetooth_signal: RefCell::new(None),
+            sleep_signal: RefCell::new(None),
             weather_busy: Cell::new(false),
             hold: RefCell::new(Some(app.hold())),
         });
@@ -114,12 +122,21 @@ impl Controller {
         this.sync_monitors();
         let monitors = gtk::gdk::Display::default().unwrap().monitors();
         let weak = Rc::downgrade(&this);
-        monitors.connect_items_changed(move |_, _, _, _| {
+        monitors.connect_items_changed(move |_, _, _, added| {
             if let Some(this) = weak.upgrade() {
                 this.sync_monitors();
+                if added > 0 {
+                    let weak = weak.clone();
+                    glib::timeout_add_local_once(OUTPUT_SETTLE, move || {
+                        if weak.upgrade().is_some() {
+                            sync_wallpaper();
+                        }
+                    });
+                }
             }
         });
         this.start_services();
+        this.sync_clocks();
         this
     }
     fn sync_monitors(self: &Rc<Self>) {
@@ -150,35 +167,48 @@ impl Controller {
             view.window.present();
             view.refresh_clocks();
             view.refresh_weather();
-            view.refresh_media(&self.media_state());
+            view.refresh_media(&self.select_media());
             view.refresh_flow();
             view.refresh_shelf(&self.shelf_files());
         }
     }
-    pub fn shelf_files(&self) -> Vec<Rc<CachedFile>> {
+    pub(crate) fn shelf_files(&self) -> Vec<Rc<CachedFile>> {
         self.shelf.borrow().files()
     }
-    pub fn store_files(self: &Rc<Self>, files: Vec<CachedFile>) {
-        if !files.is_empty() {
-            self.shelf.borrow_mut().add(files, Instant::now());
-            self.sync_shelf();
-        }
+    pub(crate) fn shelf_room(&self) -> usize {
+        MAX_ITEMS.saturating_sub(self.shelf_files().len())
     }
-    pub fn remove_file(self: &Rc<Self>, path: &Path) {
+    pub(crate) fn store_files(self: &Rc<Self>, files: Vec<CachedFile>) -> bool {
+        if files.is_empty() {
+            return true;
+        }
+        let stored = self.shelf.borrow_mut().add(files, SystemTime::now());
+        self.sync_shelf();
+        stored
+    }
+    pub(crate) fn remove_file(self: &Rc<Self>, path: &Path) {
         if self.shelf.borrow_mut().remove(path) {
             self.sync_shelf();
         }
     }
-    pub fn clear_files(self: &Rc<Self>) {
+    pub(crate) fn clear_files(self: &Rc<Self>) {
         self.shelf.take();
         self.sync_shelf();
+    }
+    pub(crate) fn keep_state(&self) {
+        self.shelf.take().keep();
+        let clocks = crate::model::clocks_text(&self.timer.borrow(), &self.stopwatch.borrow());
+        if let Err(error) = clocks_file()
+            .and_then(|path| hype_desktop::runtime::atomic_write(&path, clocks.as_bytes()))
+        {
+            eprintln!("Could not keep the notch timers: {error}");
+        }
     }
     fn sync_shelf(self: &Rc<Self>) {
         if let Some(source) = self.shelf_source.take() {
             source.remove();
         }
-        let now = Instant::now();
-        self.shelf.borrow_mut().expire(now);
+        self.shelf.borrow_mut().expire(SystemTime::now());
         let files = self.shelf_files();
         for view in self.views.borrow().iter() {
             view.refresh_shelf(&files);
@@ -186,7 +216,8 @@ impl Controller {
         if let Some(expires) = self.shelf.borrow().next_expiry() {
             let weak = Rc::downgrade(self);
             let delay = expires
-                .saturating_duration_since(Instant::now())
+                .duration_since(SystemTime::now())
+                .unwrap_or_default()
                 .max(Duration::from_millis(1));
             *self.shelf_source.borrow_mut() =
                 Some(glib::timeout_add_local_once(delay, move || {
@@ -197,7 +228,7 @@ impl Controller {
                 }));
         }
     }
-    pub fn notify(&self, completed: Option<&str>) {
+    pub(crate) fn notify(&self, completed: Option<&str>) {
         let Some(phase) = completed else {
             return;
         };
@@ -210,56 +241,40 @@ impl Controller {
         self.app
             .send_notification(Some("focus-timer"), &notification);
     }
-    pub fn sync_clocks(self: &Rc<Self>) {
-        for view in self.views.borrow().iter() {
-            view.refresh_clocks();
-        }
-        let interval = self.clock_interval();
-        if self.clock.borrow().as_ref().map(|(_, current)| *current) == interval {
-            return;
-        }
-        if let Some((source, _)) = self.clock.take() {
+    pub(crate) fn sync_clocks(self: &Rc<Self>) {
+        self.update_clocks(true);
+    }
+    fn update_clocks(self: &Rc<Self>, hidden_too: bool) {
+        if let Some(source) = self.clock.take() {
             source.remove();
         }
-        let Some(interval) = interval else {
+        let now = crate::model::now();
+        let completed = self.timer.borrow_mut().update(now);
+        self.notify(completed);
+        let views = self.views.borrow();
+        for view in views.iter() {
+            if hidden_too || view.state.get() != State::Hidden {
+                view.refresh_clocks();
+            }
+        }
+        let visible = views.iter().any(|view| view.state.get() != State::Hidden);
+        drop(views);
+        let stopwatch = self.stopwatch.borrow().running;
+        let Some(delay) = clock_delay(visible, stopwatch, &self.timer.borrow(), now) else {
             return;
         };
         let weak = Rc::downgrade(self);
-        let source = glib::timeout_add_local(interval, move || {
-            let Some(this) = weak.upgrade() else {
-                return glib::ControlFlow::Break;
-            };
-            let completed = this.timer.borrow_mut().update(glib::monotonic_time());
-            this.notify(completed);
-            for view in this.views.borrow().iter() {
-                if view.state.get() != State::Hidden {
-                    view.refresh_clocks();
-                }
-            }
-            if this.clock_interval() == Some(interval) {
-                glib::ControlFlow::Continue
-            } else {
+        *self.clock.borrow_mut() = Some(glib::timeout_add_local_once(delay, move || {
+            if let Some(this) = weak.upgrade() {
                 this.clock.take();
-                this.sync_clocks();
-                glib::ControlFlow::Break
+                this.update_clocks(false);
             }
-        });
-        *self.clock.borrow_mut() = Some((source, interval));
-    }
-    fn clock_interval(&self) -> Option<Duration> {
-        clock_interval(
-            self.views
-                .borrow()
-                .iter()
-                .any(|view| view.state.get() != State::Hidden),
-            self.timer.borrow().running(),
-            self.stopwatch.borrow().running,
-        )
+        }));
     }
     fn start_services(self: &Rc<Self>) {
         self.fetch_weather();
-        self.watch_bluetooth();
-        prune_shelf();
+        self.watch_system_bus();
+        prune_shelf(self);
         let weak = Rc::downgrade(self);
         *self.weather_source.borrow_mut() =
             Some(glib::timeout_add_seconds_local(1800, move || {
@@ -334,8 +349,8 @@ impl Controller {
                 Some("org.freedesktop.DBus"),
                 Some("NameOwnerChanged"),
                 Some("/org/freedesktop/DBus"),
-                None,
-                gio::DBusSignalFlags::NONE,
+                Some("org.mpris.MediaPlayer2"),
+                gio::DBusSignalFlags::MATCH_ARG0_NAMESPACE,
                 move |signal| {
                     let Some((name, _, owner)) =
                         signal.parameters.get::<(String, String, String)>()
@@ -379,7 +394,7 @@ impl Controller {
             }
         });
     }
-    fn watch_bluetooth(self: &Rc<Self>) {
+    fn watch_system_bus(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let Ok(bus) = gio::bus_get_future(gio::BusType::System).await else {
@@ -413,6 +428,25 @@ impl Controller {
                 },
             );
             *this.bluetooth_signal.borrow_mut() = Some(signal);
+            let weak = Rc::downgrade(&this);
+            let signal = bus.subscribe_to_signal(
+                Some("org.freedesktop.login1"),
+                Some("org.freedesktop.login1.Manager"),
+                Some("PrepareForSleep"),
+                Some("/org/freedesktop/login1"),
+                None,
+                gio::DBusSignalFlags::NONE,
+                move |signal| {
+                    if signal.parameters.get::<(bool,)>() == Some((false,))
+                        && let Some(this) = weak.upgrade()
+                    {
+                        this.sync_clocks();
+                        this.sync_shelf();
+                        this.fetch_weather();
+                    }
+                },
+            );
+            *this.sleep_signal.borrow_mut() = Some(signal);
         });
     }
     fn fetch_weather(self: &Rc<Self>) {
@@ -432,7 +466,10 @@ impl Controller {
                         }
                         *this.weather.borrow_mut() = Some(weather);
                     }
-                    Err(_) => this.retry_weather(),
+                    Err(error) => {
+                        eprintln!("Weather: {error}");
+                        this.retry_weather();
+                    }
                 }
                 for view in this.views.borrow().iter() {
                     view.refresh_weather();
@@ -445,13 +482,15 @@ impl Controller {
             return;
         }
         let weak = Rc::downgrade(self);
-        *self.weather_retry.borrow_mut() =
-            Some(glib::timeout_add_seconds_local_once(120, move || {
+        *self.weather_retry.borrow_mut() = Some(glib::timeout_add_seconds_local_once(
+            WEATHER_RETRY,
+            move || {
                 if let Some(this) = weak.upgrade() {
                     this.weather_retry.take();
                     this.fetch_weather();
                 }
-            }));
+            },
+        ));
     }
     fn add_player(self: &Rc<Self>, name: &str) {
         let name = name.to_owned();
@@ -486,12 +525,12 @@ impl Controller {
             this.refresh_media();
         });
     }
-    fn media_state(&self) -> Media {
+    fn select_media(&self) -> Media {
         let players = self.media.borrow();
         let selected = players
             .values()
             .filter_map(|proxy| {
-                crate::mpris::priority(|key| proxy.cached_property(key), "PlayPause")
+                hype_desktop::media::mpris::priority(|key| proxy.cached_property(key), "PlayPause")
                     .map(|rank| (rank, proxy))
             })
             .min_by_key(|(rank, _)| *rank)
@@ -500,31 +539,36 @@ impl Controller {
         if let Some(proxy) = selected {
             return Media::from_proxy(proxy);
         }
-        players
-            .values()
-            .find(|proxy| Media::from_proxy(proxy).playing)
-            .or_else(|| {
-                players
-                    .values()
-                    .find(|proxy| Media::from_proxy(proxy).active())
-            })
-            .or_else(|| players.values().next())
-            .map(|proxy| Media {
+        let media: Vec<_> = players.values().map(Media::from_proxy).collect();
+        let index = media
+            .iter()
+            .position(|media| media.playing)
+            .or_else(|| media.iter().position(Media::active))
+            .unwrap_or(0);
+        media
+            .into_iter()
+            .nth(index)
+            .map(|media| Media {
                 can_play: false,
                 can_pause: false,
                 can_previous: false,
                 can_next: false,
-                ..Media::from_proxy(proxy)
+                ..media
             })
             .unwrap_or_default()
     }
     fn refresh_media(&self) {
-        let state = self.media_state();
+        // Still read the state: it updates the player that media_action controls.
+        let state = self.select_media();
+        if *self.last_media.borrow() == state {
+            return;
+        }
+        *self.last_media.borrow_mut() = state.clone();
         for view in self.views.borrow().iter() {
             view.refresh_media(&state);
         }
     }
-    pub fn media_action(self: &Rc<Self>, method: &str) {
+    pub(crate) fn media_action(self: &Rc<Self>, method: &str) {
         let Some(proxy) = self.selected.borrow().clone() else {
             return;
         };
@@ -540,7 +584,7 @@ impl Controller {
             }
         });
     }
-    pub fn update_flow(&self, value: &glib::Variant) {
+    pub(crate) fn update_flow(&self, value: &glib::Variant) {
         let Some(state) = FlowState::parse(value) else {
             return;
         };
@@ -548,12 +592,18 @@ impl Controller {
         levels.rotate_left(1);
         levels[63] = state.level;
         drop(levels);
+        let level_only = self.flow.borrow().same_but_level(&state);
+        let visible = state.visible;
         *self.flow.borrow_mut() = state;
         for view in self.views.borrow().iter() {
-            view.refresh_flow();
+            if level_only {
+                view.refresh_flow_level(visible);
+            } else {
+                view.refresh_flow();
+            }
         }
     }
-    pub fn flow_action(self: &Rc<Self>, action: &str) {
+    pub(crate) fn flow_action(self: &Rc<Self>, action: &str) {
         if let Some(actions) = self.flow_actions.borrow().as_ref()
             && actions.has_action(action)
         {
@@ -563,9 +613,12 @@ impl Controller {
         if action == "show" || action == "toggle" {
             // Desktop activation lets Hype Flow own its setup and process lifecycle.
             if let Some(app) = crate::ui::flow_desktop() {
-                if let Err(error) = app.launch(&[], None::<&gio::AppLaunchContext>) {
+                let context = gio::AppLaunchContext::new();
+                let launches = hype_desktop::scope::track(&context);
+                if let Err(error) = app.launch(&[], Some(&context)) {
                     self.show_error(&error.to_string());
                 }
+                glib::spawn_future_local(launches.adopt());
             } else {
                 self.show_error(
                     "Hype Flow is unavailable. Install its desktop application to start dictation.",
@@ -573,7 +626,7 @@ impl Controller {
             }
         }
     }
-    pub fn set_flow_enabled(self: &Rc<Self>, enabled: bool) {
+    pub(crate) fn set_flow_enabled(self: &Rc<Self>, enabled: bool) {
         if self.flow_enabled.replace(enabled) == enabled {
             return;
         }
@@ -593,11 +646,16 @@ impl Controller {
         }
         if enabled {
             let binary = glib::home_dir().join(".local/bin/hype-flow");
-            if let Err(error) = gio::Subprocess::newv(
+            match gio::Subprocess::newv(
                 &[binary.as_os_str(), "--background".as_ref()],
                 gio::SubprocessFlags::NONE,
             ) {
-                self.show_error(&error.to_string());
+                Ok(child) => {
+                    if let Some(pid) = child.identifier().and_then(|pid| pid.parse().ok()) {
+                        glib::spawn_future_local(hype_desktop::scope::adopt_command(pid, binary));
+                    }
+                }
+                Err(error) => self.show_error(&error.to_string()),
             }
         } else if let Some(actions) = self.flow_actions.take() {
             actions.activate_action("quit", None);
@@ -612,7 +670,12 @@ impl Controller {
             view.show_message(text);
         }
     }
-    pub fn request_level(self: &Rc<Self>, brightness: bool, value: f64, device: Option<Backlight>) {
+    pub(crate) fn request_level(
+        self: &Rc<Self>,
+        brightness: bool,
+        value: f64,
+        device: Option<Backlight>,
+    ) {
         let queue = if brightness {
             &self.brightness_writes
         } else {
@@ -656,14 +719,17 @@ impl Controller {
             }
         });
     }
-    pub fn toggle(self: &Rc<Self>) {
+    pub(crate) fn toggle(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
-            let output = gio::spawn_blocking(crate::services::focused_output)
-                .await
-                .ok()
-                .and_then(|result| result.ok())
-                .flatten();
+            let output = gio::spawn_blocking(|| {
+                hype_desktop::ipc::request("FocusedOutput".into()).ok()?["FocusedOutput"]["name"]
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .await
+            .ok()
+            .flatten();
             let Some(this) = weak.upgrade() else {
                 return;
             };
@@ -725,29 +791,59 @@ async fn notify_bluetooth(
     app.send_notification(Some(&format!("bluetooth:{path}")), &notification);
 }
 
-fn prune_shelf() {
-    glib::spawn_future_local(async {
+fn prune_shelf(controller: &Rc<Controller>) {
+    let weak = Rc::downgrade(controller);
+    glib::spawn_future_local(async move {
         let result = gio::spawn_blocking(|| {
-            crate::shelf::prune(&crate::shelf::cache_dir(), std::time::SystemTime::now())
+            crate::shelf::prune(&crate::shelf::cache_dir(), SystemTime::now())
         })
         .await;
-        if let Ok(Err(error)) = result {
-            eprintln!("Could not clean up the notch shelf: {error}");
+        match result {
+            Ok(Ok(mut files)) if !files.is_empty() => {
+                if let Some(this) = weak.upgrade() {
+                    files.sort_by_key(|(_, expires)| *expires);
+                    for (file, expires) in files {
+                        this.shelf.borrow_mut().restore(file, expires);
+                    }
+                    this.sync_shelf();
+                }
+            }
+            Ok(Err(error)) => eprintln!("Could not clean up the notch shelf: {error}"),
+            _ => (),
         }
     });
 }
-fn clock_interval(visible: bool, timer: bool, stopwatch: bool) -> Option<Duration> {
-    if visible && (timer || stopwatch) {
-        Some(Duration::from_millis(100))
-    } else if timer {
-        Some(Duration::from_secs(1))
-    } else {
-        None
+fn sync_wallpaper() {
+    let spawned = std::env::current_exe()
+        .map_err(|error| error.to_string())
+        .and_then(|exe| {
+            gio::Subprocess::newv(
+                &[
+                    exe.with_file_name("hype-control").as_os_str(),
+                    "wallpaper".as_ref(),
+                    "sync".as_ref(),
+                ],
+                gio::SubprocessFlags::NONE,
+            )
+            .map_err(|error| error.to_string())
+        });
+    if let Err(error) = spawned {
+        eprintln!("Could not sync the wallpaper: {error}");
     }
+}
+pub(crate) const WEATHER_RETRY: u32 = 120;
+const OUTPUT_SETTLE: Duration = Duration::from_secs(1);
+
+fn clock_delay(visible: bool, stopwatch: bool, timer: &FocusTimer, now: i64) -> Option<Duration> {
+    if visible && stopwatch {
+        return Some(Duration::from_millis(100));
+    }
+    let wait = timer.wait(now, visible)?;
+    Some(Duration::from_millis((wait as u64).div_ceil(1000)))
 }
 impl Drop for Controller {
     fn drop(&mut self) {
-        if let Some((source, _)) = self.clock.take() {
+        if let Some(source) = self.clock.take() {
             source.remove();
         }
         if let Some(source) = self.shelf_source.take() {
@@ -764,11 +860,23 @@ impl Drop for Controller {
         }
         self.bus_signal.take();
         self.bluetooth_signal.take();
+        self.sleep_signal.take();
         for view in self.views.get_mut().drain(..) {
             view.window.destroy();
         }
         self.hold.take();
     }
+}
+
+fn clocks_file() -> hype_desktop::Result<PathBuf> {
+    Ok(hype_desktop::runtime::dir()?.join("hype-notch-clocks"))
+}
+
+fn restore_clocks() -> Option<(FocusTimer, Stopwatch)> {
+    let path = clocks_file().ok()?;
+    let text = fs::read_to_string(&path).ok()?;
+    let _ = fs::remove_file(&path);
+    crate::model::parse_clocks(&text)
 }
 
 fn flow_off() -> PathBuf {
@@ -780,16 +888,60 @@ mod tests {
     use super::*;
 
     #[test]
-    fn clocks_slow_down_while_every_view_is_hidden() {
+    fn only_a_new_level_skips_the_full_flow_refresh() {
+        let idle = FlowState::default();
+        let louder = FlowState {
+            level: 0.8,
+            ..idle.clone()
+        };
+        assert!(idle.same_but_level(&louder));
+        for changed in [
+            FlowState {
+                state: "recording".into(),
+                ..louder.clone()
+            },
+            FlowState {
+                message: "Listening".into(),
+                ..louder.clone()
+            },
+            FlowState {
+                visible: true,
+                ..louder.clone()
+            },
+        ] {
+            assert!(!idle.same_but_level(&changed));
+        }
+    }
+
+    #[test]
+    fn clocks_tick_on_shown_seconds_and_wait_for_the_deadline_while_hidden() {
+        let mut timer = FocusTimer::default();
         assert_eq!(
-            clock_interval(true, false, true),
+            clock_delay(true, true, &timer, 0),
             Some(Duration::from_millis(100))
         );
+        assert_eq!(clock_delay(false, true, &timer, 0), None);
+        assert_eq!(clock_delay(true, false, &timer, 0), None);
+        timer.toggle(0);
         assert_eq!(
-            clock_interval(false, true, true),
+            clock_delay(true, false, &timer, 250_000),
+            Some(Duration::from_millis(750))
+        );
+        assert_eq!(
+            clock_delay(true, false, &timer, 1_000_000),
             Some(Duration::from_secs(1))
         );
-        assert_eq!(clock_interval(false, false, true), None);
-        assert_eq!(clock_interval(true, false, false), None);
+        assert_eq!(
+            clock_delay(true, false, &timer, 1_000_001),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            clock_delay(false, true, &timer, 250_000),
+            Some(Duration::from_micros(1_499_750_000))
+        );
+        assert_eq!(
+            clock_delay(true, false, &timer, 1_600_000_000),
+            Some(Duration::ZERO)
+        );
     }
 }

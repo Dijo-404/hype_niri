@@ -1,6 +1,6 @@
 # Zsh Aliases
 
-Aliases to speed up your terminal workflow in Hype Niri.
+Aliases to speed up your terminal workflow in Hype Niri. The installer replaces `~/.zshrc`, so put your own additions, including toolchain setup such as conda, Bun or a user-local Node.js, in `~/.zshrc.local`. Hype's `.zshrc` sources that file last. The installer never changes an existing `~/.zshrc.local`. When there is none and your old `~/.zshrc` or your home folder uses conda, Bun, a user-local Node.js, opencode or uv's `~/.local/bin/env`, the installer creates it with their setup; when one exists without that setup, the installer prints the lines to add.
 
 ## Navigation & Listing
 
@@ -47,8 +47,8 @@ Aliases to speed up your terminal workflow in Hype Niri.
 
 ## Package Management (Yay)
 
-- `syu`: Upgrade official packages, then AUR packages (`sudo pacman -Syu && yay -Syu`)
-- `install`: Install package (`yay -S`)
+- `syu`: Upgrade official and AUR packages (`yay -Syu`)
+- `yin`: Install package (`yay -S`)
 - `remove`: Remove package & unused deps (`yay -Rns`)
 - `search`: Search for package (`yay -Ss`)
 - `pkginfo`: Package information (`yay -Qi`)
@@ -68,7 +68,7 @@ Aliases to speed up your terminal workflow in Hype Niri.
 
 - `v`, `vim`, `nv`, `e`: `nvim`
 - `lg`: `lazygit`
-- `ld`: `lazydocker`
+- `lzd`: `lazydocker`
 - `h`: `history`
 - `j`: `jobs -l`
 - `wget`: Resume capable wget (`wget -c`)
@@ -98,4 +98,4 @@ Aliases to speed up your terminal workflow in Hype Niri.
 - `stealth-status`: Show service, firewall, MAC, and live Tor verification
 - `stealth-stop`: Restore the original Wi-Fi MAC and connection when needed, then remove the Stealth firewall
 
-These are Zsh functions loaded from `~/.local/share/stealth/stealth.zsh`. See [installation and traffic limits](install.md#stealth-tor-routing).
+These are Zsh aliases loaded from `~/.local/share/stealth/stealth.zsh`. See [installation and traffic limits](install.md#stealth-tor-routing).

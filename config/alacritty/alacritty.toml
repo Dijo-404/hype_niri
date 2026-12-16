@@ -61,9 +61,6 @@ white = "#e8e8e8"
 [scrolling]
 history = 10000
 
-[terminal]
-osc52 = "CopyPaste"
-
 [[keyboard.bindings]]
 key = "Return"
 mods = "Shift"
@@ -79,11 +76,6 @@ key = "C"
 mods = "Control"
 mode = "~Search"
 action = "Copy"
-
-[[keyboard.bindings]]
-key = "V"
-mods = "Control"
-action = "Paste"
 
 [[keyboard.bindings]]
 key = "C"

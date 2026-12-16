@@ -1,5 +1,5 @@
 //! Native Niri output configuration. Validation runs the installed compositor's `niri validate`.
-use crate::{Result, err, ipc, runtime};
+use crate::{Context, Result, err, ipc, runtime};
 use kdl::KdlDocument;
 use serde::Deserialize;
 use serde_json::json;
@@ -48,13 +48,6 @@ impl Output {
         }
     }
 }
-fn scale(width: u32, height: u32) -> &'static str {
-    match width.min(height) {
-        1800.. => "2.0",
-        1600.. => "1.5",
-        _ => "1.0",
-    }
-}
 fn quote(value: &str) -> String {
     let mut out = String::from("\"");
     for c in value.chars() {
@@ -85,9 +78,8 @@ fn outputs_path() -> PathBuf {
 }
 fn read(path: &Path) -> Result<String> {
     match fs::read_to_string(path) {
-        Ok(s) => Ok(s),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        Err(e) => Err(e.into()),
+        result => Ok(result.context(path.display())?),
     }
 }
 fn doc(text: &str) -> Result<KdlDocument> {
@@ -119,7 +111,13 @@ fn check_format(text: &str, node: &kdl::KdlNode) -> Result<()> {
     }
     Ok(())
 }
-fn upsert(text: &str, id: &str, connector: &str, settings: &[String]) -> Result<String> {
+fn upsert(
+    text: &str,
+    id: &str,
+    connector: &str,
+    settings: &[String],
+    dropped: &[&str],
+) -> Result<String> {
     let parsed = doc(text)?;
     let mut removed = Vec::new();
     let mut kept = String::new();
@@ -127,6 +125,7 @@ fn upsert(text: &str, id: &str, connector: &str, settings: &[String]) -> Result<
     let replaced: HashSet<&str> = settings
         .iter()
         .filter_map(|s| s.split_whitespace().next())
+        .chain(dropped.iter().copied())
         .collect();
     for node in parsed.nodes().iter().filter(|n| matches(n, id, connector)) {
         check_format(text, node)?;
@@ -176,9 +175,9 @@ fn upsert(text: &str, id: &str, connector: &str, settings: &[String]) -> Result<
     Ok(out)
 }
 fn validate(text: &str) -> Result<()> {
-    let stage = tempfile::tempdir()?;
+    let stage = tempfile::tempdir().context("temporary directory")?;
     let file = stage.path().join("config.kdl");
-    fs::write(&file, text)?;
+    fs::write(&file, text).context(file.display())?;
     niri_validate(&file)
 }
 fn niri_validate(file: &Path) -> Result<()> {
@@ -187,7 +186,8 @@ fn niri_validate(file: &Path) -> Result<()> {
         .arg(file)
         .env("NO_COLOR", "1")
         .stdin(Stdio::null())
-        .output()?;
+        .output()
+        .map_err(|e| err(format!("Cannot run niri validate: {e}")))?;
     if output.status.success() {
         return Ok(());
     }
@@ -214,7 +214,7 @@ fn normalized(path: &Path) -> PathBuf {
 }
 // Stage the complete include graph so the actual opacity file is never published before validation.
 fn validate_replacement(root: &Path, target: &Path, replacement: &str) -> Result<()> {
-    let stage = tempfile::tempdir()?;
+    let stage = tempfile::tempdir().context("temporary directory")?;
     fn stage_file(
         path: &Path,
         target: &Path,
@@ -230,7 +230,7 @@ fn validate_replacement(root: &Path, target: &Path, replacement: &str) -> Result
         let mut text = if path == normalized(target) {
             replacement.to_owned()
         } else {
-            fs::read_to_string(&path)?
+            fs::read_to_string(&path).context(path.display())?
         };
         let parsed = doc(&text)?;
         let mut edits = Vec::new();
@@ -247,7 +247,7 @@ fn validate_replacement(root: &Path, target: &Path, replacement: &str) -> Result
                 .as_string()
                 .ok_or_else(|| err("Niri include path must be a string"))?;
             let child = if let Some(s) = s.strip_prefix("~/") {
-                runtime::home()?.join(s)
+                gtk::glib::home_dir().join(s)
             } else {
                 path.parent().unwrap_or(Path::new(".")).join(s)
             };
@@ -277,7 +277,7 @@ fn validate_replacement(root: &Path, target: &Path, replacement: &str) -> Result
         }
         let dest = dir.join(format!("config-{}.kdl", *counter));
         *counter += 1;
-        fs::write(&dest, text)?;
+        fs::write(&dest, text).context(dest.display())?;
         stack.remove(&path);
         Ok(dest)
     }
@@ -291,45 +291,25 @@ fn validate_replacement(root: &Path, target: &Path, replacement: &str) -> Result
     )?;
     niri_validate(&staged)
 }
-async fn auto_scale(args: &[String]) -> Result<()> {
+fn adopt_stable_ids(args: &[String]) -> Result<()> {
     let Some(_guard) = runtime::lock("hype-niri-outputs.lock", Duration::from_secs(5))? else {
         return Ok(());
     };
-    let outputs = match outputs() {
-        Ok(o) => o,
-        Err(_) => return Ok(()),
+    let Ok(mut outputs) = outputs() else {
+        return Ok(());
     };
+    outputs.sort_by_key(Output::id);
     let path = outputs_path();
     let old = read(&path)?;
     let mut next = old.clone();
-    let mut active: Vec<_> = outputs
-        .iter()
-        .filter_map(|o| o.current_mode.and_then(|i| o.modes.get(i)).map(|m| (o, m)))
-        .collect();
-    active.sort_by_key(|(o, _)| o.id());
-    for (o, m) in active {
+    for o in outputs {
         let id = o.id();
-        for n in doc(&next)?
-            .nodes()
-            .iter()
-            .filter(|n| matches(n, &id, &o.name))
-        {
-            check_format(&next, n)?;
-        }
-        if !has_block(&next, &id, &o.name)? {
-            next = upsert(
-                &next,
-                &id,
-                &o.name,
-                &[format!("scale {}", scale(m.width, m.height))],
-            )?;
-        } else if id != o.name && has_block(&next, &o.name, &o.name)? {
-            next = upsert(&next, &id, &o.name, &[])?;
+        if id != o.name && has_block(&next, &o.name, &o.name)? {
+            next = upsert(&next, &id, &o.name, &[], &[])?;
         }
     }
     if next != old {
         validate(&next)?;
-        fs::create_dir_all(path.parent().unwrap())?;
         runtime::atomic_write(&path, next.as_bytes())?;
         if !args.iter().any(|a| a == "--no-reload") {
             let _ = reload();
@@ -365,7 +345,18 @@ fn modes(o: &Output) -> Vec<(Mode, bool)> {
     }
     modes.into_values().rev().collect()
 }
+fn stale_settings(output: &Output, mode: &Mode) -> &'static [&'static str] {
+    let current = output.current_mode.and_then(|i| output.modes.get(i));
+    if current.is_some_and(|m| (m.width, m.height) == (mode.width, mode.height)) {
+        &[]
+    } else {
+        &["scale"]
+    }
+}
 async fn refresh() -> Result<()> {
+    if !crate::dialog::claim()? {
+        return Ok(());
+    }
     let outputs = outputs()?;
     if outputs.is_empty() {
         return Err(err("No monitors found"));
@@ -392,7 +383,11 @@ async fn refresh() -> Result<()> {
             )
         })
         .collect();
-    let Some(index) = crate::dialog::choose("Monitor", &labels).await? else {
+    let index = if outputs.len() == 1 {
+        0
+    } else if let Some(index) = crate::dialog::choose("Monitor", &labels).await? {
+        index
+    } else {
         return Ok(());
     };
     let output = outputs
@@ -426,7 +421,6 @@ async fn refresh() -> Result<()> {
         .get(index)
         .ok_or_else(|| err("Invalid mode selection"))?;
     let mode_name = format!("{}x{}@{}", mode.width, mode.height, rate(mode.refresh_rate));
-    let scale = scale(mode.width, mode.height);
     let Some(_guard) = runtime::lock("hype-niri-outputs.lock", Duration::from_secs(5))? else {
         return Ok(());
     };
@@ -436,25 +430,16 @@ async fn refresh() -> Result<()> {
         &original,
         &output.id(),
         &output.name,
-        &[
-            format!("mode {}", quote(&mode_name)),
-            format!("scale {scale}"),
-        ],
+        &[format!("mode {}", quote(&mode_name))],
+        stale_settings(output, mode),
     )?;
     validate(&next)?;
-    ipc::request(
-        json!({"Output":{"output":output.name,"action":{"Mode":{"mode":{"Specific":{"width":mode.width,"height":mode.height,"refresh":mode.refresh_rate as f64/1000.}}}}}}),
-    )?;
-    ipc::request(
-        json!({"Output":{"output":output.name,"action":{"Scale":{"scale":{"Specific":scale.parse::<f64>()?}}}}}),
-    )?;
-    fs::create_dir_all(path.parent().unwrap())?;
     runtime::atomic_write(&path, next.as_bytes())?;
     reload()?;
     let _ = crate::notify::send(
         2006,
         "Monitor refresh saved",
-        &format!("{} is now {mode_name} at {scale}x scale", output.name),
+        &format!("{} is now {mode_name}", output.name),
         None,
         "",
     )
@@ -503,7 +488,7 @@ async fn toggle_opacity() -> Result<()> {
         if existed {
             runtime::atomic_write(&path, original.as_bytes())?;
         } else {
-            fs::remove_file(&path)?;
+            fs::remove_file(&path).context(path.display())?;
         }
         let _ = reload();
         return Err(error);
@@ -518,7 +503,7 @@ async fn toggle_opacity() -> Result<()> {
 }
 pub async fn run(command: &str, args: &[String]) -> Result<()> {
     let (result, id, title) = match command {
-        "display-scale" | "niri-outputs" => return auto_scale(args).await,
+        "display-scale" => return adopt_stable_ids(args),
         "monitor-refresh" => (refresh().await, 2006, "Monitor refresh failed"),
         "opacity-toggle" => (toggle_opacity().await, 2007, "Opacity toggle failed"),
         _ => return Err(err(format!("Unknown display command: {command}"))),
@@ -533,17 +518,6 @@ pub async fn run(command: &str, args: &[String]) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
-    fn scale_thresholds() {
-        for (w, h, expected) in [
-            (2880, 1800, "2.0"),
-            (1600, 2560, "1.5"),
-            (3840, 1599, "1.0"),
-            (0, 2000, "1.0"),
-        ] {
-            assert_eq!(scale(w, h), expected);
-        }
-    }
-    #[test]
     fn preserves_settings_and_adopts_stable_id() {
         let old = "output \"DP-2\" {\n    mode \"2560x1440@59.951\"\n    position x=0 y=0\n}\noutput \"laptop\" {\n    scale 2.0\n}\n";
         let new = upsert(
@@ -551,6 +525,7 @@ mod tests {
             "Dell Inc. DELL U2723QE ABC123",
             "DP-2",
             &["mode \"2560x1440@165\"".into(), "scale 1.0".into()],
+            &[],
         )
         .unwrap();
         assert_eq!(
@@ -561,17 +536,28 @@ mod tests {
     }
     #[test]
     fn compact_output_rejected_and_braces_in_strings_preserved() {
-        assert!(upsert("output \"DP-2\" { scale 1.5; }\n", "stable", "DP-2", &[]).is_err());
+        assert!(
+            upsert(
+                "output \"DP-2\" { scale 1.5; }\n",
+                "stable",
+                "DP-2",
+                &[],
+                &[]
+            )
+            .is_err()
+        );
         let id = "Make \"quoted\" \\ serial";
         let text = format!("output {} {{\n    scale 1.5\n}}\n", quote(id));
-        let edited = upsert(&text, id, "DP-2", &["mode \"1920x1080@60\"".into()]).unwrap();
+        let edited = upsert(&text, id, "DP-2", &["mode \"1920x1080@60\"".into()], &[]).unwrap();
         assert!(edited.contains("scale 1.5"));
         validate(&edited).unwrap();
     }
     #[test]
     fn semantic_validation_rejects_unknown_and_invalid_scale() {
-        assert!(validate("output \"DP-1\" {\n scale -1\n}\n").is_err());
-        assert!(validate("made-up-option 1\n").is_err());
+        for text in ["output \"DP-1\" {\n scale -1\n}\n", "made-up-option 1\n"] {
+            let error = validate(text).unwrap_err().to_string();
+            assert!(error.starts_with("Invalid Niri configuration"), "{error}");
+        }
     }
     #[test]
     fn opacity_overlay_checks_includes_before_publishing() {
@@ -584,8 +570,31 @@ mod tests {
         let next = opacity_config(true);
         validate_replacement(&root, &opacity, &next).unwrap();
         assert_eq!(fs::read_to_string(&opacity).unwrap(), "broken original\n");
-        assert!(
-            validate_replacement(&root, &opacity, "window-rule {\n unknown-rule 3.0\n}\n").is_err()
+        let error = validate_replacement(&root, &opacity, "window-rule {\n unknown-rule 3.0\n}\n")
+            .unwrap_err()
+            .to_string();
+        assert!(error.starts_with("Invalid Niri configuration"), "{error}");
+    }
+    #[test]
+    fn refresh_keeps_a_hand_set_scale_unless_the_resolution_changes() {
+        let o: Output = serde_json::from_value(json!({"name":"DP-2","current_mode":0,"modes":[{"width":2560,"height":1440,"refresh_rate":59951},{"width":2560,"height":1440,"refresh_rate":165000},{"width":1920,"height":1080,"refresh_rate":60000}]})).unwrap();
+        let old = "output \"DP-2\" {\n    mode \"2560x1440@59.951\"\n    scale 1.25\n}\n";
+        let save = |mode: &Mode| {
+            let setting = format!(
+                "mode \"{}x{}@{}\"",
+                mode.width,
+                mode.height,
+                rate(mode.refresh_rate)
+            );
+            upsert(old, "DP-2", "DP-2", &[setting], stale_settings(&o, mode)).unwrap()
+        };
+        assert_eq!(
+            save(&o.modes[1]),
+            "output \"DP-2\" {\n    mode \"2560x1440@165\"\n    scale 1.25\n}\n"
+        );
+        assert_eq!(
+            save(&o.modes[2]),
+            "output \"DP-2\" {\n    mode \"1920x1080@60\"\n}\n"
         );
     }
     #[test]
@@ -606,5 +615,15 @@ mod tests {
         for value in ["0.95", "01", "1e0", "1.", "1.0 // comment"] {
             assert!(!opaque(&format!("opacity {value}")));
         }
+    }
+    #[test]
+    fn read_errors_name_the_path() {
+        let temp = tempfile::tempdir().unwrap();
+        assert_eq!(read(&temp.path().join("missing")).unwrap(), "");
+        let error = read(temp.path()).unwrap_err().to_string();
+        assert!(
+            error.starts_with(&format!("{}: ", temp.path().display())),
+            "{error}"
+        );
     }
 }

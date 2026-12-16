@@ -1,4 +1,4 @@
-use crate::{Result, bus, dialog, err, notify, runtime};
+use crate::{Context, Result, bus, dialog, err, notify, runtime};
 use gtk::{gio, glib, prelude::*};
 use libpulse_binding::volume::Volume;
 use pulse::{Device, Pulse};
@@ -7,7 +7,7 @@ use std::{
     cell::Cell,
     collections::HashMap,
     fs,
-    path::PathBuf,
+    path::Path,
     rc::Rc,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -22,6 +22,7 @@ const UPOWER: &str = "org.freedesktop.UPower";
 const UPOWER_PATH: &str = "/org/freedesktop/UPower";
 const BATTERY: &str = "/org/freedesktop/UPower/devices/DisplayDevice";
 const DEVICE: &str = "org.freedesktop.UPower.Device";
+const UPOWER_BATTERY: u32 = 2;
 const PROFILES: &str = "org.freedesktop.UPower.PowerProfiles";
 const PROFILES_PATH: &str = "/org/freedesktop/UPower/PowerProfiles";
 const PROFILE_NAMES: [&str; 3] = ["power-saver", "balanced", "performance"];
@@ -53,25 +54,10 @@ async fn brightness(action: &str) -> Result<()> {
     let Some(lock) = runtime::lock("brightness-control.lock", Duration::ZERO)? else {
         return Ok(());
     };
-    let root = std::env::var_os("BACKLIGHT_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| "/sys/class/backlight".into());
-    let Some(light) = backlight::find(&root) else {
+    let Some(percent) = step_brightness(Path::new("/sys/class/backlight"), action == "up").await?
+    else {
         return Ok(());
     };
-    let target = brightness_target(light.current, light.maximum, action == "up");
-    let ramp = brightness_ramp(light.current, target);
-    for (index, value) in ramp.iter().enumerate() {
-        backlight::write(&light, *value).await?;
-        if index + 1 < ramp.len() {
-            glib::timeout_future(Duration::from_millis(5)).await;
-        }
-    }
-    let current = fs::read_to_string(light.path.join("brightness"))?
-        .trim()
-        .parse::<u32>()?;
-    let percent = ((u64::from(current) * 100 + u64::from(light.maximum) / 2)
-        / u64::from(light.maximum)) as i32;
     drop(lock);
     let icon = if percent < 30 {
         "󰃞"
@@ -91,6 +77,29 @@ async fn brightness(action: &str) -> Result<()> {
     Ok(())
 }
 
+async fn step_brightness(root: &Path, up: bool) -> Result<Option<i32>> {
+    let Some(light) = backlight::find(root) else {
+        return Ok(None);
+    };
+    let target = brightness_target(light.current, light.maximum, up);
+    let ramp = brightness_ramp(light.current, target);
+    for (index, value) in ramp.iter().enumerate() {
+        backlight::write(&light, *value).await?;
+        if index + 1 < ramp.len() {
+            glib::timeout_future(Duration::from_millis(5)).await;
+        }
+    }
+    let brightness = light.path.join("brightness");
+    let current = fs::read_to_string(&brightness)
+        .context(brightness.display())?
+        .trim()
+        .parse::<u32>()?;
+    Ok(Some(
+        ((u64::from(current) * 100 + u64::from(light.maximum) / 2) / u64::from(light.maximum))
+            as i32,
+    ))
+}
+
 fn change_audio(mic: bool, action: &str) -> Result<Device> {
     let mut pulse = Pulse::connect(
         "Hype desktop controls",
@@ -99,12 +108,10 @@ fn change_audio(mic: bool, action: &str) -> Result<Device> {
     let mut state = pulse.read(mic)?;
     if action == "mute" {
         pulse.set_mute(mic, state.index, !state.muted)?;
-    } else if !mic && matches!(action, "up" | "down") {
+    } else {
         let target = volume_target(state.channels.max().0, action == "up");
         state.channels.scale(Volume(target));
         pulse.set_sink_volume(state.index, &state.channels)?;
-    } else {
-        return Ok(state);
     }
     Ok(pulse.read(mic)?)
 }
@@ -137,7 +144,6 @@ fn audio_notification(mic: bool, state: &Device) -> (String, Option<i32>) {
     if state.muted {
         return ("󰝟  Muted".into(), None);
     }
-    // wpctl prints two decimal places before the old script converts to a percentage.
     let percent =
         (f64::from(state.channels.max().0) * 100.0 / f64::from(Volume::NORMAL.0)).round() as i32;
     let icon = if percent < 30 {
@@ -151,6 +157,12 @@ fn audio_notification(mic: bool, state: &Device) -> (String, Option<i32>) {
 }
 
 async fn audio(mic: bool, action: &str) -> Result<()> {
+    if mic && action != "mute" {
+        return Err(err("Usage: hype-control mic mute"));
+    }
+    if !matches!(action, "up" | "down" | "mute") {
+        return Err(err("Usage: hype-control volume {up|down|mute}"));
+    }
     let name = if mic {
         "hype-mic-control.lock"
     } else {
@@ -163,6 +175,13 @@ async fn audio(mic: bool, action: &str) -> Result<()> {
         Ok(state) => state,
         Err(error) => {
             eprintln!("{error}");
+            let (id, device) = if mic {
+                (2003, "Microphone")
+            } else {
+                (2001, "Volume")
+            };
+            let title = format!("Could not change {device}");
+            let _ = notify::send(id, &title, &error.to_string(), None, "").await;
             return Ok(());
         }
     };
@@ -200,18 +219,42 @@ async fn set_profile(connection: &gio::DBusConnection, profile: &str) -> Result<
     .await
 }
 
+async fn power_profile_menu() -> Result<()> {
+    if !dialog::claim()? {
+        return Ok(());
+    }
+    let connection = bus::system().await?;
+    let mut order = match read_available_profiles(&connection).await {
+        Ok(order) => order,
+        Err(error) => {
+            let _ = notify::send(
+                2004,
+                "Could not set Power Mode",
+                &error.to_string(),
+                None,
+                "",
+            )
+            .await;
+            return Err(error);
+        }
+    };
+    order.reverse();
+    let choices: Vec<_> = order
+        .iter()
+        .map(|profile| {
+            let (icon, name) = profile_label(profile);
+            format!("{icon} {name}")
+        })
+        .collect();
+    let Some(index) = dialog::choose("Power Profile", &choices).await? else {
+        return Ok(());
+    };
+    apply_profile(&connection, Some(&order[index]), None).await
+}
+
 async fn power_profile(action: &str) -> Result<()> {
     let connection = bus::system().await?;
     let (profile, cycle_lock) = match action {
-        "menu" => {
-            let order = ["performance", "balanced", "power-saver"];
-            let choices = order.map(|profile| {
-                let (icon, name) = profile_label(profile);
-                format!("{icon} {name}")
-            });
-            let selected = dialog::choose("Power Profile", &choices).await?;
-            (selected.map(|index| order[index]), None)
-        }
         "cycle" => {
             let order = PROFILE_NAMES;
             let lock = runtime::lock("hype-power-profile-cycle.lock", Duration::from_secs(5))?
@@ -244,8 +287,17 @@ async fn power_profile(action: &str) -> Result<()> {
             return Ok(());
         }
     };
+    apply_profile(&connection, profile, cycle_lock).await
+}
+
+async fn apply_profile(
+    connection: &gio::DBusConnection,
+    profile: Option<&str>,
+    cycle_lock: Option<runtime::Lock>,
+) -> Result<()> {
     if let Some(profile) = profile {
-        let result = set_profile(&connection, profile).await;
+        let result = set_profile(connection, profile).await;
+        let cycle = cycle_lock.is_some();
         drop(cycle_lock);
         match result {
             Ok(()) => {
@@ -262,13 +314,13 @@ async fn power_profile(action: &str) -> Result<()> {
                     "",
                 )
                 .await;
-                if action == "cycle" {
+                if cycle {
                     return Err(error);
                 }
             }
         }
     }
-    let _ = runtime::signal_waybar(16);
+    let _ = runtime::signal_waybar(runtime::WAYBAR_POWER_PROFILE);
     Ok(())
 }
 
@@ -284,7 +336,7 @@ struct PowerState {
 
 impl PowerState {
     fn policy(&self) -> Option<&'static str> {
-        if !self.present || self.kind != 2 {
+        if !self.present || self.kind != UPOWER_BATTERY {
             return None;
         }
         match self.on_battery {
@@ -379,7 +431,7 @@ impl AutoPolicy {
         if state.active != self.last_active {
             self.last_active = state.active.clone();
             if !state.active.is_empty() {
-                let _ = runtime::signal_waybar(16);
+                let _ = runtime::signal_waybar(runtime::WAYBAR_POWER_PROFILE);
             }
         }
     }
@@ -541,12 +593,20 @@ async fn auto_power_profile(action: &str) -> Result<()> {
 }
 
 pub async fn run(command: &str, args: &[String]) -> Result<()> {
+    if command == "power-profile" && args.first().is_some_and(|action| action == "menu") {
+        return power_profile_menu().await;
+    }
+    run_headless(command, args).await
+}
+
+pub async fn run_headless(command: &str, args: &[String]) -> Result<()> {
     let action = args.first().map(String::as_str).unwrap_or("");
     match command {
-        "temperature" => crate::temperature::run(command, args).await,
+        "temperature" => crate::temperature::run(args).await,
         "brightness" => brightness(action).await,
         "volume" => audio(false, action).await,
         "mic" => audio(true, action).await,
+        "power-profile" if action == "menu" => Err(err("Run hype-control power-profile menu")),
         "power-profile" => power_profile(action).await,
         "auto-power-profile" => auto_power_profile(action).await,
         _ => Err(err(format!("Unknown control: {command}"))),
@@ -561,7 +621,7 @@ mod tests {
         PowerState {
             on_battery: Some(on_battery),
             present: true,
-            kind: 2,
+            kind: UPOWER_BATTERY,
             percentage: Some(percentage),
             active: "performance".into(),
             available: PROFILE_NAMES.map(str::to_owned).into(),
@@ -602,6 +662,31 @@ mod tests {
             brightness_ramp(500, 510),
             [501, 502, 503, 505, 506, 507, 508, 510]
         );
+    }
+    #[test]
+    fn brightness_steps_the_preferred_backlight_and_reports_its_level() {
+        let root = tempfile::tempdir().unwrap();
+        for (name, kind, current) in [("raw", "raw", "500"), ("panel", "firmware", "120")] {
+            let light = root.path().join(name);
+            fs::create_dir(&light).unwrap();
+            fs::write(light.join("type"), kind).unwrap();
+            fs::write(light.join("max_brightness"), "400").unwrap();
+            fs::write(light.join("brightness"), current).unwrap();
+        }
+        let level = |name: &str| fs::read_to_string(root.path().join(name).join("brightness"));
+        glib::MainContext::new().block_on(async {
+            assert_eq!(step_brightness(root.path(), true).await.unwrap(), Some(31));
+            assert_eq!(level("panel").unwrap(), "124");
+            assert_eq!(step_brightness(root.path(), false).await.unwrap(), Some(30));
+            assert_eq!(level("panel").unwrap(), "120");
+            assert_eq!(level("raw").unwrap(), "500");
+            assert_eq!(
+                step_brightness(&root.path().join("none"), true)
+                    .await
+                    .unwrap(),
+                None
+            );
+        });
     }
     #[test]
     fn volume_changes_one_percent_and_preserves_mute_notifications() {

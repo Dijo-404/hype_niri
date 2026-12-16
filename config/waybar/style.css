@@ -280,7 +280,7 @@ window#waybar.hidden {
   border-color: #666666;
 }
 
-#cpu,
+#cpu_usage,
 #memory,
 #custom-temperature {
   background-color: transparent;
@@ -296,7 +296,7 @@ window#waybar.hidden {
   font-weight: 700;
 }
 
-#cpu.single-digit {
+#cpu_usage.single-digit {
   min-width: 30px;
   padding-left: 2px;
 }

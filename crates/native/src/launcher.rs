@@ -1,4 +1,4 @@
-use crate::{Result, dialog, err, notify};
+use crate::{Context, Result, dialog, err, notify, scope};
 use gtk::{gio, glib, prelude::*};
 use std::process::Command;
 
@@ -22,11 +22,13 @@ async fn choose(title: &str, apps: &[gio::AppInfo]) -> Result<()> {
     let Some(index) = dialog::choose_apps(title, apps).await? else {
         return Ok(());
     };
-    apps[index].launch(&[], None::<&gio::AppLaunchContext>)?;
-    Ok(())
+    scope::launch(&apps[index], None).await
 }
 
 pub async fn run() -> Result<()> {
+    if !dialog::claim()? {
+        return Ok(());
+    }
     choose("Applications", &applications(None)).await
 }
 
@@ -35,32 +37,36 @@ pub(crate) async fn launch_copilot_editor() -> Result<()> {
         .into_iter()
         .find_map(gio_unix::DesktopAppInfo::new)
     {
-        code.launch(&[], None::<&gio::AppLaunchContext>)?;
-        return Ok(());
+        return scope::launch(&code, None).await;
     }
     launch_default("editor").await
 }
 
-fn launch_preferred(kind: &str) -> Result<bool> {
+async fn launch_preferred(kind: &str) -> Result<bool> {
     let Some(program) = glib::find_program_in_path(kind) else {
         if kind == "brave"
             && let Some(app) = ["brave-browser.desktop", "com.brave.Browser.desktop"]
                 .into_iter()
                 .find_map(gio_unix::DesktopAppInfo::new)
         {
-            app.launch(&[], None::<&gio::AppLaunchContext>)?;
+            scope::launch(&app, None).await?;
             return Ok(true);
         }
         return Ok(false);
     };
-    if kind == "brave" {
-        Command::new(program).spawn()?;
+    let child = if kind == "brave" {
+        Command::new(&program).spawn().context(program.display())?
     } else {
         let Some(terminal) = glib::find_program_in_path("alacritty") else {
             return Ok(false);
         };
-        Command::new(terminal).arg("-e").arg(program).spawn()?;
-    }
+        Command::new(&terminal)
+            .arg("-e")
+            .arg(&program)
+            .spawn()
+            .context(terminal.display())?
+    };
+    scope::adopt_command(child.id(), &program).await;
     Ok(true)
 }
 
@@ -72,7 +78,7 @@ pub async fn launch_default(kind: &str) -> Result<()> {
         _ => (None, kind),
     };
     if let Some(preferred) = preferred
-        && launch_preferred(preferred)?
+        && launch_preferred(preferred).await?
     {
         return Ok(());
     }
@@ -106,8 +112,7 @@ pub async fn launch_default(kind: &str) -> Result<()> {
         }
     };
     if let Some(app) = default {
-        app.launch(&[], None::<&gio::AppLaunchContext>)?;
-        return Ok(());
+        return scope::launch(&app, None).await;
     }
     let (title, category) = match kind {
         "browser" => ("Web browser", "WebBrowser"),
@@ -117,7 +122,7 @@ pub async fn launch_default(kind: &str) -> Result<()> {
     };
     let apps = applications(Some(category));
     if apps.len() == 1 {
-        apps[0].launch(&[], None::<&gio::AppLaunchContext>)?;
+        scope::launch(&apps[0], None).await?;
     } else if !apps.is_empty() {
         choose(title, &apps).await?;
     } else {

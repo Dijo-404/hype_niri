@@ -1,4 +1,4 @@
-use crate::{Result, err};
+use crate::{Context, Result, err};
 use std::{io::Write, os::fd::AsFd};
 use wayland_client::{
     Connection, Dispatch, QueueHandle, delegate_noop,
@@ -91,10 +91,11 @@ pub(crate) fn type_text(text: &str) -> Result<()> {
         .ok_or_else(|| err("Compositor has no keyboard seat"))?;
     let keyboard = manager.create_virtual_keyboard(seat, &handle, ());
     let characters: Vec<_> = text.chars().collect();
+    let temp = std::env::temp_dir();
     for chunk in characters.chunks(TEXT_KEYS.len()) {
         let (map, codes) = keymap(&chunk.iter().collect::<String>())?;
-        let mut file = tempfile::tempfile()?;
-        file.write_all(map.as_bytes())?;
+        let mut file = tempfile::tempfile_in(&temp).context(temp.display())?;
+        file.write_all(map.as_bytes()).context(temp.display())?;
         keyboard.keymap(1, file.as_fd(), map.len() as u32);
         keyboard.modifiers(0, 0, 0, 0);
         queue.roundtrip(&mut state)?;

@@ -4,149 +4,66 @@
 import os
 import subprocess
 import tempfile
-import threading
 import unittest
 from pathlib import Path
 
-from gi.repository import Gio, GLib
+from fixture import BINARY, BusFixture, GLib, interface_info
 
-REPO = Path(__file__).resolve().parents[1]
-BINARY = Path(os.environ.get("HYPE_CONTROL_BINARY", REPO / "target/debug/hype-control"))
 PLAYER = "org.mpris.MediaPlayer2.Player"
 PATH = "/org/mpris/MediaPlayer2"
 
 
-class Players:
-    def __init__(self, root, players):
+class Players(BusFixture):
+    def __init__(self, root, players, add_cleanup):
         self.players = players
+        self.owners = {}
         self.events = []
-        self.ready = threading.Event()
-        self.error = None
-        self.daemon = subprocess.Popen(
-            [
-                "dbus-daemon",
-                "--session",
-                "--nofork",
-                "--nopidfile",
-                "--print-address=1",
-                f"--address=unix:path={root / 'bus'}",
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        self.address = self.daemon.stdout.readline().strip()
-        if not self.address:
-            raise RuntimeError("Private bus did not start")
-        self.thread = threading.Thread(target=self.serve, daemon=True)
-        self.thread.start()
-        if not self.ready.wait(5):
-            raise RuntimeError("MPRIS fixture did not start")
-        if self.error:
-            raise self.error
+        super().__init__(root, add_cleanup)
 
     def serve(self):
-        context = GLib.MainContext.new()
-        context.push_thread_default()
-        self.connections = []
-        try:
-            info = Gio.DBusNodeInfo.new_for_xml(
-                '<node><interface name="org.mpris.MediaPlayer2.Player">'
-                '<method name="PlayPause"/><method name="Next"/><method name="Previous"/>'
-                '<property name="PlaybackStatus" type="s" access="read"/>'
-                + "".join(
-                    f'<property name="{key}" type="b" access="read"/>'
-                    for key in [
-                        "CanControl",
-                        "CanPlay",
-                        "CanPause",
-                        "CanGoNext",
-                        "CanGoPrevious",
-                    ]
-                )
-                + "</interface></node>"
-            ).interfaces[0]
-            for name, status, capable in self.players:
-                conn = Gio.DBusConnection.new_for_address_sync(
-                    self.address,
-                    Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT
-                    | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
-                    None,
-                    None,
-                )
-                conn.call_sync(
-                    "org.freedesktop.DBus",
-                    "/org/freedesktop/DBus",
-                    "org.freedesktop.DBus",
-                    "RequestName",
-                    GLib.Variant("(su)", (name, 0)),
-                    None,
-                    Gio.DBusCallFlags.NONE,
-                    3000,
-                    None,
-                )
+        info = interface_info(
+            PLAYER,
+            '<method name="PlayPause"/><method name="Next"/><method name="Previous"/>'
+            '<property name="PlaybackStatus" type="s" access="read"/>'
+            + "".join(
+                f'<property name="{key}" type="b" access="read"/>'
+                for key in [
+                    "CanControl",
+                    "CanPlay",
+                    "CanPause",
+                    "CanGoNext",
+                    "CanGoPrevious",
+                ]
+            ),
+        )
+        for player in self.players:
+            connection = self.connect()
+            self.owners[connection.get_unique_name()] = player
+            self.export(PATH, info, connection)
+            self.name("RequestName", player[0], connection)
 
-                def method(
-                    _conn,
-                    _sender,
-                    _path,
-                    interface,
-                    action,
-                    args,
-                    invocation,
-                    name=name,
-                ):
-                    if name.endswith(".gone"):
-                        invocation.return_dbus_error(
-                            "org.freedesktop.DBus.Error.NameHasNoOwner", "player quit"
-                        )
-                        return
-                    self.events.append([name, interface, action, args.unpack()])
-                    invocation.return_value(None)
+    def method(self, connection, _sender, _path, interface, action, args, invocation):
+        name = self.owners[connection.get_unique_name()][0]
+        if name.endswith(".gone"):
+            invocation.return_dbus_error(
+                "org.freedesktop.DBus.Error.NameHasNoOwner", "player quit"
+            )
+            return
+        self.events.append([name, interface, action, args.unpack()])
+        invocation.return_value(None)
 
-                def prop(
-                    _conn,
-                    _sender,
-                    _path,
-                    _interface,
-                    key,
-                    status=status,
-                    capable=capable,
-                ):
-                    return (
-                        GLib.Variant("s", status)
-                        if key == "PlaybackStatus"
-                        else GLib.Variant("b", capable)
-                    )
-
-                conn.register_object(PATH, info, method, prop)
-                self.connections.append(conn)
-            self.loop = GLib.MainLoop.new(context, False)
-            self.ready.set()
-            self.loop.run()
-            for conn in self.connections:
-                conn.close_sync()
-        except Exception as error:  # noqa: BLE001 - relay private fixture thread failures.
-            self.error = error
-            self.ready.set()
-        finally:
-            context.pop_thread_default()
-
-    def close(self):
-        if hasattr(self, "loop"):
-            self.loop.quit()
-        self.thread.join(3)
-        self.daemon.terminate()
-        self.daemon.communicate(timeout=3)
+    def get_property(self, connection, _sender, _path, _interface, key):
+        _, status, capable = self.owners[connection.get_unique_name()]
+        if key == "PlaybackStatus":
+            return GLib.Variant("s", status)
+        return GLib.Variant("b", capable)
 
 
 class MediaTests(unittest.TestCase):
     def fixture(self, players):
         temporary = tempfile.TemporaryDirectory(prefix="hype-media-test-")
         self.addCleanup(temporary.cleanup)
-        service = Players(Path(temporary.name), players)
-        self.addCleanup(service.close)
-        return service
+        return Players(Path(temporary.name), players, self.addCleanup)
 
     def run_media(self, service, *args):
         return subprocess.run(

@@ -1,4 +1,4 @@
-use crate::{Result, err};
+use crate::{Context, Result, err};
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -51,21 +51,24 @@ pub(crate) fn connect_timeout(path: &Path, timeout: Duration) -> std::io::Result
 }
 pub fn request(request: Value) -> Result<Value> {
     let path = std::env::var_os("NIRI_SOCKET").ok_or_else(|| err("NIRI_SOCKET is unset"))?;
-    let mut socket = connect_timeout(Path::new(&path), Duration::from_secs(2))?;
-    socket.set_read_timeout(Some(Duration::from_secs(2)))?;
-    socket.set_write_timeout(Some(Duration::from_secs(2)))?;
-    serde_json::to_writer(&mut socket, &request)?;
-    socket.write_all(b"\n")?;
+    let path = Path::new(&path);
     let mut line = String::new();
-    BufReader::new(socket)
-        .take(4 * 1024 * 1024)
-        .read_line(&mut line)?;
+    (|| -> std::io::Result<usize> {
+        let mut socket = connect_timeout(path, Duration::from_secs(2))?;
+        socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+        serde_json::to_writer(&mut socket, &request)?;
+        socket.write_all(b"\n")?;
+        BufReader::new(socket)
+            .take(4 * 1024 * 1024)
+            .read_line(&mut line)
+    })()
+    .context(path.display())?;
     decode(&line)
 }
-pub fn decode(line: &str) -> Result<Value> {
-    let reply: Value = serde_json::from_str(line)?;
-    if let Some(value) = reply.get("Ok") {
-        Ok(value.clone())
+fn decode(line: &str) -> Result<Value> {
+    let mut reply: Value = serde_json::from_str(line)?;
+    if let Some(value) = reply.get_mut("Ok") {
+        Ok(value.take())
     } else {
         Err(err(format!(
             "Niri IPC: {}",

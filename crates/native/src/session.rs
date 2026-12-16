@@ -1,5 +1,5 @@
 use crate::{
-    Result,
+    Context, Result,
     bus::{self, LOGIN, LOGIN_MANAGER, LOGIN_PATH},
     caffeine, err, ipc, notify, runtime,
 };
@@ -59,39 +59,48 @@ fn ready(hint: bool, locker: bool) -> bool {
 }
 
 fn locker_running() -> bool {
-    runtime::named_processes("hyprlock").next().is_some()
+    runtime::named_processes("hyprlock").any(runtime::same_session)
 }
 
 async fn session_path(conn: &gio::DBusConnection) -> Result<String> {
     let id = std::env::var("XDG_SESSION_ID")
         .ok()
         .filter(|id| !id.is_empty())
-        .ok_or_else(|| err("No XDG_SESSION_ID; cannot confirm session lock"))?;
+        .unwrap_or_else(|| "auto".into());
     let reply = bus::call(
         conn,
         LOGIN,
         LOGIN_PATH,
         LOGIN_MANAGER,
         "GetSession",
-        Some(&(id,).to_variant()),
+        Some(&(id.as_str(),).to_variant()),
         2_000,
     )
     .await?;
-    reply
+    let path = reply
         .try_child_value(0)
         .and_then(|v| v.get::<glib::variant::ObjectPath>())
         .map(|p| p.to_string())
-        .ok_or_else(|| err("logind returned an invalid session path"))
+        .ok_or_else(|| err("logind returned an invalid session path"))?;
+    let kind: String =
+        bus::property(conn, LOGIN, &path, "org.freedesktop.login1.Session", "Type").await?;
+    if kind != "wayland" {
+        return Err(err(format!("logind session {id} is {kind}, not Wayland")));
+    }
+    Ok(path)
 }
-async fn locked_hint(conn: &gio::DBusConnection) -> Result<bool> {
+async fn session_hint(conn: &gio::DBusConnection, session: &str) -> Result<bool> {
     bus::property(
         conn,
         LOGIN,
-        &session_path(conn).await?,
+        session,
         "org.freedesktop.login1.Session",
         "LockedHint",
     )
     .await
+}
+async fn locked_hint(conn: &gio::DBusConnection) -> Result<bool> {
+    session_hint(conn, &session_path(conn).await?).await
 }
 
 struct Locker {
@@ -109,14 +118,14 @@ impl Drop for Locker {
         }
     }
 }
-async fn spawn_locker(sleep: bool) -> Result<Option<Locker>> {
+fn spawn_locker(sleep: bool) -> Result<Option<Locker>> {
     let Some(lock) = runtime::lock("hype-lock-screen.lock", Duration::ZERO)? else {
         return Ok(None);
     };
     if locker_running() {
         return Ok(None);
     }
-    let _ = crate::wallpaper::run("wallpaper", &["ensure".into()]).await;
+    let _ = crate::wallpaper::ensure_links();
     let mut command = Command::new("hyprlock");
     command.args(["--grace", "0"]);
     if sleep {
@@ -126,21 +135,32 @@ async fn spawn_locker(sleep: bool) -> Result<Option<Locker>> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()?;
+        .spawn()
+        .context("hyprlock")?;
     Ok(Some(Locker {
         child: Some(child),
         lock: Some(lock),
     }))
 }
 
-async fn ensure_locked(conn: &gio::DBusConnection) -> Result<()> {
-    if ready(locked_hint(conn).await?, locker_running()) {
+const LOCK_BUDGET: Duration = Duration::from_secs(12);
+
+async fn ensure_locked(conn: &gio::DBusConnection, budget: Duration) -> Result<()> {
+    let deadline = Instant::now() + budget;
+    let session = session_path(conn).await;
+    if let Ok(path) = &session
+        && ready(
+            session_hint(conn, path).await.unwrap_or(false),
+            locker_running(),
+        )
+    {
         return Ok(());
     }
-    let mut spawned = spawn_locker(true).await?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    // A logind error must not keep the locker from starting.
+    let mut spawned = spawn_locker(true)?;
+    let session = session?;
     loop {
-        if ready(locked_hint(conn).await?, locker_running()) {
+        if ready(session_hint(conn, &session).await?, locker_running()) {
             return Ok(());
         }
         if let Some(locker) = &mut spawned
@@ -157,7 +177,7 @@ async fn ensure_locked(conn: &gio::DBusConnection) -> Result<()> {
     }
 }
 
-async fn lock(sleep: bool, dim: bool) -> Result<()> {
+async fn lock(dim: bool) -> Result<()> {
     let _dim_lock = if dim {
         let Some(lock) = runtime::lock("lock-dim.lock", Duration::ZERO)? else {
             return Ok(());
@@ -166,7 +186,7 @@ async fn lock(sleep: bool, dim: bool) -> Result<()> {
     } else {
         None
     };
-    let Some(mut locker) = spawn_locker(sleep).await? else {
+    let Some(mut locker) = spawn_locker(false)? else {
         return Ok(());
     };
     let mut exit = glib::child_watch_future(glib::Pid(locker.child.as_ref().unwrap().id() as i32));
@@ -225,7 +245,7 @@ impl DisplayBackend for Desktop {
         ipc::action(json!({"PowerOnMonitors":{}}))
     }
     async fn confirm_locked(&self) -> Result<()> {
-        ensure_locked(&self.0).await
+        ensure_locked(&self.0, LOCK_BUDGET).await
     }
     async fn read_hint(&self) -> Result<bool> {
         locked_hint(&self.0).await
@@ -267,7 +287,8 @@ async fn restore_outputs(backend: &impl DisplayBackend, saved: &[String]) -> Res
     Ok(())
 }
 fn snapshot(path: &Path) -> Result<Vec<String>> {
-    let names: Vec<String> = fs::read_to_string(path)?
+    let names: Vec<String> = fs::read_to_string(path)
+        .context(path.display())?
         .lines()
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
@@ -287,7 +308,7 @@ async fn display(backend: &impl DisplayBackend, state: &Path, resume: bool) -> R
         if state.exists() {
             let saved = snapshot(state)?;
             restore_outputs(backend, &saved).await?;
-            fs::remove_file(state)?;
+            fs::remove_file(state).context(state.display())?;
         } else {
             backend.confirm_locked().await?;
             backend.power_on()?;
@@ -321,7 +342,7 @@ async fn display(backend: &impl DisplayBackend, state: &Path, resume: bool) -> R
     if failed || wait_outputs(backend, &saved, false).await.is_err() {
         // Recovery never exposes the desktop before the password lock is confirmed.
         if restore_outputs(backend, &saved).await.is_ok() {
-            fs::remove_file(state)?;
+            fs::remove_file(state).context(state.display())?;
         }
         return Err(err(
             "Could not turn off every display; use Copilot again to retry",
@@ -334,12 +355,16 @@ async fn display(backend: &impl DisplayBackend, state: &Path, resume: bool) -> R
 }
 
 async fn copilot_display(mode: &str, token: Option<&str>) -> Result<()> {
-    let Some(_lock) = runtime::lock("hype-copilot-displays.lock", Duration::from_secs(20))? else {
+    let Some(_lock) =
+        runtime::lock_async("hype-copilot-displays.lock", Duration::from_secs(20)).await?
+    else {
         return Err(err("Display shortcut is busy"));
     };
     let dir = runtime::dir()?;
     {
-        let Some(_gesture) = runtime::lock("hype-copilot.lock", Duration::from_secs(2))? else {
+        let Some(_gesture) =
+            runtime::lock_async("hype-copilot.lock", Duration::from_secs(2)).await?
+        else {
             return Err(err("Copilot shortcut is busy"));
         };
         let path = dir.join("hype-copilot.state");
@@ -362,7 +387,11 @@ async fn copilot_display(mode: &str, token: Option<&str>) -> Result<()> {
     if let Err(error) = &result {
         let _ = notify::send(
             0,
-            "Copilot display shortcut",
+            if mode == "resume" {
+                "Resume lock"
+            } else {
+                "Copilot display shortcut"
+            },
             &error.to_string(),
             None,
             "device",
@@ -416,7 +445,7 @@ async fn copilot_shortcut() -> Result<()> {
             return Ok(());
         }
         if phase == Phase::Single {
-            fs::remove_file(state)?;
+            fs::remove_file(&state).context(state.display())?;
             if dir.join("hype-copilot-displays.state").exists() {
                 return Ok(());
             }
@@ -433,22 +462,36 @@ async fn copilot_shortcut() -> Result<()> {
     copilot_display("toggle", Some(&token)).await
 }
 
-async fn watch_sleep() -> Result<()> {
-    use std::{
-        cell::RefCell,
-        collections::VecDeque,
-        rc::Rc,
-        sync::{Arc, Mutex},
-    };
+async fn sleep_delay(conn: &gio::DBusConnection) -> Result<std::os::fd::OwnedFd> {
+    caffeine::inhibit(
+        conn,
+        "sleep",
+        "Hype session lock",
+        "Confirm password lock before sleep",
+        "delay",
+    )
+    .await
+}
+
+pub async fn watch_sleep() -> Result<()> {
     // The old swayidle hook holds a different lock until this watcher is ready.
     let Some(_lock) = runtime::lock("hype-sleep-watch.lock", Duration::ZERO)? else {
         return Ok(());
     };
     let conn = bus::system().await?;
-    let pending = Rc::new(RefCell::new(VecDeque::new()));
-    let wake = Arc::new(Mutex::new(gio::Cancellable::new()));
-    let events = pending.clone();
-    let queued = wake.clone();
+    let budget = bus::property::<u64>(
+        &conn,
+        LOGIN,
+        LOGIN_PATH,
+        LOGIN_MANAGER,
+        "InhibitDelayMaxUSec",
+    )
+    .await
+    .map_or(Duration::from_secs(5), Duration::from_micros)
+    .saturating_sub(Duration::from_secs(1))
+    .min(LOCK_BUDGET);
+    let (events, mut pending) = futures_channel::mpsc::unbounded();
+    let sleeping = events.clone();
     let _subscription = conn.subscribe_to_signal(
         Some(LOGIN),
         Some(LOGIN_MANAGER),
@@ -458,14 +501,10 @@ async fn watch_sleep() -> Result<()> {
         gio::DBusSignalFlags::NONE,
         move |signal| {
             if let Some((start,)) = signal.parameters.get::<(bool,)>() {
-                events.borrow_mut().push_back(start);
-                queued.lock().unwrap().cancel();
+                let _ = sleeping.unbounded_send(Some(start));
             }
         },
     );
-    let owner_changed = Rc::new(std::cell::Cell::new(false));
-    let changed = owner_changed.clone();
-    let restarted = wake.clone();
     let _owner = conn.subscribe_to_signal(
         Some("org.freedesktop.DBus"),
         Some("org.freedesktop.DBus"),
@@ -479,44 +518,20 @@ async fn watch_sleep() -> Result<()> {
                 .get::<(String, String, String)>()
                 .is_some_and(|(_, old, _)| !old.is_empty())
             {
-                changed.set(true);
-                restarted.lock().unwrap().cancel();
+                let _ = events.unbounded_send(None);
             }
         },
     );
-    let mut inhibitor = Some(
-        caffeine::inhibit(
-            &conn,
-            "sleep",
-            "Hype session lock",
-            "Confirm password lock before sleep",
-            "delay",
-        )
-        .await?,
-    );
-    let disconnected = wake.clone();
-    let _closed = conn.connect_closed(move |_, _, _| disconnected.lock().unwrap().cancel());
+    let mut inhibitor = Some(sleep_delay(&conn).await?);
     crate::watchers::ready(crate::watchers::Watcher::Sleep)?;
+    let mut renew = false;
     loop {
-        let event = gio::Cancellable::new();
-        *wake.lock().unwrap() = event.clone();
-        if conn.is_closed() {
-            return Err(err("System bus disconnected while watching sleep"));
-        }
-        if owner_changed.get() {
+        if renew {
             inhibitor.take();
-            match caffeine::inhibit(
-                &conn,
-                "sleep",
-                "Hype session lock",
-                "Confirm password lock before sleep",
-                "delay",
-            )
-            .await
-            {
+            match sleep_delay(&conn).await {
                 Ok(fd) => {
                     inhibitor = Some(fd);
-                    owner_changed.set(false);
+                    renew = false;
                 }
                 Err(error) => {
                     eprintln!("Could not renew logind sleep inhibitor: {error}");
@@ -525,13 +540,12 @@ async fn watch_sleep() -> Result<()> {
                 }
             }
         }
-        let next = pending.borrow_mut().pop_front();
-        let Some(start) = next else {
-            event.future().await;
+        let Some(start) = pending.recv().await? else {
+            renew = true;
             continue;
         };
         if start {
-            let prepared = ensure_locked(&conn).await.and_then(|()| {
+            let prepared = ensure_locked(&conn, budget).await.and_then(|()| {
                 // Clear the scanout before suspend so resume starts with a fresh frame.
                 ipc::action(json!({"PowerOffMonitors":{}}))
             });
@@ -545,25 +559,19 @@ async fn watch_sleep() -> Result<()> {
             }
         } else {
             if inhibitor.is_none() {
-                match caffeine::inhibit(
-                    &conn,
-                    "sleep",
-                    "Hype session lock",
-                    "Confirm password lock before sleep",
-                    "delay",
-                )
-                .await
-                {
+                match sleep_delay(&conn).await {
                     Ok(fd) => inhibitor = Some(fd),
                     Err(error) => {
                         eprintln!("Could not renew logind sleep inhibitor: {error}");
-                        owner_changed.set(true);
+                        renew = true;
                     }
                 }
             }
-            if let Err(error) = copilot_display("resume", None).await {
-                eprintln!("{error}");
-            }
+            glib::MainContext::default().spawn_local(async {
+                if let Err(error) = copilot_display("resume", None).await {
+                    eprintln!("{error}");
+                }
+            });
         }
     }
 }
@@ -573,10 +581,12 @@ pub async fn run(command: &str, args: &[String]) -> Result<()> {
         "monitors" if args == ["on"] => ipc::action(json!({"PowerOnMonitors": {}})),
         "monitors" if args == ["off"] => ipc::action(json!({"PowerOffMonitors": {}})),
         "prepare-sleep" if args == ["--watch"] => watch_sleep().await,
-        "prepare-sleep" if args.is_empty() => ensure_locked(&bus::system().await?).await,
+        "prepare-sleep" if args.is_empty() => {
+            ensure_locked(&bus::system().await?, LOCK_BUDGET).await
+        }
         "suspend-now" if args.is_empty() => {
             let conn = bus::system().await?;
-            ensure_locked(&conn).await?;
+            ensure_locked(&conn, LOCK_BUDGET).await?;
             bus::call(
                 &conn,
                 LOGIN,
@@ -589,17 +599,11 @@ pub async fn run(command: &str, args: &[String]) -> Result<()> {
             .await?;
             Ok(())
         }
-        "lock" | "lock-screen" if args.is_empty() => lock(false, false).await,
-        "lock" if args == ["sleep"] => lock(true, false).await,
-        "lock-dim" if args.is_empty() => lock(false, true).await,
+        "lock" | "lock-screen" if args.is_empty() => lock(false).await,
+        "lock-dim" if args.is_empty() => lock(true).await,
         "copilot-shortcut" if args.is_empty() => copilot_shortcut().await,
         "copilot-display" if args.is_empty() || args == ["toggle"] || args == ["resume"] => {
-            let token = std::env::var("HYPE_COPILOT_TOKEN").ok();
-            copilot_display(
-                args.first().map(String::as_str).unwrap_or("toggle"),
-                token.as_deref(),
-            )
-            .await
+            copilot_display(args.first().map(String::as_str).unwrap_or("toggle"), None).await
         }
         _ => Err(err(format!("Invalid arguments for {command}"))),
     }
@@ -614,6 +618,15 @@ mod tests {
         assert!(!ready(true, false));
         assert!(!ready(false, true));
         assert!(!ready(false, false));
+    }
+    #[test]
+    fn snapshot_errors_name_the_state_file() {
+        let missing = tempfile::tempdir().unwrap().path().join("saved");
+        let error = snapshot(&missing).unwrap_err().to_string();
+        assert!(
+            error.starts_with(&format!("{}: ", missing.display())),
+            "{error}"
+        );
     }
     #[test]
     fn copilot_window_deduplicates_double_and_triple_presses() {

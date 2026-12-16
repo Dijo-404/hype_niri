@@ -4,7 +4,10 @@ use serde_json::{Value, json};
 use std::{
     fs,
     path::{Path, PathBuf},
+    time::Duration,
 };
+
+const TICK_US: u64 = 5_000_000;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 struct Sensor {
@@ -37,10 +40,10 @@ fn celsius(raw: &str) -> Option<i64> {
     (-40..=150).contains(&value).then_some(value)
 }
 
-fn score(name: &str, label: &str, path: &Path) -> i32 {
+fn score(name: &str, label: &str) -> i32 {
     let name = name.to_lowercase();
     let label = label.to_lowercase();
-    let haystack = format!("{name} {label} {}", path.display()).to_lowercase();
+    let haystack = format!("{name} {label}");
     let contains = |text: &str, terms: &[&str]| terms.iter().any(|term| text.contains(term));
     let mut value = if contains(
         &haystack,
@@ -163,7 +166,7 @@ fn select(hwmon: &Path, thermal: &Path, cache: &Path) -> Option<(Sensor, i64)> {
         let Some(value) = read_sensor(&sensor) else {
             continue;
         };
-        let ranking = score(&sensor.name, &sensor.label, &sensor.path);
+        let ranking = score(&sensor.name, &sensor.label);
         if ranking > 0
             && best
                 .as_ref()
@@ -180,7 +183,30 @@ fn select(hwmon: &Path, thermal: &Path, cache: &Path) -> Option<(Sensor, i64)> {
     Some((sensor, value))
 }
 
-fn output(reading: Option<(Sensor, i64)>, warning: i64, critical: i64) -> Value {
+fn reading(
+    kept: Option<Sensor>,
+    hwmon: &Path,
+    thermal: &Path,
+    cache: &Path,
+) -> Option<(Sensor, i64)> {
+    kept.and_then(|sensor| {
+        let value = celsius(&first_line(&sensor.resolved)?)?;
+        let kind = if sensor.resolved.ends_with("temp") {
+            "type"
+        } else {
+            "name"
+        };
+        (first_line(&sensor.resolved.with_file_name(kind))? == sensor.name)
+            .then_some((sensor, value))
+    })
+    .or_else(|| select(hwmon, thermal, cache))
+}
+
+fn until_next_tick(now_us: i64) -> Duration {
+    Duration::from_millis((TICK_US - now_us.unsigned_abs() % TICK_US).div_ceil(1000))
+}
+
+fn output(reading: Option<(Sensor, i64)>) -> Value {
     let Some((sensor, value)) = reading else {
         return json!({"text":"--°", "tooltip":"Temperature unavailable", "class":"missing"});
     };
@@ -200,18 +226,10 @@ fn output(reading: Option<(Sensor, i64)>, warning: i64, critical: i64) -> Value 
         })
         .collect();
     json!({"text":format!("{value}°"), "tooltip":format!("CPU temperature: {value}°C ({source})"),
-        "class":if value >= critical { "critical" } else if value >= warning { "warning" } else { "normal" }})
+        "class":if value >= 80 { "critical" } else if value >= 70 { "warning" } else { "normal" }})
 }
 
-fn threshold(name: &str, default: i64) -> i64 {
-    std::env::var(name)
-        .ok()
-        .filter(|s| (1..=3).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit()))
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(default)
-}
-
-pub async fn run(_command: &str, args: &[String]) -> Result<()> {
+pub async fn run(args: &[String]) -> Result<()> {
     use std::io::Write;
 
     let watch = args == ["watch"];
@@ -222,11 +240,12 @@ pub async fn run(_command: &str, args: &[String]) -> Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(|| "/sys/class/thermal".into());
     let cache = runtime::dir()?.join("hype-niri-temp-sensor");
-    let warning = threshold("HYPE_NIRI_TEMP_WARNING", 70);
-    let critical = threshold("HYPE_NIRI_TEMP_CRITICAL", 80);
     let mut previous = None;
+    let mut sensor = None;
     loop {
-        let reading = output(select(&hwmon, &thermal, &cache), warning, critical);
+        let current = reading(sensor.take(), &hwmon, &thermal, &cache);
+        sensor = current.as_ref().map(|(sensor, _)| sensor.clone());
+        let reading = output(current);
         if previous.as_ref() != Some(&reading) {
             let mut out = std::io::stdout().lock();
             writeln!(out, "{reading}")?;
@@ -236,7 +255,7 @@ pub async fn run(_command: &str, args: &[String]) -> Result<()> {
         if !watch {
             return Ok(());
         }
-        gtk::glib::timeout_future(std::time::Duration::from_secs(5)).await;
+        gtk::glib::timeout_future(until_next_tick(gtk::glib::monotonic_time())).await;
     }
 }
 
@@ -324,7 +343,7 @@ mod tests {
     #[test]
     fn concurrent_scans_publish_complete_cache_and_invalid_readings_rescan() {
         let root = tempfile::tempdir().unwrap();
-        let hwmon = root.path().join("hwmon");
+        let hwmon = root.path().join("usb-battery/hwmon");
         let thermal = root.path().join("thermal");
         let cache = root.path().join("cache");
         let first = sensor(&hwmon, "hwmon0", "coretemp", "Package\t\"CPU\"", "45000");
@@ -340,15 +359,66 @@ mod tests {
         assert_eq!(select(&hwmon, &thermal, &cache).unwrap().1, 85);
     }
     #[test]
+    fn kept_sensor_is_read_until_its_device_disappears() {
+        let root = tempfile::tempdir().unwrap();
+        let hwmon = root.path().join("hwmon");
+        let thermal = root.path().join("thermal");
+        let cache = root.path().join("cache");
+        let first = sensor(&hwmon, "hwmon0", "coretemp", "Package id 0", "45000");
+        let (kept, value) = reading(None, &hwmon, &thermal, &cache).unwrap();
+        assert_eq!((kept.path.as_path(), value), (first.as_path(), 45));
+        sensor(&hwmon, "hwmon1", "coretemp", "Package id 1", "85000");
+        fs::remove_file(&cache).unwrap();
+        fs::write(&first, "50000").unwrap();
+        let (kept, value) = reading(Some(kept), &hwmon, &thermal, &cache).unwrap();
+        assert_eq!(value, 50);
+        assert!(!cache.exists());
+        fs::remove_dir_all(first.parent().unwrap()).unwrap();
+        assert_eq!(reading(Some(kept), &hwmon, &thermal, &cache).unwrap().1, 85);
+    }
+    #[test]
+    fn kept_thermal_zone_is_dropped_when_its_number_is_reused() {
+        let root = tempfile::tempdir().unwrap();
+        let hwmon = root.path().join("hwmon");
+        let thermal = root.path().join("thermal");
+        let cache = root.path().join("cache");
+        let zone = |directory: &str, kind: &str, raw: &str| {
+            let directory = thermal.join(directory);
+            fs::create_dir_all(&directory).unwrap();
+            fs::write(directory.join("type"), kind).unwrap();
+            fs::write(directory.join("temp"), raw).unwrap();
+        };
+        zone("thermal_zone0", "acpitz", "45000");
+        let (kept, value) = reading(None, &hwmon, &thermal, &cache).unwrap();
+        assert_eq!((kept.name.as_str(), value), ("acpitz", 45));
+        assert_eq!(
+            reading(Some(kept.clone()), &hwmon, &thermal, &cache)
+                .unwrap()
+                .0,
+            kept
+        );
+        zone("thermal_zone0", "iwlwifi_1", "40000");
+        zone("thermal_zone1", "acpitz", "50000");
+        let (kept, value) = reading(Some(kept), &hwmon, &thermal, &cache).unwrap();
+        assert_eq!((kept.name.as_str(), value), ("acpitz", 50));
+    }
+    #[test]
+    fn ticks_align_to_whole_steps_of_the_monotonic_clock() {
+        assert_eq!(until_next_tick(0), Duration::from_secs(5));
+        assert_eq!(until_next_tick(4_999_500), Duration::from_millis(1));
+        assert_eq!(until_next_tick(5_000_001), Duration::from_secs(5));
+        assert_eq!(until_next_tick(12_345_678), Duration::from_millis(2655));
+    }
+    #[test]
     fn gpu_only_is_missing_and_tooltip_is_json_safe() {
-        assert_eq!(output(None, 70, 80)["class"], "missing");
+        assert_eq!(output(None)["class"], "missing");
         let sensor = Sensor {
             path: "x".into(),
             resolved: "x".into(),
             name: "coretemp".into(),
             label: "Package\t\"CPU\"".into(),
         };
-        let result = output(Some((sensor, 75)), 70, 80);
+        let result = output(Some((sensor, 75)));
         assert_eq!(result["class"], "warning");
         assert!(
             result["tooltip"]
@@ -356,6 +426,7 @@ mod tests {
                 .unwrap()
                 .contains("Package \"CPU\"")
         );
-        assert!(score("amdgpu", "edge", Path::new("/sys/hwmon0/temp1_input")) < 0);
+        assert!(score("amdgpu", "edge") < 0);
+        assert!(score("coretemp", "Package id 0") > 0);
     }
 }

@@ -1,7 +1,13 @@
 use crate::{Installer, Result, error};
-use std::{collections::HashSet, fs, io::Write};
+use std::{
+    collections::HashSet,
+    ffi::OsString,
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
 
-const AUR_ANSWERS: &[&str] = &[
+pub(crate) const AUR_ANSWERS: &[&str] = &[
     "--noconfirm",
     "--answerclean",
     "None",
@@ -32,6 +38,16 @@ impl Installer {
     pub(crate) fn update_aur_packages(&mut self) -> Result<()> {
         if !self.runner.available("yay") {
             self.install_yay()?;
+        }
+        let config = yay_config(&self.home, std::env::var_os("XDG_CONFIG_HOME"));
+        if !fs::read_to_string(config).is_ok_and(|config| config.contains("\"cleanAfter\""))
+            && !self
+                .output("yay", &["-Y", "--cleanafter", "--save"])
+                .is_ok_and(|saved| saved.success())
+        {
+            self.warn(format_args!(
+                "Could not make yay remove AUR build sources after installs"
+            ));
         }
         let log = tempfile::Builder::new()
             .prefix("hype-niri-aur-upgrade-")
@@ -250,7 +266,7 @@ impl Installer {
             }
         }
         if !official.is_empty() {
-            let mut args = vec!["pacman", "-S", "--needed", "--noconfirm"];
+            let mut args = [&["pacman", "-S", "--needed"][..], self.noconfirm()].concat();
             args.extend(official);
             if let Err(failure) = self.runner.run_logged("sudo", &args, log.path()) {
                 return Err(self.package_failure(
@@ -306,6 +322,13 @@ impl Installer {
             Err(failure) => error(format!("{message}. Could not preserve log: {failure}")),
         }
     }
+}
+
+fn yay_config(home: &Path, xdg_config_home: Option<OsString>) -> PathBuf {
+    xdg_config_home
+        .filter(|dir| !dir.is_empty())
+        .map_or_else(|| home.join(".config"), PathBuf::from)
+        .join("yay/config.json")
 }
 
 fn package_lines(contents: &str) -> Result<Vec<String>> {
@@ -382,80 +405,40 @@ fn select_groups(answer: &str, groups: &PackageGroups) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CommandOutput, Runner};
-    use std::{cell::RefCell, collections::VecDeque, rc::Rc};
+    use crate::test_support::{Calls, Fake};
+    use std::{cell::RefCell, rc::Rc};
 
-    struct Fake {
-        calls: Rc<RefCell<Vec<String>>>,
-        metadata_fails: bool,
-        install_fails: bool,
-        verification_fails: bool,
-        yay_available: bool,
-        answers: RefCell<VecDeque<String>>,
-    }
-    impl Runner for Fake {
-        fn output(&self, p: &str, a: &[&str]) -> Result<CommandOutput> {
-            self.calls.borrow_mut().push(format!("{p} {}", a.join(" ")));
-            if p == "pacman" && a == ["-Slq"] {
-                return Ok(CommandOutput {
-                    stdout: "official\nrust\n".into(),
-                    ..Default::default()
-                });
-            }
-            if p == "pacman" && a.first() == Some(&"-T") {
-                let checks = self.calls.borrow();
-                let is_validation =
-                    checks.iter().filter(|c| c.starts_with("pacman -T")).count() > 1;
-                let unsatisfied: Vec<_> = a
-                    .iter()
-                    .filter(|name| {
-                        **name == "missing" && (!is_validation || self.verification_fails)
-                            || **name == "official" && !is_validation
-                    })
-                    .map(|name| format!("{name}\n"))
-                    .collect();
-                return Ok(CommandOutput {
-                    code: if unsatisfied.is_empty() { 0 } else { 127 },
-                    stdout: unsatisfied.concat(),
-                    ..Default::default()
-                });
-            }
-            let failed = p == "yay" && self.metadata_fails;
-            Ok(CommandOutput {
-                code: i32::from(failed),
-                ..Default::default()
-            })
-        }
-        fn run(&self, p: &str, a: &[&str]) -> Result<()> {
-            self.calls.borrow_mut().push(format!("{p} {}", a.join(" ")));
-            if self.install_fails && p == "yay" {
-                Err(crate::error("AUR fixture failed"))
-            } else {
-                Ok(())
-            }
-        }
-        fn confirm(&self, prompt: &str) -> Result<bool> {
-            self.calls.borrow_mut().push(prompt.to_owned());
-            Ok(false)
-        }
-        fn input(&self, prompt: &str) -> Result<String> {
-            self.calls.borrow_mut().push(prompt.to_owned());
-            self.answers
-                .borrow_mut()
-                .pop_front()
-                .ok_or_else(|| error("Unexpected prompt"))
-        }
-        fn available(&self, command: &str) -> bool {
-            command != "yay" || self.yay_available
-        }
-    }
     fn fixture(
         metadata_fails: bool,
         install_fails: bool,
         verification_fails: bool,
-    ) -> (tempfile::TempDir, Installer, Rc<RefCell<Vec<String>>>) {
+    ) -> (tempfile::TempDir, Installer, Rc<RefCell<Calls>>) {
         let root = tempfile::tempdir().unwrap();
-        let calls = Rc::new(RefCell::new(Vec::new()));
+        let calls = Rc::new(RefCell::new(Calls {
+            respond: Some(Box::new(move |calls, program, args| {
+                let (code, stdout) = match (program, args) {
+                    ("pacman", ["-Slq"]) => (0, "official\nrust\n".into()),
+                    ("pacman", ["-T", names @ ..]) => {
+                        let checks = calls.log.iter().filter(|c| c.starts_with("pacman -T"));
+                        let is_validation = checks.count() > 1;
+                        let unsatisfied: String = names
+                            .iter()
+                            .filter(|name| {
+                                **name == "missing" && (!is_validation || verification_fails)
+                                    || **name == "official" && !is_validation
+                            })
+                            .map(|name| format!("{name}\n"))
+                            .collect();
+                        (if unsatisfied.is_empty() { 0 } else { 127 }, unsatisfied)
+                    }
+                    ("yay", ["-S" | "-Syu", ..]) => (i32::from(install_fails), String::new()),
+                    ("yay", _) => (i32::from(metadata_fails), String::new()),
+                    _ => return None,
+                };
+                Some(Ok((code, stdout)))
+            })),
+            ..Calls::default()
+        }));
         std::fs::create_dir(root.path().join("packages")).unwrap();
         std::fs::write(
             root.path().join("packages/core.txt"),
@@ -471,17 +454,11 @@ mod tests {
             source: root.path().to_owned(),
             home: root.path().join("home"),
             root: root.path().join("system"),
-            backup: None,
-            build_dir: None,
             optional_groups: Some(Vec::new()),
-            runner: Box::new(Fake {
+            ..crate::test_support::installer(Fake {
                 calls: calls.clone(),
-                metadata_fails,
-                install_fails,
-                verification_fails,
-                yay_available: true,
-                answers: RefCell::default(),
-            }),
+                fixture: root.path().into(),
+            })
         };
         (root, installer, calls)
     }
@@ -509,24 +486,17 @@ mod tests {
         )
         .unwrap();
         installer.optional_groups = None;
-        installer.runner = Box::new(Fake {
-            calls: calls.clone(),
-            metadata_fails: false,
-            install_fails: false,
-            verification_fails: false,
-            yay_available: false,
-            answers: RefCell::new(["n".into()].into()),
-        });
+        calls.borrow_mut().unavailable = vec!["yay".into()];
+        calls.borrow_mut().answers = ["n".into()].into();
         installer.install_packages().unwrap();
         assert_eq!(installer.optional_groups, Some(Vec::new()));
-        assert_eq!(calls.borrow()[0], "Install extras? [Y/n/custom] ");
+        let calls = calls.borrow();
+        assert_eq!(calls.prompts, ["Install extras? [Y/n/custom] "]);
         assert!(
             !calls
-                .borrow()
+                .log
                 .iter()
-                .any(|call| call.starts_with("Groups (")
-                    || call.starts_with("yay ")
-                    || call.contains("docker"))
+                .any(|call| call.starts_with("yay ") || call.contains("docker"))
         );
     }
     #[test]
@@ -539,14 +509,7 @@ mod tests {
         )
         .unwrap();
         installer.optional_groups = None;
-        installer.runner = Box::new(Fake {
-            calls: calls.clone(),
-            metadata_fails: false,
-            install_fails: false,
-            verification_fails: false,
-            yay_available: true,
-            answers: RefCell::new(["custom".into(), "1".into()].into()),
-        });
+        calls.borrow_mut().answers = ["custom".into(), "1".into()].into();
         installer.install_packages().unwrap();
         installer.save_optional_groups().unwrap();
         assert_eq!(
@@ -554,14 +517,15 @@ mod tests {
             "hype-flow\n"
         );
         let calls = calls.borrow();
-        assert_eq!(calls[0], "Install extras? [Y/n/custom] ");
-        assert!(calls[1].starts_with("Groups ("));
+        assert_eq!(calls.prompts[0], "Install extras? [Y/n/custom] ");
+        assert!(calls.prompts[1].starts_with("Groups ("));
         assert!(
             calls
+                .log
                 .iter()
                 .any(|call| call.starts_with("yay -S ") && call.ends_with("aur/missing"))
         );
-        assert!(!calls.iter().any(|call| call.contains("bluez")));
+        assert!(!calls.log.iter().any(|call| call.contains("bluez")));
     }
 
     #[test]
@@ -574,14 +538,7 @@ mod tests {
         )
         .unwrap();
         installer.optional_groups = None;
-        installer.runner = Box::new(Fake {
-            calls: calls.clone(),
-            metadata_fails: false,
-            install_fails: false,
-            verification_fails: false,
-            yay_available: true,
-            answers: RefCell::new([String::new()].into()),
-        });
+        calls.borrow_mut().answers = [String::new()].into();
         installer.install_packages().unwrap();
         installer.save_optional_groups().unwrap();
         assert_eq!(
@@ -591,6 +548,7 @@ mod tests {
         assert!(
             calls
                 .borrow()
+                .log
                 .iter()
                 .any(|call| call.starts_with("yay -S ") && call.ends_with("aur/missing"))
         );
@@ -605,14 +563,8 @@ mod tests {
         )
         .unwrap();
         installer.optional_groups = None;
-        installer.runner = Box::new(Fake {
-            calls: calls.clone(),
-            metadata_fails: false,
-            install_fails: false,
-            verification_fails: false,
-            yay_available: false,
-            answers: RefCell::new(["y".into()].into()),
-        });
+        calls.borrow_mut().unavailable = vec!["yay".into()];
+        calls.borrow_mut().answers = ["y".into()].into();
         assert!(
             installer
                 .install_packages()
@@ -620,7 +572,13 @@ mod tests {
                 .to_string()
                 .contains("yay is required")
         );
-        assert!(!calls.borrow().iter().any(|call| call.starts_with("sudo ")));
+        assert!(
+            !calls
+                .borrow()
+                .log
+                .iter()
+                .any(|call| call.starts_with("sudo "))
+        );
     }
     #[test]
     fn repository_core_excludes_optional_apps_and_replaced_helpers() {
@@ -638,7 +596,6 @@ mod tests {
             "neovim",
             "vulkan-intel",
             "wofi",
-            "wl-clipboard",
             "cliphist",
             "bemoji",
             "wtype",
@@ -658,7 +615,7 @@ mod tests {
     fn installs_only_packages_without_an_installed_provider() {
         let (_root, mut installer, calls) = fixture(false, false, false);
         installer.install_packages().unwrap();
-        let calls = calls.borrow();
+        let calls = &calls.borrow().log;
         assert_eq!(
             &calls[..2],
             ["pacman -Slq", "pacman -T official foreign provider missing"]
@@ -666,7 +623,7 @@ mod tests {
         assert!(
             calls
                 .iter()
-                .any(|c| c == "sudo pacman -S --needed --noconfirm official")
+                .any(|c| c == "sudo pacman -S --needed official")
         );
         assert!(calls.iter().any(|c| c == "yay -Si --aur aur/missing"));
         assert!(
@@ -685,15 +642,28 @@ mod tests {
         );
     }
     #[test]
+    fn unattended_repository_install_answers_pacman_prompts() {
+        let (_root, mut installer, calls) = fixture(false, false, false);
+        calls.borrow_mut().unattended = true;
+        installer.install_packages().unwrap();
+        assert!(
+            calls
+                .borrow()
+                .log
+                .iter()
+                .any(|c| c == "sudo pacman -S --needed --noconfirm official")
+        );
+    }
+    #[test]
     fn official_package_satisfied_by_a_provider_is_not_installed() {
         let (root, mut installer, calls) = fixture(false, false, false);
         fs::write(root.path().join("packages/core.txt"), "official\nrust\n").unwrap();
         installer.install_packages().unwrap();
-        let calls = calls.borrow();
+        let calls = &calls.borrow().log;
         assert!(
             calls
                 .iter()
-                .any(|c| c == "sudo pacman -S --needed --noconfirm official")
+                .any(|c| c == "sudo pacman -S --needed official")
         );
         assert!(
             !calls
@@ -704,10 +674,15 @@ mod tests {
     #[test]
     fn failed_aur_preflight_stops_before_any_installation() {
         let (_root, mut installer, calls) = fixture(true, false, false);
-        assert!(installer.install_packages().is_err());
+        let failure = installer.install_packages().unwrap_err().to_string();
+        assert!(
+            failure.starts_with("AUR metadata lookup failed"),
+            "{failure}"
+        );
         assert!(
             !calls
                 .borrow()
+                .log
                 .iter()
                 .any(|c| c.starts_with("sudo ") || c.starts_with("yay -S "))
         );
@@ -715,11 +690,76 @@ mod tests {
     #[test]
     fn failed_aur_install_does_not_claim_success() {
         let (_root, mut installer, _) = fixture(false, true, false);
-        assert!(installer.install_packages().is_err());
+        let failure = installer.install_packages().unwrap_err().to_string();
+        assert!(
+            failure.starts_with("AUR installation failed: yay -S --aur --needed"),
+            "{failure}"
+        );
     }
     #[test]
     fn unsatisfied_packages_stop_even_after_successful_installs() {
         let (_root, mut installer, _) = fixture(false, false, true);
-        assert!(installer.install_packages().is_err());
+        let failure = installer.install_packages().unwrap_err().to_string();
+        let (message, log) = failure.split_once(". Full log: ").unwrap();
+        assert_eq!(message, "Required packages remain unsatisfied");
+        assert!(
+            fs::read_to_string(log)
+                .unwrap()
+                .lines()
+                .any(|line| line == "missing")
+        );
+        fs::remove_file(log).unwrap();
+    }
+    #[test]
+    fn yay_config_follows_xdg_config_home() {
+        let home = Path::new("/home/user");
+        let default = home.join(".config/yay/config.json");
+        assert_eq!(yay_config(home, None), default);
+        assert_eq!(yay_config(home, Some("".into())), default);
+        assert_eq!(
+            yay_config(home, Some("/elsewhere".into())),
+            Path::new("/elsewhere/yay/config.json")
+        );
+    }
+    #[test]
+    fn aur_upgrade_saves_cleanafter_once_and_keeps_a_saved_choice() {
+        if std::env::var_os("XDG_CONFIG_HOME").is_some() {
+            let rerun = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "packages::tests::aur_upgrade_saves_cleanafter_once_and_keeps_a_saved_choice",
+                ])
+                .env_remove("XDG_CONFIG_HOME")
+                .output()
+                .unwrap();
+            assert!(
+                rerun.status.success()
+                    && String::from_utf8_lossy(&rerun.stdout).contains("1 passed"),
+                "{}",
+                String::from_utf8_lossy(&rerun.stdout)
+            );
+            return;
+        }
+        let (_root, mut installer, calls) = fixture(false, false, false);
+        installer.update_aur_packages().unwrap();
+        assert_eq!(
+            calls.borrow().log[..2],
+            [
+                "yay -Y --cleanafter --save",
+                "yay -Syu --aur --noconfirm=false --confirm"
+            ]
+        );
+        let config = installer.user(".config/yay/config.json");
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs::write(&config, "{\"cleanAfter\": false}").unwrap();
+        calls.borrow_mut().log.clear();
+        installer.update_aur_packages().unwrap();
+        assert!(
+            !calls
+                .borrow()
+                .log
+                .iter()
+                .any(|call| call.starts_with("yay -Y"))
+        );
     }
 }

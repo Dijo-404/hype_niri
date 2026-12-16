@@ -1,14 +1,11 @@
-use crate::{CommandOutput, Installer, Result, error};
+use crate::{CommandOutput, Installer, Result, config::path_arg, effective_uid, error, executable};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read},
-    os::{
-        fd::AsRawFd,
-        unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
-    },
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     thread,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 const SYSTEM_REQUIRED: &[&str] = &["NetworkManager.service", "power-profiles-daemon.service"];
@@ -21,8 +18,78 @@ const AUDIO_UNITS: &[&str] = &[
 ];
 const AUTO_POWER: &str = "hype-auto-power-profile.service";
 const OOMD: &str = "systemd-oomd.service";
-const OOM_SOURCE: &str = "system/systemd/user@.service.d/60-hype-niri-oomd.conf";
-const OOM_DEST: &str = "/etc/systemd/system/user@.service.d/60-hype-niri-oomd.conf";
+const OLD_OOM_DEST: &str = "/etc/systemd/system/user@.service.d/60-hype-niri-oomd.conf";
+pub(crate) const OOM_FILES: &[(&str, &str)] = &[
+    (
+        "system/systemd/user/app.slice.d/60-hype-niri-oomd.conf",
+        "/etc/systemd/user/app.slice.d/60-hype-niri-oomd.conf",
+    ),
+    (
+        "system/systemd/user/niri.service.d/60-hype-niri-oomd.conf",
+        "/etc/systemd/user/niri.service.d/60-hype-niri-oomd.conf",
+    ),
+    (
+        "system/systemd/user.conf.d/60-hype-niri-oom.conf",
+        "/etc/systemd/user.conf.d/60-hype-niri-oom.conf",
+    ),
+];
+const SYSCTL_SOURCE: &str = "system/sysctl.d/60-hype-niri-memory.conf";
+const SYSCTL_DEST: &str = "/etc/sysctl.d/60-hype-niri-memory.conf";
+const TMPFILES_SOURCE: &str = "system/tmpfiles.d/60-hype-niri-memory.conf";
+const TMPFILES_DEST: &str = "/etc/tmpfiles.d/60-hype-niri-memory.conf";
+const ZRAM_GENERATOR: &str = "/usr/lib/systemd/system-generators/zram-generator";
+pub(crate) const MEMORY_FILES: &[(&str, &str)] = &[
+    (SYSCTL_SOURCE, SYSCTL_DEST),
+    (TMPFILES_SOURCE, TMPFILES_DEST),
+    (
+        "system/zram-generator.conf.d/60-hype-niri.conf",
+        "/etc/systemd/zram-generator.conf.d/60-hype-niri.conf",
+    ),
+    (
+        "system/systemd/user.slice.d/60-hype-niri-memory.conf",
+        "/etc/systemd/system/user.slice.d/60-hype-niri-memory.conf",
+    ),
+    (
+        "system/systemd/user-.slice.d/60-hype-niri-memory.conf",
+        "/etc/systemd/system/user-.slice.d/60-hype-niri-memory.conf",
+    ),
+    (
+        "system/systemd/user@.service.d/60-hype-niri-memory.conf",
+        "/etc/systemd/system/user@.service.d/60-hype-niri-memory.conf",
+    ),
+    (
+        "system/systemd/user/session.slice.d/60-hype-niri-memory.conf",
+        "/etc/systemd/user/session.slice.d/60-hype-niri-memory.conf",
+    ),
+    (
+        "system/coredump.conf.d/60-hype-niri.conf",
+        "/etc/systemd/coredump.conf.d/60-hype-niri.conf",
+    ),
+    (
+        "system/journald.conf.d/60-hype-niri.conf",
+        "/etc/systemd/journald.conf.d/60-hype-niri.conf",
+    ),
+    (
+        "system/systemd/ldconfig.service.d/60-hype-niri.conf",
+        "/etc/systemd/system/ldconfig.service.d/60-hype-niri.conf",
+    ),
+];
+const FSTRIM: &str = "fstrim.timer";
+const KERNEL_CMDLINE: &str = "/etc/kernel/cmdline";
+const CMDLINE_DIR: &str = "/etc/cmdline.d";
+const GRUB_DEFAULTS: &str = "/etc/default/grub";
+const GRUB_CONFIG: &str = "/boot/grub/grub.cfg";
+const LOADER_ENTRIES: &str = "/boot/loader/entries";
+const CRYPTTAB_INITRAMFS: &str = "/etc/crypttab.initramfs";
+type TrimEdit = (String, String, String, u32);
+pub(crate) const WARP_LOG_FILTER: (&str, &str) = (
+    "system/systemd/warp-svc.service.d/60-hype-niri.conf",
+    "/etc/systemd/system/warp-svc.service.d/60-hype-niri.conf",
+);
+pub(crate) const LID_POLICY: (&str, &str) = (
+    "system/logind.conf.d/10-hype-niri-lid.conf",
+    "/etc/systemd/logind.conf.d/10-hype-niri-lid.conf",
+);
 const OOM_PROPERTIES: &[(&str, &str)] = &[
     ("MemoryAccounting", "yes"),
     ("ManagedOOMMemoryPressure", "kill"),
@@ -35,7 +102,9 @@ const STEALTH_BINARY: &str = "/usr/local/bin/stealth";
 const STEALTH_UNIT: &str = "/etc/systemd/system/stealth.service";
 const STEALTH_RULES: &str = "/etc/stealth.nft";
 const TORRC: &str = "/etc/tor/torrc";
+const STEALTH_SERVICES: [&str; 3] = ["stealth.service", "privacy-shield.service", "tor.service"];
 const TOR_DROPIN: &str = "/etc/tor/torrc.d/stealth.conf";
+const TOR_UNIT_DROPIN: &str = "/etc/systemd/system/tor.service.d/stealth.conf";
 const SUDOERS: &str = "/etc/sudoers.d/stealth";
 const STEALTH_LOG: &str = "/var/log/stealth.log";
 const OLD_UNIT: &str = "/etc/systemd/system/privacy-shield.service";
@@ -49,12 +118,18 @@ const LEGACY_FILES: &[(&str, &str)] = &[
     (OLD_DROPIN, "old-tor-dropin"),
     (OLD_LOG, "old-log"),
 ];
+const STEALTH_DIRECTORIES: &[(&str, u32)] = &[
+    ("/etc/tor/torrc.d", 0o755),
+    ("/etc/systemd/system/tor.service.d", 0o755),
+    ("/etc/sudoers.d", 0o750),
+];
 const STEALTH_FILES: &[(&str, &str)] = &[
     (STEALTH_BINARY, "script"),
     (STEALTH_UNIT, "unit"),
     (STEALTH_RULES, "rules"),
     (TORRC, "torrc"),
     (TOR_DROPIN, "tor-dropin"),
+    (TOR_UNIT_DROPIN, "tor-unit-dropin"),
     (SUDOERS, "sudoers"),
     (STEALTH_LOG, "log"),
 ];
@@ -62,6 +137,7 @@ const STEALTH_CONFIG: &[(&str, &str, u32)] = &[
     ("stealth.service", STEALTH_UNIT, 0o644),
     ("stealth.nft", STEALTH_RULES, 0o644),
     ("torrc.conf", TOR_DROPIN, 0o644),
+    ("tor-waybar.conf", TOR_UNIT_DROPIN, 0o644),
     ("stealth.sudoers", SUDOERS, 0o440),
 ];
 
@@ -101,15 +177,15 @@ impl Installer {
             return Err(error(format!("{scope} service unit unavailable: {unit}")));
         }
         let (program, prefix) = if user {
-            ("systemctl", "--user")
+            ("systemctl", vec!["--user"])
         } else {
-            ("sudo", "systemctl")
+            self.as_root("systemctl", &[])
         };
-        if start && self.succeeded(program, &[prefix, "enable", "--now", unit]) {
+        if start && self.succeeded(program, &[&prefix[..], &["enable", "--now", unit]].concat()) {
             self.note(format_args!("Enabled and started {scope} service: {unit}"));
             return Ok(());
         }
-        self.checked_output(program, &[prefix, "enable", unit])?;
+        self.checked_output(program, &[&prefix[..], &["enable", unit]].concat())?;
         if start {
             return Err(error(format!(
                 "Enabled {scope} service but could not start: {unit}"
@@ -149,6 +225,7 @@ impl Installer {
 
         self.setup_oomd()
             .map_err(|cause| error(format!("Could not configure systemd-oomd: {cause}")))?;
+        self.setup_memory()?;
         for unit in SYSTEM_REQUIRED {
             self.enable_unit(unit, false, true).map_err(|cause| {
                 error(format!(
@@ -161,6 +238,12 @@ impl Installer {
         {
             self.warn(format_args!("Warning: {cause}"));
         }
+        if self.runner.available("paccache")
+            && let Err(cause) = self.enable_unit("paccache.timer", false, true)
+        {
+            self.warn(format_args!("Warning: {cause}"));
+        }
+        self.setup_trim()?;
         if self.selected("docker") {
             if let Err(cause) = self.configure_docker_socket() {
                 self.warn(format_args!(
@@ -220,23 +303,17 @@ impl Installer {
                 lines.insert(options + 1, directive);
             }
         }
-        let prefix = if lines
+        if !lines
             .iter()
-            .any(|line| line.starts_with("#ParallelDownloads"))
+            .any(|line| line.starts_with("ParallelDownloads"))
         {
-            "#ParallelDownloads"
-        } else {
-            "ParallelDownloads"
-        };
-        let mut found = false;
-        for line in &mut lines {
-            if line.starts_with(prefix) {
-                *line = "ParallelDownloads = 6";
-                found = true;
+            match lines
+                .iter()
+                .position(|line| line.starts_with("#ParallelDownloads"))
+            {
+                Some(commented) => lines[commented] = "ParallelDownloads = 6",
+                None => lines.insert(options + 1, "ParallelDownloads = 6"),
             }
-        }
-        if !found {
-            lines.insert(options + 1, "ParallelDownloads = 6");
         }
         if !lines.contains(&"ILoveCandy") {
             lines.insert(options + 1, "ILoveCandy");
@@ -254,7 +331,7 @@ impl Installer {
     }
 
     fn setup_ly(&self) -> Result<()> {
-        self.command("sudo", &["systemctl", "daemon-reload"])?;
+        self.privileged("systemctl", &["daemon-reload"])?;
         let units = self.checked_output(
             "systemctl",
             &["list-unit-files", "--type=service", "--no-legend"],
@@ -273,7 +350,7 @@ impl Installer {
                 "Ly service unit is missing; install ly before switching display managers",
             ));
         };
-        self.command("sudo", &["systemctl", "enable", "--force", ly])
+        self.privileged("systemctl", &["enable", "--force", ly])
             .map_err(|cause| {
                 error(format!(
                     "Could not enable {ly}; the current display manager was retained: {cause}"
@@ -286,13 +363,13 @@ impl Installer {
             "greetd.service",
         ] {
             if units.contains(&dm) && self.succeeded("systemctl", &["is-enabled", "--quiet", dm]) {
-                self.command("sudo", &["systemctl", "disable", dm]).map_err(|cause| {
+                self.privileged("systemctl", &["disable", dm]).map_err(|cause| {
                     error(format!("Could not disable {dm}; finish the display manager switch before rebooting: {cause}"))
                 })?;
                 self.note(format_args!("Disabled {dm}"));
             }
         }
-        self.command("sudo", &["systemctl", "disable", "getty@tty2.service"])?;
+        self.privileged("systemctl", &["disable", "getty@tty2.service"])?;
         self.note(format_args!("Enabled {ly} for the next boot"));
         Ok(())
     }
@@ -302,12 +379,8 @@ impl Installer {
         if self.succeeded("systemctl", &["is-enabled", "--quiet", "docker.service"]) {
             if self.succeeded("systemctl", &["is-active", "--quiet", "docker.service"]) {
                 let containers = self.checked_output(
-                    "env",
+                    "sudo",
                     &[
-                        "-u",
-                        "DOCKER_HOST",
-                        "-u",
-                        "DOCKER_CONTEXT",
                         "docker",
                         "--host",
                         "unix:///run/docker.sock",
@@ -331,7 +404,7 @@ impl Installer {
                     }
                 }
             }
-            self.command("sudo", &["systemctl", "disable", "--now", "docker.service"])?;
+            self.privileged("systemctl", &["disable", "--now", "docker.service"])?;
         }
         self.note(format_args!("Docker starts on demand through its socket"));
         Ok(())
@@ -395,51 +468,410 @@ impl Installer {
                 "OOM protection requires cgroup v2, the memory controller, and PSI",
             ));
         }
-        let contents = fs::read(self.source.join(OOM_SOURCE))?;
-        self.write_system(OOM_DEST, &contents, 0o644)?;
-        if self.root == Path::new("/") && effective_uid() == 0 {
-            self.command("systemctl", &["daemon-reload"])?;
-            self.command("systemctl", &["enable", "--now", OOMD])?;
-        } else {
-            self.command("sudo", &["systemctl", "daemon-reload"])?;
-            self.command("sudo", &["systemctl", "enable", "--now", OOMD])?;
+        for (source, destination) in OOM_FILES {
+            let contents = fs::read(self.source.join(source))?;
+            self.write_system(destination, &contents, 0o644)?;
+            let (parent, _) = destination.rsplit_once('/').unwrap_or_default();
+            if self
+                .system(parent)
+                .metadata()
+                .is_ok_and(|meta| meta.permissions().mode() & 0o005 != 0o005)
+            {
+                self.privileged("chmod", &["go+rx", parent])?;
+            }
         }
+        self.privileged("systemctl", &["enable", "--now", OOMD])?;
+        self.reload_user_manager("The app OOM policy");
         self.checked_output("systemctl", &["is-enabled", "--quiet", OOMD])?;
         self.checked_output("systemctl", &["is-active", "--quiet", OOMD])?;
         self.check_oom_policy()?;
+        self.remove_system(OLD_OOM_DEST)?;
+        self.privileged("systemctl", &["daemon-reload"])?;
         self.note(format_args!(
             "systemd-oomd enabled and running. Monitored groups:"
         ));
-        self.command("oomctl", &["--no-pager"])
+        if let Err(cause) = self.command("oomctl", &["--no-pager"]) {
+            self.warn(format_args!(
+                "Warning: could not list the monitored groups: {cause}"
+            ));
+        }
+        Ok(())
+    }
+
+    fn as_root<'a>(&self, program: &'a str, args: &[&'a str]) -> (&'a str, Vec<&'a str>) {
+        if self.root == Path::new("/") && effective_uid() == 0 {
+            (program, args.to_vec())
+        } else {
+            ("sudo", [&[program], args].concat())
+        }
+    }
+
+    fn privileged(&self, program: &str, args: &[&str]) -> Result<()> {
+        let (program, args) = self.as_root(program, args);
+        self.command(program, &args)
+    }
+
+    fn remove_system(&self, absolute: &str) -> Result<()> {
+        let path = self.system(absolute);
+        if !path_exists(&path)? {
+            Ok(())
+        } else if self.root != Path::new("/") || effective_uid() == 0 {
+            Ok(fs::remove_file(path)?)
+        } else {
+            self.command("sudo", &["rm", "-f", "--", absolute])
+        }
+    }
+
+    fn user_systemctl(&self, args: &[&str]) -> Result<CommandOutput> {
+        self.checked_output("systemctl", &[&["--user"], args].concat())
+    }
+
+    fn reload_user_manager(&self, change: &str) {
+        if self.user_systemctl(&["show-environment"]).is_ok()
+            && self.user_systemctl(&["daemon-reload"]).is_err()
+        {
+            self.warn(format_args!(
+                "Warning: {change} applies after the next login"
+            ));
+        }
     }
 
     fn check_oom_policy(&self) -> Result<bool> {
-        let uid = if effective_uid() == 0 {
-            std::env::var("SUDO_UID")
-                .ok()
-                .and_then(|uid| uid.parse::<u32>().ok())
-                .unwrap_or(0)
-        } else {
-            effective_uid()
-        };
-        let manager = format!("user@{uid}.service");
-        if !self.succeeded("systemctl", &["is-active", "--quiet", &manager]) {
+        if self.user_systemctl(&["show-environment"]).is_err() {
             return Ok(false);
         }
-        let mut args = vec!["show", &manager];
+        let mut args = vec!["show", "app.slice"];
         for (name, _) in OOM_PROPERTIES {
             args.extend(["-p", name]);
         }
-        let policy = self.checked_output("systemctl", &args)?;
+        let policy = self.user_systemctl(&args)?;
         for (name, value) in OOM_PROPERTIES {
             let setting = format!("{name}={value}");
             if !policy.stdout.lines().any(|line| line == setting) {
                 return Err(error(format!(
-                    "OOM policy not active on {manager}: expected {setting}. Check other systemd drop-ins."
+                    "OOM policy not active on app.slice: expected {setting}. Check other systemd drop-ins."
                 )));
             }
         }
         Ok(true)
+    }
+
+    pub fn setup_memory(&mut self) -> Result<()> {
+        if !self.system(ZRAM_GENERATOR).is_file() {
+            self.warn(format_args!(
+                "Warning: desktop tuning skipped because zram-generator is not installed. Install the zram-generator package and run the system phase again."
+            ));
+            return Ok(());
+        }
+        if !self.confirm_explicit(
+            "Apply desktop tuning (zram swap at half of RAM, session memory protection, thrashing protection, smaller disk write bursts, huge pages on request, CPU boost after I/O waits, smaller crash dumps and journal, faster boot)?",
+        )? {
+            self.note(format_args!("Desktop tuning skipped"));
+            return Ok(());
+        }
+        match self.apply_memory() {
+            Ok(()) => self.note(format_args!("Desktop tuning applied")),
+            Err(cause) => self.warn(format_args!(
+                "Warning: desktop tuning is incomplete: {cause}. Files already installed apply at the next boot."
+            )),
+        }
+        Ok(())
+    }
+
+    fn apply_memory(&self) -> Result<()> {
+        for (source, destination) in MEMORY_FILES {
+            let contents = fs::read(self.source.join(source))?;
+            self.write_system(destination, &contents, 0o644)?;
+        }
+        let sysctl = format!("--load={}", path_arg(&self.system(SYSCTL_DEST))?);
+        let tmpfiles = path_arg(&self.system(TMPFILES_DEST))?.to_owned();
+        self.privileged("sysctl", &["--quiet", &sysctl])?;
+        self.privileged("systemd-tmpfiles", &["--create", &tmpfiles])?;
+        self.privileged("systemctl", &["daemon-reload"])?;
+        self.privileged("systemctl", &["reload", "systemd-journald.service"])?;
+        self.reload_user_manager("Session memory protection");
+        let zram_busy = ["/proc/swaps", "/proc/mounts"].iter().any(|file| {
+            fs::read_to_string(self.system(file)).is_ok_and(|table| {
+                table
+                    .lines()
+                    .any(|line| line.split_whitespace().next() == Some("/dev/zram0"))
+            })
+        });
+        if zram_busy {
+            self.note(format_args!(
+                "zram0 is in use; its new size applies after the next reboot"
+            ));
+        } else {
+            self.privileged(
+                "systemctl",
+                &["restart", "systemd-zram-setup@zram0.service"],
+            )?;
+            self.privileged("systemctl", &["start", "dev-zram0.swap"])?;
+        }
+        Ok(())
+    }
+
+    pub fn setup_trim(&self) -> Result<()> {
+        if self.unit_present(FSTRIM, false)
+            && let Err(cause) = self.enable_unit(FSTRIM, false, false)
+        {
+            self.warn(format_args!("Warning: {cause}"));
+        }
+        let blocked = self.discard_blocked();
+        if blocked.is_empty() {
+            return Ok(());
+        }
+        let (edits, named) = match self.trim_edits() {
+            Ok(found) => found,
+            Err(cause) => {
+                self.warn(format_args!("Warning: TRIM setup skipped: {cause}"));
+                return Ok(());
+            }
+        };
+        let (covered, manual): (Vec<_>, Vec<_>) =
+            blocked.into_iter().partition(|name| named.contains(name));
+        if !manual.is_empty() {
+            let commands: Vec<_> = manual
+                .iter()
+                .map(|name| format!("sudo cryptsetup --allow-discards --persistent refresh {name}"))
+                .collect();
+            self.warn(format_args!(
+                "Warning: encrypted disk {} blocks TRIM, and no boot configuration names it. On LUKS2, run: {}. It asks for the disk passphrase.",
+                manual.join(", "),
+                commands.join("; ")
+            ));
+        }
+        if covered.is_empty() {
+            return Ok(());
+        }
+        let names = covered.join(", ");
+        if edits.iter().all(|(_, old, new, _)| old == new) {
+            self.note(format_args!(
+                "TRIM is already allowed for {names}; it applies after the next reboot"
+            ));
+            return Ok(());
+        }
+        if !self.confirm(&format!(
+            "Allow TRIM on encrypted disk {names}? TRIM keeps the SSD fast; someone holding the disk can see which blocks are free, not their contents."
+        ))? {
+            self.note(format_args!("TRIM setup skipped"));
+            return Ok(());
+        }
+        match self.apply_trim(&edits) {
+            Ok(()) => self.note(format_args!(
+                "TRIM is allowed for {names}; it applies after the next reboot"
+            )),
+            Err(cause) => self.warn(format_args!("Warning: TRIM setup is incomplete: {cause}")),
+        }
+        Ok(())
+    }
+
+    fn discard_blocked(&self) -> Vec<String> {
+        let read = |path: PathBuf| {
+            fs::read_to_string(path)
+                .unwrap_or_default()
+                .trim()
+                .to_owned()
+        };
+        let supports = |queue: PathBuf| {
+            read(queue.join("discard_max_bytes"))
+                .parse::<u64>()
+                .is_ok_and(|bytes| bytes > 0)
+        };
+        let Ok(devices) = fs::read_dir(self.system("/sys/block")) else {
+            return Vec::new();
+        };
+        let mut names: Vec<_> = devices
+            .flatten()
+            .filter(|device| device.file_name().to_string_lossy().starts_with("dm-"))
+            .map(|device| device.path())
+            .filter(|dm| {
+                let uuid = read(dm.join("dm/uuid"));
+                uuid.starts_with("CRYPT-")
+                    && !["CRYPT-VERITY-", "CRYPT-INTEGRITY-", "CRYPT-SUBDEV-"]
+                        .iter()
+                        .any(|prefix| uuid.starts_with(prefix))
+                    && read(dm.join("queue/discard_max_bytes")) == "0"
+                    && fs::read_dir(dm.join("slaves")).is_ok_and(|slaves| {
+                        slaves.flatten().any(|slave| {
+                            let slave = slave.path();
+                            supports(slave.join("queue")) || supports(slave.join("../queue"))
+                        })
+                    })
+            })
+            .map(|dm| read(dm.join("dm/name")))
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn read_system(&self, absolute: &str) -> Result<Option<(String, u32)>> {
+        let path = self.system(absolute);
+        let cause = match fs::read_to_string(&path)
+            .and_then(|text| Ok((text, path.metadata()?.permissions().mode() & 0o7777)))
+        {
+            Ok(file) => return Ok(Some(file)),
+            Err(cause) if cause.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(cause) => cause,
+        };
+        let script = r#"test ! -e "$1" || { stat -c %a -- "$1" && cat -- "$1"; }"#;
+        let output = self.sudo_read(absolute, cause, script)?;
+        let Some((mode, text)) = output.split_once('\n') else {
+            return Ok(None);
+        };
+        Ok(Some((text.to_owned(), u32::from_str_radix(mode, 8)?)))
+    }
+
+    fn list_system(&self, dir: &str) -> Result<Vec<String>> {
+        let names = match fs::read_dir(self.system(dir)) {
+            Ok(entries) => entries
+                .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+                .collect::<io::Result<Vec<_>>>()?,
+            Err(cause) if cause.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(cause) => self
+                .sudo_read(dir, cause, r#"test ! -d "$1" || ls -A -- "$1""#)?
+                .lines()
+                .map(str::to_owned)
+                .collect(),
+        };
+        let mut paths: Vec<_> = names
+            .into_iter()
+            .filter(|name| name.ends_with(".conf"))
+            .map(|name| format!("{dir}/{name}"))
+            .collect();
+        paths.sort();
+        Ok(paths)
+    }
+
+    fn sudo_read(&self, absolute: &str, cause: io::Error, script: &str) -> Result<String> {
+        if cause.kind() != io::ErrorKind::PermissionDenied
+            || self.root != Path::new("/")
+            || effective_uid() == 0
+        {
+            return Err(error(format!("cannot read {absolute}: {cause}")));
+        }
+        Ok(self
+            .checked_output("sudo", &["sh", "-c", script, "sh", absolute])?
+            .stdout)
+    }
+
+    fn trim_edits(&self) -> Result<(Vec<TrimEdit>, Vec<String>)> {
+        let (mut edits, mut names) = (Vec::new(), Vec::new());
+        let mut edit =
+            |path: &str, line: fn(&str, &mut Vec<String>) -> Option<String>| -> Result<bool> {
+                let Some((old, mode)) = self.read_system(path)? else {
+                    return Ok(false);
+                };
+                let mut found = false;
+                let new = old
+                    .split('\n')
+                    .map(|text| {
+                        line(text, &mut names).map_or_else(
+                            || text.to_owned(),
+                            |edited| {
+                                found = true;
+                                edited
+                            },
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if found {
+                    edits.push((path.to_owned(), old, new, mode));
+                }
+                Ok(found)
+            };
+        let mut uki = edit(KERNEL_CMDLINE, cmdline_discards)?;
+        for path in self.list_system(CMDLINE_DIR)? {
+            uki |= edit(&path, cmdline_discards)?;
+        }
+        if !uki || (!self.boot_loader_interface() && self.read_system(GRUB_CONFIG)?.is_some()) {
+            edit(GRUB_DEFAULTS, grub_discards)?;
+        }
+        for entry in self.list_system(LOADER_ENTRIES)? {
+            edit(&entry, entry_discards)?;
+        }
+        edit(CRYPTTAB_INITRAMFS, crypttab_discards)?;
+        Ok((edits, names))
+    }
+
+    fn boot_loader_interface(&self) -> bool {
+        ["LoaderInfo", "StubInfo"].iter().any(|name| {
+            self.system(&format!(
+                "/sys/firmware/efi/efivars/{name}-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+            ))
+            .exists()
+        })
+    }
+
+    fn apply_trim(&self, edits: &[TrimEdit]) -> Result<()> {
+        let changed: Vec<_> = edits.iter().filter(|(_, old, new, _)| old != new).collect();
+        let initramfs = changed.iter().any(|(path, ..)| {
+            path == KERNEL_CMDLINE || path == CRYPTTAB_INITRAMFS || path.starts_with(CMDLINE_DIR)
+        });
+        let grub = changed.iter().any(|(path, ..)| path == GRUB_DEFAULTS);
+        for (needed, tool) in [(initramfs, "mkinitcpio"), (grub, "grub-mkconfig")] {
+            if needed && !self.runner.available(tool) {
+                return Err(error(format!(
+                    "{tool} is not installed; the boot configuration is unchanged"
+                )));
+            }
+        }
+        if grub && self.read_system(GRUB_CONFIG)?.is_none() {
+            return Err(error(format!(
+                "{GRUB_CONFIG} does not exist; the boot configuration is unchanged"
+            )));
+        }
+        let seconds = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        let mut backed_up = 0;
+        let mut rebuilt = false;
+        let applied = (|| -> Result<()> {
+            for (path, old, new, mode) in &changed {
+                let backup = format!("{path}.hype-niri-{seconds}.bak");
+                self.write_system(&backup, old.as_bytes(), *mode)?;
+                backed_up += 1;
+                self.write_system(path, new.as_bytes(), *mode)?;
+                self.note(format_args!(
+                    "Allowed TRIM in {path}; the previous file is {backup}"
+                ));
+            }
+            if initramfs {
+                rebuilt = true;
+                self.privileged("mkinitcpio", &["-P"])?;
+            }
+            if grub {
+                self.privileged("grub-mkconfig", &["-o", GRUB_CONFIG])?;
+            }
+            Ok(())
+        })();
+        let Err(cause) = applied else {
+            return Ok(());
+        };
+        let mut failed = Vec::new();
+        for (path, old, _, mode) in &changed[..backed_up] {
+            if let Err(restore) = self.write_system(path, old.as_bytes(), *mode) {
+                failed.push(format!("{path}.hype-niri-{seconds}.bak ({restore})"));
+            }
+        }
+        if !failed.is_empty() {
+            let rebuild = if rebuilt {
+                ", then run sudo mkinitcpio -P"
+            } else {
+                ""
+            };
+            return Err(error(format!(
+                "{cause}. Could not restore every file; copy these backups back by hand{rebuild}: {}",
+                failed.join(", ")
+            )));
+        }
+        if rebuilt && let Err(rebuild) = self.privileged("mkinitcpio", &["-P"]) {
+            return Err(error(format!(
+                "{cause}. The previous files are restored, but the initramfs images allow TRIM until sudo mkinitcpio -P succeeds: {rebuild}"
+            )));
+        }
+        Err(error(format!(
+            "{cause}; restored the previous boot configuration"
+        )))
     }
 
     pub fn setup_logind(&mut self) -> Result<()> {
@@ -447,11 +879,10 @@ impl Installer {
             self.note(format_args!("Lid switch setup skipped"));
             return Ok(());
         }
-        const PATH: &str = "/etc/systemd/logind.conf.d/10-hype-niri-lid.conf";
-        const CONTENTS: &[u8] = b"[Login]\nHandleLidSwitch=suspend\nHandleLidSwitchExternalPower=suspend\nHandleLidSwitchDocked=ignore\nLidSwitchIgnoreInhibited=yes\nHoldoffTimeoutSec=0s\nInhibitDelayMaxSec=5\n";
-        self.write_system(PATH, CONTENTS, 0o644)?;
+        let (source, path) = LID_POLICY;
+        self.write_system(path, &fs::read(self.source.join(source))?, 0o644)?;
         self.note(format_args!(
-            "Wrote {PATH}. Lid switch changes will apply after reboot."
+            "Wrote {path}. Lid switch changes will apply after reboot."
         ));
         Ok(())
     }
@@ -465,7 +896,7 @@ impl Installer {
             return Ok(());
         }
         if !self.confirm_explicit(
-            "Configure ufw with desktop defaults (deny incoming, allow outgoing)?",
+            "Configure ufw (deny incoming and forwarded traffic, allow outgoing, let Wi-Fi hotspot clients use DHCP, DNS and the internet connection)?",
         )? {
             self.note(format_args!(
                 "Firewall setup skipped. You can run 'sudo ufw enable' later."
@@ -475,7 +906,7 @@ impl Installer {
         for args in [
             ["ufw", "default", "deny", "incoming"].as_slice(),
             &["ufw", "default", "allow", "outgoing"],
-            &["ufw", "default", "allow", "routed"],
+            &["ufw", "default", "deny", "routed"],
             &["ufw", "allow", "in", "on", "lo"],
             &["ufw", "allow", "out", "on", "lo"],
         ] {
@@ -508,6 +939,21 @@ impl Installer {
                             ],
                         )?;
                     }
+                    self.checked_output(
+                        "sudo",
+                        &[
+                            "ufw",
+                            "route",
+                            "allow",
+                            "in",
+                            "on",
+                            &device,
+                            "from",
+                            "10.42.0.0/16",
+                            "comment",
+                            "Hype hotspot sharing",
+                        ],
+                    )?;
                 }
             }
         }
@@ -529,13 +975,13 @@ impl Installer {
                     "/etc/ufw/ufw.conf",
                 ],
             )?;
-            self.command("sudo", &["systemctl", "enable", "ufw.service"])?;
+            self.privileged("systemctl", &["enable", "ufw.service"])?;
             self.warn(format_args!(
                 "The kernel was updated, so ufw cannot start until you reboot. The firewall will turn on at the next boot."
             ));
             return Ok(());
         }
-        self.command("sudo", &["systemctl", "enable", "ufw.service"])?;
+        self.privileged("systemctl", &["enable", "ufw.service"])?;
         self.note(format_args!(
             "ufw enabled with desktop defaults. Current rules:"
         ));
@@ -559,16 +1005,20 @@ impl Installer {
             ));
             return Ok(());
         }
-        if !self
-            .confirm("Set up Cloudflare WARP (DNS-over-HTTPS by default, full VPN optional)?")?
-        {
+        if !self.confirm_explicit(
+            "Set up Cloudflare WARP and accept its terms of service (DNS-over-HTTPS or full VPN)?",
+        )? {
             self.note(format_args!("Cloudflare WARP setup skipped"));
             return Ok(());
         }
+        if let Err(cause) = self.filter_warp_logs() {
+            self.warn(format_args!(
+                "Warning: could not filter warp-svc debug logs: {cause}"
+            ));
+        }
 
-        if let Err(cause) =
-            warp_result(self.output("sudo", &["systemctl", "enable", "--now", "warp-svc"]))
-        {
+        let (program, args) = self.as_root("systemctl", &["enable", "--now", "warp-svc"]);
+        if let Err(cause) = warp_result(self.output(program, &args)) {
             warn_warp(self, "Could not enable and start warp-svc", &cause);
             return Ok(());
         }
@@ -588,7 +1038,8 @@ impl Installer {
                 Err(_) => thread::sleep(Duration::from_secs(1)),
             }
         }
-        if !self.succeeded("warp-cli", &["--accept-tos", "registration", "show"]) {
+        let registered = self.succeeded("warp-cli", &["--accept-tos", "registration", "show"]);
+        if !registered {
             if let Err(cause) =
                 warp_result(self.output("warp-cli", &["--accept-tos", "registration", "new"]))
             {
@@ -604,13 +1055,18 @@ impl Installer {
             }
             self.note(format_args!("Device registered with Cloudflare"));
         }
-        let selection = self.runner.input(
-            "Choose WARP mode:\n  1) DNS-over-HTTPS only [default]\n  2) Full WARP VPN (encrypted tunnel)\n  3) Preserve the current mode and connection\nMode [1/2/3]: ",
-        )?;
-        let (mode, description) = match selection.trim() {
-            "1" | "" => ("doh", "DoH"),
-            "2" => ("warp", "WARP (VPN)"),
-            "3" => {
+        let (doh, keep) = if registered {
+            ("", " [default]")
+        } else {
+            (" [default]", "")
+        };
+        let selection = self.runner.input(&format!(
+            "Choose WARP mode:\n  1) DNS-over-HTTPS only{doh}\n  2) Full WARP VPN (encrypted tunnel)\n  3) Preserve the current mode and connection{keep}\nMode [1/2/3]: "
+        ))?;
+        let (mode, description) = match (selection.trim(), registered) {
+            ("1", _) | ("", false) => ("doh", "DoH"),
+            ("2", _) => ("warp", "WARP (VPN)"),
+            ("3", _) | ("", true) => {
                 self.note(format_args!("WARP mode and connection preserved"));
                 return Ok(());
             }
@@ -643,11 +1099,22 @@ impl Installer {
         }
         Ok(())
     }
-}
 
-fn effective_uid() -> u32 {
-    // SAFETY: geteuid has no preconditions.
-    unsafe { libc::geteuid() }
+    fn filter_warp_logs(&self) -> Result<()> {
+        let (source, destination) = WARP_LOG_FILTER;
+        let contents = fs::read(self.source.join(source))?;
+        if fs::read(self.system(destination)).is_ok_and(|current| current == contents) {
+            return Ok(());
+        }
+        self.write_system(destination, &contents, 0o644)?;
+        let applied = self
+            .privileged("systemctl", &["daemon-reload"])
+            .and_then(|()| self.privileged("systemctl", &["try-restart", "warp-svc"]));
+        if applied.is_err() {
+            let _ = self.remove_system(destination);
+        }
+        applied
+    }
 }
 
 fn warp_result(output: Result<CommandOutput>) -> std::result::Result<(), String> {
@@ -676,9 +1143,101 @@ fn warn_warp(installer: &Installer, message: &str, diagnostics: &str) {
     ));
 }
 
-fn path_arg(path: &Path) -> Result<&str> {
-    path.to_str()
-        .ok_or_else(|| error(format!("Path is not valid UTF-8: {}", path.display())))
+fn add_option(list: &str, option: &str) -> String {
+    if list
+        .split([',', '='])
+        .any(|item| item == option || item == "discard")
+    {
+        list.to_owned()
+    } else if list.is_empty() {
+        option.to_owned()
+    } else {
+        format!("{list},{option}")
+    }
+}
+
+fn cmdline_discards(cmdline: &str, names: &mut Vec<String>) -> Option<String> {
+    if cmdline.starts_with('#') {
+        return None;
+    }
+    let mut words: Vec<_> = cmdline
+        .split(char::is_whitespace)
+        .map(str::to_owned)
+        .collect();
+    let (mut found, mut luks, mut options) = (false, false, false);
+    for word in &mut words {
+        if let Some(value) = word.strip_prefix("cryptdevice=")
+            && let [device, name, rest @ ..] = &value.splitn(3, ':').collect::<Vec<_>>()[..]
+        {
+            found = true;
+            names.push((*name).to_owned());
+            let list = add_option(rest.first().copied().unwrap_or(""), "allow-discards");
+            *word = format!("cryptdevice={device}:{name}:{list}");
+        } else if let Some(value) = word.strip_prefix("rd.luks.options=") {
+            options |= !value.split_once('=').is_some_and(|(id, _)| {
+                !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+            });
+            *word = format!("rd.luks.options={}", add_option(value, "discard"));
+        } else {
+            luks |= word.starts_with("rd.luks.");
+            if let Some((_, name)) = word
+                .strip_prefix("rd.luks.name=")
+                .and_then(|value| value.split_once('='))
+            {
+                names.push(name.to_owned());
+            } else if let Some(uuid) = word.strip_prefix("rd.luks.uuid=") {
+                names.push(format!("luks-{}", uuid.trim_start_matches("luks-")));
+            }
+        }
+    }
+    if luks && !options {
+        words.push("rd.luks.options=discard".into());
+    }
+    (found || luks || options).then(|| words.join(" "))
+}
+
+fn grub_discards(line: &str, names: &mut Vec<String>) -> Option<String> {
+    let (key, value) = line.split_once('=')?;
+    if key != "GRUB_CMDLINE_LINUX" && key != "GRUB_CMDLINE_LINUX_DEFAULT" {
+        return None;
+    }
+    let quote = value.strip_prefix(['"', '\'']).map_or("", |_| &value[..1]);
+    let inner = value.strip_prefix(quote)?.strip_suffix(quote)?;
+    Some(format!(
+        "{key}={quote}{}{quote}",
+        cmdline_discards(inner, names)?
+    ))
+}
+
+fn entry_discards(line: &str, names: &mut Vec<String>) -> Option<String> {
+    let value = line.strip_prefix("options")?.trim_start();
+    if value.len() == line.len() - "options".len() {
+        return None;
+    }
+    Some(format!(
+        "{}{}",
+        &line[..line.len() - value.len()],
+        cmdline_discards(value, names)?
+    ))
+}
+
+fn crypttab_discards(line: &str, names: &mut Vec<String>) -> Option<String> {
+    let fields: Vec<_> = line.split_whitespace().collect();
+    match fields[..] {
+        [name, ..] if name.starts_with('#') => None,
+        [name, device, ref rest @ ..] => {
+            names.push(name.to_owned());
+            let options = rest.get(1).copied().unwrap_or("");
+            let list = add_option(options, "discard");
+            Some(if list == options {
+                line.to_owned()
+            } else {
+                let key = rest.first().copied().unwrap_or("none");
+                format!("{name} {device} {key} {list}")
+            })
+        }
+        _ => None,
+    }
 }
 
 impl Installer {
@@ -822,16 +1381,16 @@ impl Installer {
         }
 
         self.validate_fonts();
-        for (unit, required) in SYSTEM_REQUIRED.iter().map(|unit| (*unit, true)).chain(
+        for unit in SYSTEM_REQUIRED.iter().copied().chain(
             [
                 ("bluetooth", "bluetooth.service"),
                 ("docker", "docker.socket"),
             ]
             .into_iter()
             .filter(|(group, _)| self.selected(group))
-            .map(|(_, unit)| (unit, self.optional_groups.is_some())),
+            .map(|(_, unit)| unit),
         ) {
-            all_ok &= self.validate_unit(unit, false, required, true);
+            all_ok &= self.validate_unit(unit, false, true, true);
         }
         if self.succeeded("systemctl", &["is-enabled", "--quiet", OOMD])
             && self.succeeded("systemctl", &["is-active", "--quiet", OOMD])
@@ -841,36 +1400,61 @@ impl Installer {
             self.warn(format_args!("systemd-oomd must be enabled and running"));
             all_ok = false;
         }
-        match (
-            fs::read(self.source.join(OOM_SOURCE)),
-            fs::read(self.system(OOM_DEST)),
-        ) {
-            (Ok(source), Ok(installed)) if source == installed => {
-                self.note(format_args!(
-                    "User memory pressure protection policy installed"
-                ));
-            }
-            _ => {
-                self.warn(format_args!(
-                    "User memory pressure protection policy is missing or outdated"
-                ));
-                all_ok = false;
-            }
+        if !self.system(OLD_OOM_DEST).exists()
+            && OOM_FILES.iter().all(|(source, destination)| {
+                matches!(
+                    (fs::read(self.source.join(source)), fs::read(self.system(destination))),
+                    (Ok(source), Ok(installed)) if source == installed
+                )
+            })
+        {
+            self.note(format_args!(
+                "App memory pressure protection policy installed"
+            ));
+        } else {
+            self.warn(format_args!(
+                "App memory pressure protection policy is missing or outdated"
+            ));
+            all_ok = false;
+        }
+        let tuning = MEMORY_FILES
+            .iter()
+            .map(|(source, destination)| {
+                (
+                    fs::read(self.source.join(source)).ok(),
+                    fs::read(self.system(destination)).ok(),
+                )
+            })
+            .collect::<Vec<_>>();
+        if tuning
+            .iter()
+            .all(|(source, installed)| source.is_some() && source == installed)
+        {
+            self.note(format_args!("Desktop tuning installed"));
+            self.validate_live_tuning();
+        } else if tuning.iter().any(|(_, installed)| installed.is_some()) {
+            self.warn(format_args!(
+                "Desktop tuning is outdated. Run the system phase again."
+            ));
+        } else {
+            self.note(format_args!("Desktop tuning not installed (optional)"));
         }
         match self.check_oom_policy() {
             Ok(true) => self.note(format_args!(
-                "User memory pressure and swap monitoring enabled"
+                "App memory pressure and swap monitoring enabled"
             )),
             Ok(false) => self.warn(format_args!(
-                "Warning: user manager inactive; live OOM monitoring will apply at login"
+                "Warning: user manager unreachable; live OOM monitoring will apply at login"
             )),
             Err(cause) => {
                 self.warn(format_args!(
-                    "User OOM monitoring differs from the required 40% for 10 seconds: {cause}"
+                    "App OOM monitoring differs from the required 40% for 10 seconds: {cause}"
                 ));
                 all_ok = false;
             }
         }
+        self.validate_session_oom();
+        self.validate_trim();
 
         if self.succeeded("systemctl", &["--user", "show-environment"]) {
             for unit in AUDIO_UNITS {
@@ -890,6 +1474,74 @@ impl Installer {
             Err(error(
                 "Validation failed; installation did not complete cleanly",
             ))
+        }
+    }
+
+    fn validate_live_tuning(&self) {
+        let source = |file| fs::read_to_string(self.source.join(file)).unwrap_or_default();
+        let sysctl = source(SYSCTL_SOURCE);
+        let sysctl = sysctl
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .filter_map(|line| line.split_once('='))
+            .map(|(key, value)| (format!("/proc/sys/{}", key.trim().replace('.', "/")), value));
+        let tmpfiles = source(TMPFILES_SOURCE);
+        let tmpfiles = tmpfiles.lines().filter_map(|line| {
+            match line.split_whitespace().collect::<Vec<_>>()[..] {
+                ["w-", path, _, _, _, _, value] => Some((path.to_owned(), value)),
+                _ => None,
+            }
+        });
+        for (path, value) in sysctl.chain(tmpfiles) {
+            let value = value.trim();
+            let Ok(live) = fs::read_to_string(self.system(&path)) else {
+                continue;
+            };
+            let live = live.trim();
+            if live != value && !live.contains(&format!("[{value}]")) {
+                self.warn(format_args!(
+                    "Warning: {path} is {live}, not {value}. Another config overrides it, or it applies after a reboot."
+                ));
+            }
+        }
+    }
+
+    fn validate_session_oom(&self) {
+        if self
+            .user_systemctl(&["show", "-p", "DefaultOOMPolicy"])
+            .is_ok_and(|output| output.stdout.trim() != "DefaultOOMPolicy=continue")
+        {
+            self.warn(format_args!(
+                "Warning: a kernel OOM kill still stops a whole app or the session; log in again to load DefaultOOMPolicy=continue"
+            ));
+        }
+        let uid = effective_uid();
+        let procs = self.system(&format!(
+            "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/session.slice/niri.service/cgroup.procs"
+        ));
+        if let Ok(procs) = fs::read_to_string(procs)
+            && let count = procs.lines().count()
+            && count > 5
+        {
+            self.warn(format_args!(
+                "Warning: niri.service holds {count} processes, and systemd-oomd never closes them. Find the launcher that skips app scopes."
+            ));
+        }
+    }
+
+    fn validate_trim(&self) {
+        if self.unit_present(FSTRIM, false) {
+            let state = if self.succeeded("systemctl", &["is-enabled", "--quiet", FSTRIM]) {
+                "enabled"
+            } else {
+                "disabled"
+            };
+            self.note(format_args!("{FSTRIM} {state}"));
+        }
+        for name in self.discard_blocked() {
+            self.note(format_args!(
+                "Encrypted disk {name} blocks TRIM. Reboot if the system phase allowed TRIM; otherwise run the system phase."
+            ));
         }
     }
 
@@ -966,6 +1618,24 @@ impl Installer {
         if !self.selected("stealth") {
             return Ok(());
         }
+        if let Some(missing) = ["tor", "nft", "pkexec"]
+            .into_iter()
+            .find(|command| !self.runner.available(command))
+        {
+            self.note(format_args!(
+                "{missing} is unavailable; install the stealth package group to use Stealth"
+            ));
+            return Ok(());
+        }
+        if let Some(unit) = STEALTH_SERVICES
+            .into_iter()
+            .find(|unit| self.succeeded("systemctl", &["is-active", "--quiet", unit]))
+        {
+            self.warn(format_args!(
+                "Warning: Stealth was not updated because {unit} is running; run 'hype-install --phase stealth' after stopping it"
+            ));
+            return Ok(());
+        }
         if !self.confirm("Install Stealth routing? It stays off until stealth-start and supports NetworkManager Wi-Fi or Ethernet.")? {
             self.note(format_args!("Stealth installation skipped"));
             return Ok(());
@@ -982,19 +1652,6 @@ impl Installer {
                 self.source.display()
             )));
         }
-        self.command(
-            "sudo",
-            &[
-                "pacman",
-                "-S",
-                "--needed",
-                "--noconfirm",
-                "tor",
-                "nftables",
-                "polkit",
-            ],
-        )?;
-
         let build = self.build_stealth()?;
         let binary = build.path().join("stealth");
         let share = self.user(".local/share");
@@ -1004,7 +1661,9 @@ impl Installer {
             .tempdir_in(&share)?;
         let staged = temporary.path().join("payload");
         fs::create_dir(&staged)?;
-        fs::copy(aliases, staged.join("stealth.zsh"))?;
+        let commands = temporary.path().join("commands");
+        fs::create_dir(&commands)?;
+        fs::copy(aliases, commands.join("stealth.zsh"))?;
         for (name, _, _) in STEALTH_CONFIG {
             fs::copy(assets.join(name), staged.join(name))?;
         }
@@ -1027,7 +1686,7 @@ impl Installer {
                 "Stealth installation failed; previous user commands were retained: {cause}"
             ))
         })?;
-        crate::config::replace_directory(&staged, &share.join("stealth"))?;
+        crate::config::replace_directory(&commands, &share.join("stealth"))?;
         let previous = share.join("privacy-shield");
         if path_exists(&previous)? {
             if fs::symlink_metadata(&previous)?.is_dir() {
@@ -1037,7 +1696,7 @@ impl Installer {
             }
         }
         self.note(format_args!(
-            "Stealth service installed and inactive. Open a new terminal to use stealth-start, stealth-status, or stealth-stop."
+            "Stealth commands installed. Open a new terminal to use stealth-start, stealth-status, or stealth-stop."
         ));
         Ok(())
     }
@@ -1118,7 +1777,6 @@ impl Installer {
                 torrc_path.display()
             )));
         }
-        self.check_stealth_inactive()?;
 
         // Snapshot the unprivileged payload before validating or publishing its contents.
         for (name, _, _) in STEALTH_CONFIG {
@@ -1128,6 +1786,21 @@ impl Installer {
         }
         let torrc = fs::read_to_string(&torrc_path)?;
         let base = without_stealth_includes(&torrc);
+        let rewritten = format!("{}\n\n%include {TOR_DROPIN}\n", base.trim_end_matches('\n'));
+        let same = |path: &str, new: &[u8]| fs::read(self.system(path)).is_ok_and(|old| old == new);
+        if torrc == rewritten
+            && same(STEALTH_BINARY, &snapshot)
+            && STEALTH_CONFIG.iter().all(|(name, path, _)| {
+                fs::read(stage.path().join(name)).is_ok_and(|new| same(path, &new))
+            })
+            && LEGACY_FILES
+                .iter()
+                .all(|(path, _)| fs::symlink_metadata(self.system(path)).is_err())
+        {
+            self.note(format_args!("Stealth backend is already up to date"));
+            return Ok(());
+        }
+        self.check_stealth_inactive()?;
         let preview = stage.path().join("torrc.preview");
         let mut preview_contents = base.as_bytes().to_vec();
         preview_contents.extend(fs::read(stage.path().join("torrc.conf"))?);
@@ -1156,12 +1829,18 @@ impl Installer {
             .keep();
         let torrc_backup = self.backup_stealth_files(&backup)?;
 
+        let mut created = Vec::new();
+        for (path, _) in STEALTH_DIRECTORIES {
+            let path = self.system(path);
+            if !path_exists(&path)? {
+                created.push(path);
+            }
+        }
         let old_unit_enabled = self.system(OLD_UNIT).exists()
             && self.succeeded(
                 "systemctl",
                 &["is-enabled", "--quiet", "privacy-shield.service"],
             );
-        let rewritten = format!("{}\n\n%include {TOR_DROPIN}\n", base.trim_end_matches('\n'));
         let install = self
             .publish_stealth(stage.path(), &snapshot, &rewritten, old_unit_enabled)
             .and_then(|()| {
@@ -1171,7 +1850,8 @@ impl Installer {
                 Ok(())
             });
         if let Err(cause) = install {
-            let rollback = self.restore_stealth_files(&backup, &torrc_backup, old_unit_enabled);
+            let rollback =
+                self.restore_stealth_files(&backup, &torrc_backup, &created, old_unit_enabled);
             return Err(error(match rollback {
                 Ok(()) => format!(
                     "Stealth installation failed; previous files restored from {}: {cause}",
@@ -1198,7 +1878,7 @@ impl Installer {
     }
 
     fn check_stealth_inactive(&self) -> Result<()> {
-        for service in ["stealth.service", "privacy-shield.service", "tor.service"] {
+        for service in STEALTH_SERVICES {
             if self.succeeded("systemctl", &["is-active", "--quiet", service]) {
                 return Err(error(format!("Stop {service} before installing Stealth.")));
             }
@@ -1253,6 +1933,7 @@ impl Installer {
         &self,
         backup: &Path,
         torrc: &Path,
+        created: &[PathBuf],
         old_unit_enabled: bool,
     ) -> Result<()> {
         let mut errors = Vec::new();
@@ -1282,6 +1963,19 @@ impl Installer {
                 errors.push(format!("{path}: {cause}"));
             }
         }
+        for directory in created {
+            match fs::remove_dir(directory) {
+                Err(cause)
+                    if !matches!(
+                        cause.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+                    ) =>
+                {
+                    errors.push(format!("{}: {cause}", directory.display()));
+                }
+                _ => {}
+            }
+        }
         if let Err(cause) = self.command("systemctl", &["daemon-reload"]) {
             errors.push(cause.to_string());
         }
@@ -1305,8 +1999,9 @@ impl Installer {
         old_unit_enabled: bool,
     ) -> Result<()> {
         self.write_system(STEALTH_BINARY, binary, 0o755)?;
-        create_directory(&self.system("/etc/tor/torrc.d"), 0o755)?;
-        create_directory(&self.system("/etc/sudoers.d"), 0o750)?;
+        for (path, mode) in STEALTH_DIRECTORIES {
+            create_directory(&self.system(path), *mode)?;
+        }
         for (name, path, mode) in STEALTH_CONFIG {
             self.write_system(path, &fs::read(stage.join(name))?, *mode)?;
         }
@@ -1324,7 +2019,11 @@ impl Installer {
         self.command("tor", &verify_tor)?;
         self.command(
             "systemd-analyze",
-            &["verify", path_arg(&self.system(STEALTH_UNIT))?],
+            &[
+                "verify",
+                path_arg(&self.system(STEALTH_UNIT))?,
+                "tor.service",
+            ],
         )?;
         if old_unit_enabled {
             self.command("systemctl", &["disable", "privacy-shield.service"])?;
@@ -1353,11 +2052,6 @@ impl Installer {
     }
 }
 
-fn executable(path: &Path) -> bool {
-    path.metadata()
-        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-}
-
 fn path_exists(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
@@ -1384,9 +2078,7 @@ struct StealthLock(File);
 impl Drop for StealthLock {
     fn drop(&mut self) {
         // An unrelated child fork may briefly retain the fd before exec closes it.
-        unsafe {
-            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
-        }
+        let _ = self.0.unlock();
     }
 }
 
@@ -1405,15 +2097,15 @@ fn lock_stealth(path: &Path, create: bool, conflict: &str) -> Result<StealthLock
             path.display()
         )));
     }
-    // SAFETY: file owns its open fd until the installer returns.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let cause = io::Error::last_os_error();
-        return Err(error(format!("{conflict} ({cause})")));
-    }
+    file.try_lock()
+        .map_err(|cause| error(format!("{conflict} ({cause})")))?;
     Ok(StealthLock(file))
 }
 
 fn create_directory(path: &Path, mode: u32) -> io::Result<()> {
+    if path.is_dir() {
+        return Ok(());
+    }
     fs::create_dir_all(path)?;
     fs::set_permissions(path, fs::Permissions::from_mode(mode))
 }
@@ -1450,5 +2142,29 @@ mod lock_tests {
         drop(lock);
         assert!(lock_stealth(&path, true, "busy").is_ok());
         drop(inherited);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn oom_limit_matches_the_shipped_drop_in_percentage() {
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let drop_in = fs::read_to_string(repository.join(OOM_FILES[0].0)).unwrap();
+        let percent: u64 = drop_in
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("ManagedOOMMemoryPressureLimit=")?
+                    .strip_suffix('%')?
+                    .parse()
+                    .ok()
+            })
+            .unwrap();
+        let (_, limit) = OOM_PROPERTIES
+            .iter()
+            .find(|(name, _)| *name == "ManagedOOMMemoryPressureLimit")
+            .unwrap();
+        assert_eq!(*limit, (percent * (1 << 32) / 100).to_string());
     }
 }

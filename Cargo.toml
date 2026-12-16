@@ -3,5 +3,7 @@ members = ["crates/*"]
 resolver = "3"
 
 [profile.release]
-lto = "thin"
+# panic stays "unwind": the clipboard watcher reports thread panics through join().
+lto = "fat"
+codegen-units = 1
 strip = true
