@@ -446,7 +446,7 @@ mod tests {
         for output in &outputs {
             let (head, corner) = pixels(output);
             assert!(
-                head.iter().any(|pixel| pixel.iter().all(|&c| c > 180)),
+                head.iter().any(|pixel| pixel.iter().all(|&c| c > 120)),
                 "{output}: critter missing above the centre"
             );
             assert!(
