@@ -90,7 +90,8 @@ hype_bootstrap() (
         exit 1
     fi
     cargo_target="$HOME/.cache/hype-niri/cargo-target"
-    mkdir -p -m 0700 -- "$cargo_target"
+    mkdir -p -- "${cargo_target%/*}"
+    [[ -d $cargo_target ]] || mkdir -m 0700 -- "$cargo_target"
     if [[ -L $cargo_target || ! -O $cargo_target ]] || (($(stat -c 0%a -- "$cargo_target") & 022)); then
         printf 'Unsafe Cargo build cache directory: %s\n' "$cargo_target" >&2
         exit 1
