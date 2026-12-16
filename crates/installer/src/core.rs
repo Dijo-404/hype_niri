@@ -178,6 +178,7 @@ impl Installer {
             "config/waybar/style.css",
             "config/gtk/gtk.css",
             "config/fontconfig/60-hype-niri-fonts.conf",
+            "config/icons/hype-niri-folder.svg",
             "system/systemd/user/hype-auto-power-profile.service",
             "system/systemd/user/hype-sleep-watch.service",
             "system/systemd/user/hype-clipboard-watch.service",

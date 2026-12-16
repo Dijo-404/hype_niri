@@ -18,6 +18,7 @@ struct Options {
     clone_incomplete: bool,
     pairing_fails: bool,
     chmod_fails: bool,
+    gio_fails: bool,
     manager_running: bool,
     configured_dir: Option<PathBuf>,
     tracker_list: String,
@@ -90,6 +91,7 @@ impl Options {
                 success(String::new())
             }
             ("sudo", ["chmod", ..]) if self.chmod_fails => failure(),
+            ("gio", _) if self.gio_fails => failure(),
             ("git", _) if self.clone_fails => failure(),
             ("git", ["init", "--quiet", repo]) => {
                 fs::create_dir_all(repo)?;
@@ -184,6 +186,7 @@ fn fixture(options: Options) -> (TempDir, Installer, Rc<RefCell<Calls>>) {
         "config/zsh",
         "config/fontconfig",
         "config/gtk",
+        "config/icons",
         "config/waybar/icons/16x16/panel",
     ] {
         fs::create_dir_all(installer.source.join(dir)).unwrap();
@@ -205,6 +208,7 @@ fn fixture(options: Options) -> (TempDir, Installer, Rc<RefCell<Calls>>) {
         ("config/zsh/.zshrc", "new zshrc"),
         ("config/zsh/.p10k.zsh", "new p10k"),
         ("config/gtk/gtk.css", "dialog {}"),
+        ("config/icons/hype-niri-folder.svg", "octopus folder"),
         (
             "config/fontconfig/60-hype-niri-fonts.conf",
             "font configuration",
@@ -1655,5 +1659,105 @@ fn failed_display_scale_is_reported() {
             .messages
             .iter()
             .any(|(message, _)| message.starts_with("Could not set the display scale"))
+    );
+}
+
+#[test]
+fn file_uri_percent_encodes_the_path() {
+    assert_eq!(
+        file_uri(Path::new("/home/u/hype-niri/.folder.svg")),
+        "file:///home/u/hype-niri/.folder.svg"
+    );
+    assert_eq!(
+        file_uri(Path::new("/home/a b/x%y/é")),
+        "file:///home/a%20b/x%25y/%C3%A9"
+    );
+}
+
+#[test]
+fn hype_niri_folder_gets_the_octopus_icon() {
+    let (_temp, mut installer, fake) = fixture(Options::default());
+    let folder = installer.user("hype-niri");
+    fs::create_dir(&folder).unwrap();
+    let icon = folder.join(".folder.svg");
+    let uri = file_uri(&icon);
+    for _ in 0..2 {
+        fake.borrow_mut().log.clear();
+        installer.setup_gtk().unwrap();
+        assert_eq!(fs::read_to_string(&icon).unwrap(), "octopus folder");
+        assert_eq!(
+            fs::metadata(&icon).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        assert!(called(
+            &fake,
+            "gio",
+            &[
+                "set",
+                folder.to_str().unwrap(),
+                "metadata::custom-icon",
+                &uri
+            ]
+        ));
+    }
+}
+
+#[test]
+fn missing_hype_niri_folder_gets_no_icon() {
+    let (_temp, mut installer, fake) = fixture(Options::default());
+    installer.setup_gtk().unwrap();
+    assert!(!installer.user("hype-niri").exists());
+    assert!(
+        !fake
+            .borrow()
+            .log
+            .iter()
+            .any(|call| call.starts_with("gio "))
+    );
+}
+
+#[test]
+fn symlinked_hype_niri_folder_is_left_alone() {
+    let (temp, mut installer, fake) = fixture(Options::default());
+    let elsewhere = temp.path().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    symlink(&elsewhere, installer.user("hype-niri")).unwrap();
+    installer.setup_gtk().unwrap();
+    assert!(!elsewhere.join(".folder.svg").exists());
+    assert!(
+        !fake
+            .borrow()
+            .log
+            .iter()
+            .any(|call| call.starts_with("gio "))
+    );
+}
+
+#[test]
+fn folder_icon_failure_only_warns() {
+    let warned = |fake: &Rc<RefCell<Calls>>| {
+        fake.borrow().messages.iter().any(|(message, warning)| {
+            *warning && message == "Could not set the ~/hype-niri folder icon."
+        })
+    };
+    let (_temp, mut installer, fake) = fixture(Options {
+        gio_fails: true,
+        ..Options::default()
+    });
+    fs::create_dir(installer.user("hype-niri")).unwrap();
+    installer.setup_gtk().unwrap();
+    assert!(warned(&fake));
+
+    let (_temp, mut installer, fake) = fixture(Options::default());
+    fs::create_dir(installer.user("hype-niri")).unwrap();
+    fake.borrow_mut().unavailable.push("gio".into());
+    installer.setup_gtk().unwrap();
+    assert!(warned(&fake));
+    assert!(
+        !fake
+            .borrow()
+            .log
+            .iter()
+            .any(|call| call.starts_with("gio "))
     );
 }

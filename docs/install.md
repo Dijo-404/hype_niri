@@ -165,6 +165,10 @@ cp config/fontconfig/60-hype-niri-fonts.conf ~/.config/fontconfig/conf.d/
 
 (umask 022 && papirus-folders -C grey --theme /usr/share/icons/Papirus-Dark)
 
+# Octopus icon for ~/hype-niri.
+install -m 0644 config/icons/hype-niri-folder.svg ~/hype-niri/.folder.svg
+gio set ~/hype-niri metadata::custom-icon "file://$HOME/hype-niri/.folder.svg"
+
 # Apply matching Wi-Fi and Bluetooth outline icons in the user theme.
 ./target/release/hype-install --source "$PWD" --phase tray-icons
 ```

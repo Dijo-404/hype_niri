@@ -947,6 +947,7 @@ impl Installer {
             ));
         }
         self.setup_tray_icons()?;
+        self.setup_folder_icon()?;
 
         let dconf = self.runner.available("dconf");
         if !dconf && !self.runner.available("gsettings") {
@@ -1031,6 +1032,38 @@ impl Installer {
                 .is_err()
         {
             self.warn(format_args!("Could not refresh the user icon cache"));
+        }
+        Ok(())
+    }
+
+    fn setup_folder_icon(&self) -> Result<()> {
+        let folder = self.user("hype-niri");
+        if !fs::symlink_metadata(&folder)
+            .is_ok_and(|entry| entry.is_dir() && entry.uid() == effective_uid())
+        {
+            return Ok(());
+        }
+        let icon = folder.join(".folder.svg");
+        copy_regular(
+            &self.source.join("config/icons/hype-niri-folder.svg"),
+            &icon,
+            Some(0o644),
+            true,
+        )?;
+        if !self.runner.available("gio")
+            || self
+                .command(
+                    "gio",
+                    &[
+                        "set",
+                        path_arg(&folder)?,
+                        "metadata::custom-icon",
+                        &file_uri(&icon),
+                    ],
+                )
+                .is_err()
+        {
+            self.warn(format_args!("Could not set the ~/hype-niri folder icon."));
         }
         Ok(())
     }
@@ -1399,6 +1432,18 @@ impl Installer {
         }
         Ok(directory)
     }
+}
+
+fn file_uri(path: &Path) -> String {
+    let mut uri = String::from("file://");
+    for &byte in path.as_os_str().as_bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte) {
+            uri.push(byte as char);
+        } else {
+            uri.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    uri
 }
 
 pub(crate) fn cargo_jobs_arg() -> Option<String> {
