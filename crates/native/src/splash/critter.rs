@@ -11,17 +11,17 @@ const OUTRO: f64 = 0.7;
 const CAP: &str = "........BBBBB............";
 const CROWN: &str = "......BBBBBBBBB..........";
 const BROW: &str = ".....BBBBBBBBBBB.........";
-const TEMPLE: &str = "....BBBBBBBBBBBBS........";
-const MANTLE: &str = "...BBBBBBBBBBBBBBS.......";
-const SIDE: &str = "..BBBBBBBBBBBBBBBBS......";
-const EYES: &str = "..BBBB..BBBBB..BBBS......";
-const CHEEKS: &str = "..BBPPBBBBBBBBBPPBS......";
-const WAIST: &str = "...BBBBBBBBBBBBBBS.......";
+const TEMPLE: &str = "....BBBBBBBBBBBMS........";
+const MANTLE: &str = "...BBBBBBBBBBBBBMS.......";
+const SIDE: &str = "..BBBBBBBBBBBBBBBMS......";
+const EYES: &str = "..BBBB..BBBBB..BBMS......";
+const CHEEKS: &str = "..BBMMBBBBBBBBBMMMS......";
+const WAIST: &str = "...MMMMMMMMMMMMMMS.......";
 const LID: &str = "..BLLLLLLLLLLLLLLLS......";
 const LOGO: &str = "..BLLLLLLLoLLLLLLLS......";
 const KEYS: &str = "..KKKKKKKKKKKKKKKKK......";
-const ARM: &str = "..AA...AA...AA...AA......";
-const TIPS: &str = "..A....A.....A....A......";
+const ARM: &str = "..MS...MS...MS...MS......";
+const TIPS: &str = "..S....S.....S....S......";
 const ARMS: [&str; 6] = [ARM, ARM, ARM, ARM, ARM, TIPS];
 const DESK: [&str; 6] = [KEYS, ARM, ARM, ARM, ARM, TIPS];
 
@@ -47,9 +47,9 @@ const FRAMES: [Frame; 8] = [
     octopus([EYES, EYES, EYES, CHEEKS, SIDE, WAIST], ARMS),
     octopus(
         [
-            "..BBBB..BBBBBBBBBBS......",
+            "..BBBB..BBBBBBBBBMS......",
             EYES,
-            "..BBBB..BBBB.BB.BBS......",
+            "..BBBB..BBBB.BB.BMS......",
             CHEEKS,
             SIDE,
             WAIST,
@@ -57,7 +57,7 @@ const FRAMES: [Frame; 8] = [
         ARMS,
     ),
     octopus(
-        [SIDE, EYES, "..BBB.BB.BBB.BB.BBS......", CHEEKS, SIDE, WAIST],
+        [SIDE, EYES, "..BBB.BB.BBB.BB.BMS......", CHEEKS, SIDE, WAIST],
         ARMS,
     ),
     [
@@ -65,20 +65,20 @@ const FRAMES: [Frame; 8] = [
         CROWN,
         BROW,
         TEMPLE,
-        "...BBBBBBBBBBBBBBS.LLLLLL",
-        "...BBBBBBBBBBBBBBS.KKKKKK",
-        "..BBBB..BBBBB..BBBS.BB...",
-        "..BBBB..BBBBB..BBBS.BB...",
-        "..BBBB..BBBBB..BBBS.BB...",
-        "..BBPPBBBBBBBBBPPBS.BB...",
-        "..BBBBBBBBBBBBBBBBSBB....",
-        "...BBBBBBBBBBBBBBBB......",
-        "..AA...AA...AA...........",
-        "..AA...AA...AA...........",
-        "..AA...AA...AA...........",
-        "..AA...AA...AA...........",
-        "..AA...AA...AA...........",
-        "..A....A.....A...........",
+        "...BBBBBBBBBBBBBMS.LLLLLL",
+        "...BBBBBBBBBBBBBMS.KKKKKK",
+        "..BBBB..BBBBB..BBMS.MS...",
+        "..BBBB..BBBBB..BBMS.MS...",
+        "..BBBB..BBBBB..BBMS.MS...",
+        "..BBMMBBBBBBBBBMMMS.MS...",
+        "..BBBBBBBBBBBBBBBMSMS....",
+        "...MMMMMMMMMMMMMMSM......",
+        "..MS...MS...MS...........",
+        "..MS...MS...MS...........",
+        "..MS...MS...MS...........",
+        "..MS...MS...MS...........",
+        "..MS...MS...MS...........",
+        "..S....S.....S...........",
     ],
     octopus(
         [EYES, EYES, EYES, CHEEKS, SIDE, "..LLLLLLLLLLLLLLLLL......"],
@@ -86,11 +86,11 @@ const FRAMES: [Frame; 8] = [
     ),
     octopus([EYES, EYES, EYES, CHEEKS, LID, LID], DESK),
     octopus(
-        [SIDE, EYES, EYES, "..BLBBLLLLLLBBLLLLS......", LID, LOGO],
+        [SIDE, EYES, EYES, "..BLMMLLLLLLMMLLLLS......", LID, LOGO],
         DESK,
     ),
     octopus(
-        [SIDE, EYES, EYES, "..BLLLLLBBLLLLLBBLS......", LID, LOGO],
+        [SIDE, EYES, EYES, "..BLLLLLMMLLLLLMMLS......", LID, LOGO],
         DESK,
     ),
 ];
@@ -99,8 +99,8 @@ const INTRO: [usize; 9] = [WINK, WINK, WINK, WINK, IDLE, RAISE, RAISE, CLOSED, H
 const TYPING: [usize; 4] = [TYPE_L, TYPE_L, TYPE_R, TYPE_R];
 const BYE: [usize; 7] = [HALF, CLOSED, RAISE, IDLE, HAPPY, HAPPY, HAPPY];
 
-const PAINT: &[u8] = b"BSAPLKo";
-const BODY: [f64; 3] = [0.8, 0.651, 0.902];
+const PAINT: &[u8] = b"BMSLKo";
+const BODY: [f64; 3] = [0.925, 0.949, 0.984];
 const ACCENT: [f64; 3] = [0.596, 0.765, 0.475];
 
 fn hash(mut x: u64) -> f64 {
@@ -163,7 +163,7 @@ pub(super) fn draw(cr: &cairo::Context, w: f64, h: f64, side: f64, story: &Story
         (f64::INFINITY, IDLE, 0.0)
     };
     let phase = if animate { sway(c) as f64 * 0.75 } else { 0.0 };
-    let mut cells: [Vec<(f64, f64, f64)>; 8] = Default::default();
+    let mut cells: [Vec<(f64, f64, f64)>; 7] = Default::default();
     for (row, line) in FRAMES[pose].iter().enumerate() {
         let depth = (row as f64 - 12.0).clamp(0.0, 2.0) / 2.0;
         let wave = if phase > 0.0 {
@@ -178,10 +178,9 @@ pub(super) fn draw(cr: &cairo::Context, w: f64, h: f64, side: f64, story: &Story
             let cell = hash((row * COLS + col) as u64);
             let order = 0.97 * (0.75 * (1.0 - row as f64 / (ROWS - 1) as f64) + 0.25 * cell);
             let land = ((c - order * 0.55) / DROP).clamp(0.0, 1.0);
-            let shift = if ch == b'A' { wave } else { 0.0 };
-            let (x, y) = (x0 + (col as f64 + shift) * px, y0 + row as f64 * px);
+            let (x, y) = (x0 + (col as f64 + wave) * px, y0 + row as f64 * px);
             if land <= 0.0 {
-                cells[7].push((x + px * 0.4, y + px * 0.4, px * 0.2));
+                cells[6].push((x + px * 0.4, y + px * 0.4, px * 0.2));
             } else {
                 let fall = leave * leave * (180.0 + 320.0 * cell);
                 cells[paint].push((x, -px + (y + px) * land * land + fall, px));
@@ -191,9 +190,8 @@ pub(super) fn draw(cr: &cairo::Context, w: f64, h: f64, side: f64, story: &Story
     let light = if blink(pose, c) { 0.35 } else { 1.0 };
     let colors = [
         [BODY[0], BODY[1], BODY[2], 1.0],
-        [0.62, 0.478, 0.741, 1.0],
-        [BODY[0], BODY[1], BODY[2], 1.0],
-        [0.941, 0.498, 0.682, 1.0],
+        [0.592, 0.741, 0.929, 1.0],
+        [0.29, 0.478, 0.816, 1.0],
         [0.36, 0.36, 0.36, 1.0],
         [0.235, 0.235, 0.235, 1.0],
         [ACCENT[0], ACCENT[1], ACCENT[2], light],
