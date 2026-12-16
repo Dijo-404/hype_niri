@@ -4,27 +4,26 @@ use gtk::{cairo, gdk, gio, glib, prelude::*};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::{
     cell::{Cell, RefCell},
-    f64::consts::{FRAC_PI_2, TAU},
     os::fd::AsFd,
     rc::Rc,
     time::{Duration, Instant},
 };
 
+mod critter;
+
 const FADE_IN: Duration = Duration::from_millis(180);
 const FADE_OUT: Duration = Duration::from_millis(280);
 const MIN_VISIBLE: Duration = Duration::from_millis(600);
 const WATCHDOG: Duration = Duration::from_secs(reload::DEADLINE.as_secs() + 2);
+const BAR: usize = 28;
+const SPIN: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
 const STYLE: &str = r#"
 window.hype-reload {
   background: transparent;
-  color: #ffffff;
-  font-family: "Roboto", sans-serif;
-  font-size: 12.6px;
-  font-weight: 500;
 }
 .hype-reload .backdrop {
-  background-color: rgba(0, 0, 0, 0.35);
+  background-color: #000000;
   opacity: 0;
   transition: opacity 180ms cubic-bezier(0.32, 0.72, 0, 1);
 }
@@ -34,122 +33,70 @@ window.hype-reload {
 .hype-reload .backdrop.leaving {
   transition: opacity 280ms cubic-bezier(0.4, 0, 1, 1);
 }
-.hype-reload .card {
-  background-color: rgba(18, 18, 18, 0.94);
-  border-radius: 22px;
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.12),
-    inset 0 0 0 1px rgba(255, 255, 255, 0.08),
-    0 16px 40px rgba(0, 0, 0, 0.45);
-  margin: 0 16px;
-  padding: 24px 26px 20px;
-}
-.hype-reload .mark {
-  margin-top: 14px;
-  font-size: 18.9px;
-  font-weight: 700;
-}
 .hype-reload .status {
-  margin-top: 2px;
-  color: #b0b0b0;
-}
-.hype-reload .chips {
-  margin-top: 18px;
-}
-.hype-reload .chips > flowboxchild {
-  padding: 0;
-}
-.hype-reload .chip {
-  background-color: rgba(255, 255, 255, 0.08);
-  border-radius: 8px;
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.1),
-    inset 0 0 0 1px rgba(255, 255, 255, 0.06);
-  padding: 3px 9px;
-  color: #e0e0e0;
-  font-weight: 700;
-  transition: color 180ms ease-out;
-}
-.hype-reload .dot {
-  min-width: 6px;
-  min-height: 6px;
-  border-radius: 999px;
-  background-color: rgba(255, 255, 255, 0.22);
-  transition: background-color 180ms ease-out;
-}
-.hype-reload .chip.ready .dot {
-  background-color: #98c379;
-}
-.hype-reload .chip.failed {
-  color: #b0b0b0;
-}
-.hype-reload .chip.failed .dot {
-  background-color: #e06c75;
+  color: #6b6b6b;
+  font-family: "JetBrains Mono", monospace;
+  font-size: 11px;
 }
 "#;
 
+#[derive(Default)]
+struct Story {
+    begun: Cell<Option<Instant>>,
+    ready: Cell<Option<f64>>,
+    left: Cell<Option<f64>>,
+    done: RefCell<Vec<(&'static str, bool, f64)>>,
+}
+
+impl Story {
+    fn now(&self) -> f64 {
+        self.begun
+            .get()
+            .map_or(0.0, |begun| begun.elapsed().as_secs_f64())
+    }
+}
+
 struct View {
     backdrop: gtk::Box,
-    ring: gtk::DrawingArea,
-    chips: Vec<(&'static str, gtk::Box)>,
+    status: gtk::Label,
 }
 
-fn ring(target: Rc<Cell<f64>>, animate: bool) -> gtk::DrawingArea {
-    let area = gtk::DrawingArea::new();
-    area.set_content_width(44);
-    area.set_content_height(44);
-    area.set_halign(gtk::Align::Center);
-    let drawn = Rc::new(Cell::new(0.0));
-    let spin = Rc::new(Cell::new(0.0));
-    area.set_draw_func({
-        let (target, drawn, spin) = (target.clone(), drawn.clone(), spin.clone());
-        move |_, cr, width, height| {
-            let (x, y) = (f64::from(width) / 2.0, f64::from(height) / 2.0);
-            let radius = x.min(y) - 2.0;
-            let progress = if animate { drawn.get() } else { target.get() };
-            cr.set_line_width(3.0);
-            cr.set_line_cap(cairo::LineCap::Round);
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.14);
-            cr.arc(x, y, radius, 0.0, TAU);
-            let _ = cr.stroke();
-            let start = spin.get() - FRAC_PI_2;
-            cr.set_source_rgb(0.878, 0.878, 0.878);
-            cr.arc(x, y, radius, start, start + TAU * (0.16 + 0.84 * progress));
-            let _ = cr.stroke();
-        }
-    });
-    if animate {
-        let last = Cell::new(None);
-        area.add_tick_callback(move |area, clock| {
-            let now = clock.frame_time();
-            let frames = last
-                .replace(Some(now))
-                .map_or(1.0, |then| (now - then) as f64 / 16_667.0);
-            drawn.set(drawn.get() + (target.get() - drawn.get()) * (1.0 - 0.84_f64.powf(frames)));
-            spin.set(now as f64 / 1_000_000.0 * TAU / 1.2);
-            area.queue_draw();
-            glib::ControlFlow::Continue
-        });
-    }
-    area
-}
-
-fn chip(label: &str) -> gtk::Box {
-    let chip = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    chip.add_css_class("chip");
-    chip.set_halign(gtk::Align::Center);
-    let dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    dot.add_css_class("dot");
-    dot.set_valign(gtk::Align::Center);
-    chip.append(&dot);
-    chip.append(&gtk::Label::new(Some(label)));
-    chip
+fn status(chips: &[(&'static str, &'static str)], story: &Story, animate: bool) -> String {
+    let c = story.now();
+    let done = story.done.borrow();
+    let spin = if animate {
+        SPIN[(c * 12.0) as usize % SPIN.len()]
+    } else {
+        '·'
+    };
+    let fill = (BAR * done.len()).checked_div(chips.len()).unwrap_or(BAR);
+    let line = chips
+        .iter()
+        .map(
+            |(name, label)| match done.iter().find(|(done, ..)| done == name) {
+                None => format!("{spin} {label}"),
+                Some((_, false, _)) => format!("<span foreground='#e06c75'>✗ {label}</span>"),
+                Some((_, true, at)) if animate && c - at < 0.35 => {
+                    format!("<span foreground='#98c379'>✓ {label}</span>")
+                }
+                Some(_) => format!("<span foreground='#e0e0e0'>✓ {label}</span>"),
+            },
+        )
+        .collect::<Vec<_>>()
+        .join("   ");
+    format!(
+        "<span foreground='#98c379'>{}</span><span foreground='#262626'>{}</span>  {}/{}\n\n{line}",
+        "━".repeat(fill),
+        "━".repeat(BAR - fill),
+        done.len(),
+        chips.len()
+    )
 }
 
 fn view(
     monitor: &gdk::Monitor,
-    chips: &[(&'static str, &'static str)],
-    target: &Rc<Cell<f64>>,
+    chips: &Rc<Vec<(&'static str, &'static str)>>,
+    story: &Rc<Story>,
     animate: bool,
 ) -> (gtk::Window, View) {
     let window = gtk::Window::new();
@@ -158,52 +105,68 @@ fn view(
     window.init_layer_shell();
     window.set_namespace(Some("hype-reload"));
     window.set_monitor(Some(monitor));
-    let area = monitor.geometry();
-    window.set_default_size(area.width(), area.height());
+    let geometry = monitor.geometry();
+    window.set_default_size(geometry.width(), geometry.height());
     window.set_layer(Layer::Overlay);
     for edge in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
         window.set_anchor(edge, true);
     }
     window.set_exclusive_zone(-1);
     window.set_keyboard_mode(KeyboardMode::None);
+    let side = f64::from(geometry.width().min(geometry.height()));
     let backdrop = gtk::Box::new(gtk::Orientation::Vertical, 0);
     backdrop.add_css_class("backdrop");
-    let card = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    card.add_css_class("card");
-    card.set_halign(gtk::Align::Center);
-    card.set_valign(gtk::Align::Center);
-    card.set_vexpand(true);
-    let ring = ring(target.clone(), animate);
-    card.append(&ring);
-    for (text, class) in [("Hype", "mark"), ("Reloading desktop", "status")] {
-        let label = gtk::Label::new(Some(text));
-        label.add_css_class(class);
-        card.append(&label);
-    }
-    let row = gtk::FlowBox::new();
-    row.add_css_class("chips");
-    row.set_halign(gtk::Align::Center);
-    row.set_selection_mode(gtk::SelectionMode::None);
-    row.set_column_spacing(6);
-    row.set_row_spacing(6);
-    row.set_max_children_per_line(reload::CHIPS.len() as u32);
-    let chips = chips
-        .iter()
-        .map(|(name, label)| {
-            let chip = chip(label);
-            row.append(&chip);
-            (*name, chip)
-        })
-        .collect();
-    card.append(&row);
-    backdrop.append(&card);
+    let stage = gtk::Overlay::new();
+    stage.set_vexpand(true);
+    let area = gtk::DrawingArea::new();
+    area.set_content_width((side * 0.53) as i32);
+    area.set_halign(gtk::Align::Center);
+    area.set_vexpand(true);
+    area.set_draw_func({
+        let story = story.clone();
+        move |_, cr, width, height| {
+            critter::draw(
+                cr,
+                f64::from(width),
+                f64::from(height),
+                side,
+                &story,
+                animate,
+            );
+        }
+    });
+    stage.set_child(Some(&area));
+    let label = gtk::Label::new(None);
+    label.add_css_class("status");
+    label.set_justify(gtk::Justification::Center);
+    label.set_wrap(true);
+    label.set_halign(gtk::Align::Center);
+    label.set_valign(gtk::Align::Start);
+    label.set_margin_top((f64::from(geometry.height()) / 2.0 + 0.16 * side) as i32);
+    label.set_markup(&status(chips, story, animate));
+    stage.add_overlay(&label);
+    backdrop.append(&stage);
     window.set_child(Some(&backdrop));
+    if animate {
+        let (chips, story, label) = (chips.clone(), story.clone(), label.clone());
+        let drawn = Cell::new(None);
+        area.add_tick_callback(move |area, _| {
+            let key = critter::key(&story);
+            if key.is_none() || drawn.replace(key) != key {
+                area.queue_draw();
+            }
+            let markup = status(&chips, &story, true);
+            if label.label().as_str() != markup {
+                label.set_markup(&markup);
+            }
+            glib::ControlFlow::Continue
+        });
+    }
     (
         window,
         View {
             backdrop,
-            ring,
-            chips,
+            status: label,
         },
     )
 }
@@ -213,6 +176,7 @@ fn shown_when_painted(
     backdrop: gtk::Box,
     pending: Rc<Cell<usize>>,
     shown: Rc<Cell<Option<Instant>>>,
+    story: Rc<Story>,
     animate: bool,
 ) {
     window.connect_map(move |window| {
@@ -223,7 +187,12 @@ fn shown_when_painted(
             return;
         };
         let handler = Rc::new(RefCell::new(None));
-        let (backdrop, pending, shown) = (backdrop.clone(), pending.clone(), shown.clone());
+        let (backdrop, pending, shown, story) = (
+            backdrop.clone(),
+            pending.clone(),
+            shown.clone(),
+            story.clone(),
+        );
         let id = clock.connect_after_paint({
             let handler = handler.clone();
             move |clock| {
@@ -232,6 +201,9 @@ fn shown_when_painted(
                 }
                 if !backdrop.has_css_class("visible") {
                     backdrop.add_css_class("visible");
+                    if story.begun.get().is_none() {
+                        story.begun.set(Some(Instant::now()));
+                    }
                     return;
                 }
                 if let Some(id) = handler.take() {
@@ -267,16 +239,18 @@ pub async fn run(components: &[String]) -> Result<()> {
         gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
     );
     let animate = gtk::Settings::for_display(&display).is_gtk_enable_animations();
-    let chips: Vec<_> = reload::CHIPS
-        .into_iter()
-        .filter(|(name, _)| components.iter().any(|component| component == name))
-        .collect();
+    let chips: Rc<Vec<_>> = Rc::new(
+        reload::CHIPS
+            .into_iter()
+            .filter(|(name, _)| components.iter().any(|component| component == name))
+            .collect(),
+    );
     let monitors: Vec<gdk::Monitor> = display
         .monitors()
         .iter::<gdk::Monitor>()
         .flatten()
         .collect();
-    let target = Rc::new(Cell::new(0.0));
+    let story = Rc::new(Story::default());
     let pending = Rc::new(Cell::new(monitors.len()));
     let shown = Rc::new(Cell::new(None));
     if monitors.is_empty() {
@@ -285,12 +259,13 @@ pub async fn run(components: &[String]) -> Result<()> {
     }
     let mut views = Vec::new();
     for monitor in &monitors {
-        let (window, view) = view(monitor, &chips, &target, animate);
+        let (window, view) = view(monitor, &chips, &story, animate);
         shown_when_painted(
             &window,
             view.backdrop.clone(),
             pending.clone(),
             shown.clone(),
+            story.clone(),
             animate,
         );
         window.present();
@@ -306,9 +281,9 @@ pub async fn run(components: &[String]) -> Result<()> {
             .context("standard input")?,
     ));
     glib::spawn_future_local({
-        let (views, finish) = (views.clone(), finish.clone());
+        let (views, finish, story, chips) =
+            (views.clone(), finish.clone(), story.clone(), chips.clone());
         async move {
-            let mut done = Vec::new();
             while let Ok(Some(line)) = input.read_line_utf8_future(glib::Priority::DEFAULT).await {
                 let Some((name, ready)) = reload::parse(&line) else {
                     continue;
@@ -316,16 +291,14 @@ pub async fn run(components: &[String]) -> Result<()> {
                 let Some((name, _)) = chips.iter().find(|(chip, _)| *chip == name) else {
                     continue;
                 };
-                if done.contains(name) {
+                if story.done.borrow().iter().any(|(done, ..)| done == name) {
                     continue;
                 }
-                done.push(*name);
-                target.set(done.len() as f64 / chips.len() as f64);
-                for view in views.iter() {
-                    for (_, chip) in view.chips.iter().filter(|(chip, _)| chip == name) {
-                        chip.add_css_class(if ready { "ready" } else { "failed" });
+                story.done.borrow_mut().push((name, ready, story.now()));
+                if !animate {
+                    for view in views.iter() {
+                        view.status.set_markup(&status(&chips, &story, false));
                     }
-                    view.ring.queue_draw();
                 }
             }
             if let Some(finish) = finish.take() {
@@ -340,9 +313,14 @@ pub async fn run(components: &[String]) -> Result<()> {
         }
     });
     let _ = finished.await;
-    if let Some(shown) = shown.get() {
+    let ready = story.now();
+    story.ready.set(Some(ready));
+    if animate && story.begun.get().is_some() {
+        glib::timeout_future(Duration::from_secs_f64(critter::end(ready) - ready)).await;
+    } else if let Some(shown) = shown.get() {
         glib::timeout_future(MIN_VISIBLE.saturating_sub(shown.elapsed())).await;
     }
+    story.left.set(Some(story.now()));
     for view in views.iter() {
         view.backdrop.remove_css_class("visible");
         view.backdrop.add_css_class("leaving");
@@ -380,12 +358,12 @@ mod tests {
             let [r, g, b, _] = shot.get_pixel(x, y).0;
             [r, g, b]
         };
-        let (x, y) = (shot.width() / 2, shot.height() / 2);
-        let centre = (x - 20..=x + 20)
+        let (x, y) = (shot.width() / 2, shot.height() * 2 / 5);
+        let head = (x - 20..=x + 20)
             .flat_map(|x| (y - 20..=y + 20).map(move |y| (x, y)))
             .map(|(x, y)| at(x, y))
             .collect();
-        (centre, at(shot.width() / 20, shot.height() / 20))
+        (head, at(shot.width() / 20, shot.height() / 20))
     }
 
     fn tinted([r, _, b]: [u8; 3]) -> bool {
@@ -464,17 +442,16 @@ mod tests {
         input
             .write_all(b"bar ready\nnotch failed\npolkit ready\n")
             .unwrap();
-        thread::sleep(Duration::from_millis(500));
-        for (output, raw) in outputs.iter().zip(&background) {
-            let (center, corner) = pixels(output);
+        thread::sleep(Duration::from_millis(1000));
+        for output in &outputs {
+            let (head, corner) = pixels(output);
             assert!(
-                center.iter().all(|&pixel| !tinted(pixel))
-                    && center.iter().any(|pixel| pixel.iter().all(|&c| c < 40)),
-                "{output}: card missing at the centre"
+                head.iter().any(|pixel| pixel.iter().all(|&c| c > 180)),
+                "{output}: critter missing above the centre"
             );
             assert!(
-                tinted(corner) && corner[2] + 10 < raw[2] && corner[2] > raw[2] / 3,
-                "{output}: backdrop is not a translucent dim {corner:?} over {raw:?}"
+                corner.iter().all(|&c| c < 8),
+                "{output}: backdrop is not opaque black {corner:?}"
             );
         }
         drop(input);
@@ -484,7 +461,7 @@ mod tests {
                 break status;
             }
             assert!(
-                closed.elapsed() < Duration::from_secs(3),
+                closed.elapsed() < Duration::from_secs(6),
                 "Splash did not exit"
             );
             thread::sleep(Duration::from_millis(20));
